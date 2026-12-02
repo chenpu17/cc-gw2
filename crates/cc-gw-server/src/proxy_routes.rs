@@ -1,4 +1,5 @@
 use super::*;
+use cc_gw_core::convert::ReasoningSignatureScope;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
@@ -258,6 +259,10 @@ struct SelectedCandidate {
     upstream_stream: bool,
     backend_key: String,
     policy: FailoverPolicy,
+    /// Signed identity of the backend this response came from, reused for
+    /// request-side signature decoding and response-side signature encoding so
+    /// a round-trip validates even after failover.
+    reasoning_context: ReasoningSignatureContext,
 }
 
 /// Emit the `provider_failover` gateway event documenting a degraded chain:
@@ -923,6 +928,43 @@ fn provider_supports_metadata(provider_type: &str) -> bool {
     provider_type != "custom"
 }
 
+/// Official OpenAI is identified by the upstream host — not by
+/// `provider_type == "openai"`, which third-party compatible providers also
+/// use. Only the official host (and its regional subdomains) gets the strict
+/// model-capability contract; everything else may implement its own rules.
+fn is_official_openai_base_url(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("api.openai.com")
+        || host.to_ascii_lowercase().ends_with(".api.openai.com")
+}
+
+/// Classify an OpenAI-protocol target for capability normalization. The
+/// gateway learns nothing about third-party upstreams that receive a native
+/// same-protocol request, so those pass through untouched; converted bodies
+/// carry a reasoning parameter the gateway authored and are normalized.
+fn openai_target_policy(
+    base_url: &str,
+    request_protocol: ProviderProtocol,
+    target_protocol: ProviderProtocol,
+) -> OpenAiTargetPolicy {
+    if target_protocol == ProviderProtocol::AnthropicMessages {
+        return OpenAiTargetPolicy::Converted;
+    }
+    if is_official_openai_base_url(base_url) {
+        return OpenAiTargetPolicy::Official;
+    }
+    if request_protocol == target_protocol {
+        OpenAiTargetPolicy::NativePassthrough
+    } else {
+        OpenAiTargetPolicy::Converted
+    }
+}
+
 fn remove_top_level_key(body: &mut Value, key: &str) {
     if let Some(object) = body.as_object_mut() {
         object.remove(key);
@@ -1154,11 +1196,15 @@ fn build_request_body_for_target(
     original_body: &Value,
     request_protocol: ProviderProtocol,
     target_protocol: ProviderProtocol,
-    provider_id: &str,
+    // Provider identity now travels inside `reasoning_context`; kept in the
+    // signature for call-site readability and future non-signature uses.
+    _provider_id: &str,
     provider_type: &str,
+    provider_base_url: &str,
     target_model: &str,
     compatibility_enabled: bool,
     stream_usage: bool,
+    reasoning_context: Option<&ReasoningSignatureContext>,
 ) -> Value {
     let native_responses = provider_type == "openai-responses";
     let mut converted = match (request_protocol, target_protocol) {
@@ -1172,10 +1218,10 @@ fn build_request_body_for_target(
             anthropic_request_to_openai_response_with_options(
                 original_body,
                 &OpenAiResponsesRequestOptions {
-                    reasoning_context: Some(ReasoningSignatureContext::new(
-                        provider_id,
-                        target_model,
-                    )),
+                    // The caller supplies the same signed context used on the
+                    // response side; provider/model alone is not a credential
+                    // scope when endpoint keys can switch the effective key.
+                    reasoning_context: reasoning_context.cloned(),
                     include_encrypted_reasoning: native_responses,
                     store: native_responses.then_some(false),
                 },
@@ -1238,8 +1284,16 @@ fn build_request_body_for_target(
 
     // Applies to converted and same-protocol OpenAI traffic alike: normalize
     // metadata to the string map the API accepts, and drop fixed sampling when
-    // an OpenAI reasoning model is asked to reason.
-    normalize_openai_request_for_target(&mut converted, target_model, target_protocol);
+    // an OpenAI reasoning model is asked to reason. Third-party native
+    // passthrough is not rewritten — its capabilities are unknown and the
+    // gateway did not author its reasoning parameter.
+    let target_policy = openai_target_policy(&provider_base_url, request_protocol, target_protocol);
+    normalize_openai_request_for_target(
+        &mut converted,
+        target_model,
+        target_protocol,
+        target_policy,
+    );
 
     converted
 }
@@ -1268,6 +1322,27 @@ fn openai_compatibility_cache_key(
         "no-reasoning"
     };
     format!("{provider_id}:{protocol}:{model_id}:{tools}:{reasoning}")
+}
+
+/// Build the signed reasoning-signature context for one resolved candidate.
+/// The request converter and the response converter must receive the exact
+/// same context, otherwise a signature issued on the response cannot be
+/// replayed (scope mismatch) on the next request.
+fn reasoning_signature_context_for(
+    state: &AppState,
+    target: &cc_gw_core::routing::RouteTarget,
+    target_protocol: ProviderProtocol,
+    client_key_id: i64,
+) -> ReasoningSignatureContext {
+    let scope = ReasoningSignatureScope::new(
+        &target.provider_id,
+        &target.model_id,
+        provider_protocol_name(target_protocol),
+        target.provider.api_key.as_deref(),
+        client_key_id,
+        &target.provider.base_url,
+    );
+    ReasoningSignatureContext::signed(Arc::clone(&state.reasoning_signature_key), scope)
 }
 
 fn provider_protocol_name(protocol: ProviderProtocol) -> &'static str {
@@ -1838,15 +1913,22 @@ pub(super) async fn proxy_standard_request(
         // and compat-mode learning are all keyed to the provider.
         let provider_type = provider_type_name(&target.provider);
         let target_protocol = infer_target_protocol(&target.provider, protocol);
+        // One signed context per candidate: failover may land on a different
+        // provider/model/upstream credential, so signatures must not validate
+        // across candidates.
+        let reasoning_context =
+            reasoning_signature_context_for(&state, target, target_protocol, api_key_context.id);
         let converted_request_body = build_request_body_for_target(
             &body,
             protocol,
             target_protocol,
             &target.provider_id,
             provider_type,
+            &target.provider.base_url,
             &target.model_id,
             endpoint_compatibility_enabled,
             target.provider.stream_usage.unwrap_or(false),
+            Some(&reasoning_context),
         );
         let cross_protocol = !matches!(
             (protocol, target_protocol),
@@ -2080,6 +2162,7 @@ pub(super) async fn proxy_standard_request(
             upstream_stream,
             backend_key,
             policy: *policy,
+            reasoning_context: reasoning_context.clone(),
         };
         let status = response.status().as_u16();
         let attempt_latency = now_millis() - attempt_started_at;
@@ -2320,7 +2403,7 @@ pub(super) async fn proxy_standard_request(
                 target_protocol,
                 &candidate.provider_id,
                 requested_model.unwrap_or(""),
-                &candidate.model_id,
+                &candidate.reasoning_context,
                 sanitize_classifier_response,
                 emit_anthropic_reasoning,
                 allow_anthropic_reasoning_fallback,
@@ -2407,7 +2490,7 @@ pub(super) async fn proxy_standard_request(
                 target_protocol,
                 &candidate.provider_id,
                 requested_model.unwrap_or(""),
-                &candidate.model_id,
+                candidate.reasoning_context.clone(),
                 emit_anthropic_reasoning,
                 allow_anthropic_reasoning_fallback,
                 network_recorder.clone(),
@@ -2432,7 +2515,7 @@ pub(super) async fn proxy_standard_request(
                     target_protocol,
                     &candidate.provider_id,
                     requested_model.unwrap_or(""),
-                    &candidate.model_id,
+                    &candidate.reasoning_context,
                     emit_anthropic_reasoning,
                     allow_anthropic_reasoning_fallback,
                     network_recorder.clone(),
@@ -2558,7 +2641,7 @@ async fn into_converted_response(
     target_protocol: ProviderProtocol,
     provider_id: &str,
     requested_model: &str,
-    backend_model: &str,
+    reasoning_context: &ReasoningSignatureContext,
     emit_anthropic_reasoning: bool,
     allow_anthropic_reasoning_fallback: bool,
     network_recorder: NetworkByteRecorder,
@@ -2649,7 +2732,7 @@ async fn into_converted_response(
                 openai_responses_response_to_anthropic_with_context(
                     &payload,
                     model,
-                    Some(&ReasoningSignatureContext::new(provider_id, backend_model)),
+                    Some(reasoning_context),
                 )
             }
             (ProviderProtocol::OpenAiChatCompletions, ProviderProtocol::AnthropicMessages) => {
@@ -2681,7 +2764,7 @@ async fn into_materialized_stream_response(
     target_protocol: ProviderProtocol,
     provider_id: &str,
     requested_model: &str,
-    backend_model: &str,
+    reasoning_context: &ReasoningSignatureContext,
     sanitize_classifier_response: bool,
     emit_anthropic_reasoning: bool,
     allow_anthropic_reasoning_fallback: bool,
@@ -2721,7 +2804,7 @@ async fn into_materialized_stream_response(
             target_protocol,
             provider_id,
             requested_model,
-            backend_model,
+            reasoning_context,
             emit_anthropic_reasoning,
             allow_anthropic_reasoning_fallback,
             network_recorder,
@@ -2876,7 +2959,7 @@ async fn into_materialized_stream_response(
                 openai_responses_response_to_anthropic_with_context(
                     &payload,
                     requested_model,
-                    Some(&ReasoningSignatureContext::new(provider_id, backend_model)),
+                    Some(reasoning_context),
                 )
             }
             (ProviderProtocol::OpenAiChatCompletions, ProviderProtocol::AnthropicMessages) => {
@@ -2914,7 +2997,7 @@ async fn into_streaming_converted_response(
     target_protocol: ProviderProtocol,
     provider_id: &str,
     requested_model: &str,
-    backend_model: &str,
+    reasoning_context: ReasoningSignatureContext,
     emit_anthropic_reasoning: bool,
     allow_anthropic_reasoning_fallback: bool,
     network_recorder: NetworkByteRecorder,
@@ -2930,7 +3013,7 @@ async fn into_streaming_converted_response(
                 target_protocol,
                 provider_id,
                 requested_model,
-                backend_model,
+                &reasoning_context,
                 emit_anthropic_reasoning,
                 allow_anthropic_reasoning_fallback,
                 network_recorder,
@@ -2984,12 +3067,8 @@ async fn into_streaming_converted_response(
             .map(|transformer| {
                 transformer.with_anthropic_reasoning_fallback(allow_anthropic_reasoning_fallback)
             })
-            .map(|transformer| {
-                transformer.with_reasoning_context(ReasoningSignatureContext::new(
-                    provider_id,
-                    backend_model,
-                ))
-            }) {
+            .map(|transformer| transformer.with_reasoning_context(reasoning_context))
+        {
             Ok(transformer) => transformer,
             Err(error) => {
                 let latency_ms = log_context
@@ -4142,6 +4221,7 @@ mod tests {
                 data_dir: home_dir.join("data"),
                 log_dir: log_dir.clone(),
             }),
+            reasoning_signature_key: Arc::new([7_u8; 32]),
             ui_root: None,
             openai_compatibility_modes: Arc::new(Mutex::new(HashMap::new())),
             active_requests: Arc::new(AtomicU64::new(0)),
@@ -4595,9 +4675,11 @@ mod tests {
             ProviderProtocol::OpenAiChatCompletions,
             "test-provider",
             "openai",
+            "https://api.openai.com/v1",
             "gpt-test",
             false,
             false,
+            None,
         );
         assert!(
             converted.get("stream_options").is_none(),
@@ -4619,9 +4701,11 @@ mod tests {
             ProviderProtocol::OpenAiChatCompletions,
             "test-provider",
             "openai",
+            "https://api.openai.com/v1",
             "gpt-test",
             false,
             true,
+            None,
         );
         assert_eq!(
             converted.get("stream_options"),
@@ -4645,9 +4729,11 @@ mod tests {
             ProviderProtocol::OpenAiChatCompletions,
             "test-provider",
             "openai",
+            "https://api.openai.com/v1",
             "gpt-test",
             false,
             true,
+            None,
         );
         assert!(
             converted.get("stream_options").is_none(),
@@ -4661,14 +4747,134 @@ mod tests {
             ProviderProtocol::AnthropicMessages,
             "test-provider",
             "anthropic",
+            "https://api.anthropic.com/v1",
             "claude-test",
             false,
             true,
+            None,
         );
         assert!(
             converted_same.get("stream_options").is_none(),
             "stream_options must be absent on same-protocol passthrough"
         );
+    }
+
+    #[test]
+    fn official_openai_base_url_is_detected_by_host() {
+        for url in [
+            "https://api.openai.com/v1",
+            "https://api.openai.com",
+            "https://us.api.openai.com/v1",
+        ] {
+            assert!(is_official_openai_base_url(url), "{url} should be official");
+        }
+        for url in [
+            "https://api.deepseek.com/v1",
+            "https://openai-compatible.example.com/v1",
+            "https://notapi.openai.com/v1",
+            "https://api.openai.com.evil.example/v1",
+            "not a url",
+        ] {
+            assert!(
+                !is_official_openai_base_url(url),
+                "{url} should not be official"
+            );
+        }
+    }
+
+    #[test]
+    fn build_request_body_does_not_rewrite_third_party_native_passthrough() {
+        let body = json!({
+            "model": "gpt-6.2-astra",
+            "reasoning_effort": "max",
+            "temperature": 0.3,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let converted = build_request_body_for_target(
+            &body,
+            ProviderProtocol::OpenAiChatCompletions,
+            ProviderProtocol::OpenAiChatCompletions,
+            "third-party",
+            "openai",
+            "https://api.example.com/v1",
+            "gpt-6.2-astra",
+            false,
+            false,
+            None,
+        );
+        assert_eq!(converted["reasoning_effort"], json!("max"));
+        assert_eq!(converted["temperature"], json!(0.3));
+    }
+
+    #[test]
+    fn build_request_body_normalizes_official_openai_targets() {
+        let astra = json!({
+            "model": "gpt-6.2-astra",
+            "reasoning_effort": "max",
+            "temperature": 0.3,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let converted = build_request_body_for_target(
+            &astra,
+            ProviderProtocol::OpenAiChatCompletions,
+            ProviderProtocol::OpenAiChatCompletions,
+            "openai",
+            "openai",
+            "https://api.openai.com/v1",
+            "gpt-6.2-astra",
+            false,
+            false,
+            None,
+        );
+        // GPT-6.2 keeps `max`; sampling is incompatible with active reasoning.
+        assert_eq!(converted["reasoning_effort"], json!("max"));
+        assert!(converted.get("temperature").is_none());
+
+        let legacy = json!({
+            "model": "gpt-5.2",
+            "reasoning_effort": "xhigh",
+            "temperature": 0.3,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let converted_legacy = build_request_body_for_target(
+            &legacy,
+            ProviderProtocol::OpenAiChatCompletions,
+            ProviderProtocol::OpenAiChatCompletions,
+            "openai",
+            "openai",
+            "https://api.openai.com/v1",
+            "gpt-5.2",
+            false,
+            false,
+            None,
+        );
+        assert_eq!(converted_legacy["reasoning_effort"], json!("high"));
+        assert!(converted_legacy.get("temperature").is_none());
+    }
+
+    #[test]
+    fn build_request_body_normalizes_converted_third_party_reasoning() {
+        let body = json!({
+            "model": "claude-x",
+            "max_tokens": 256,
+            "temperature": 0.5,
+            "thinking": { "type": "enabled", "effort": "max" },
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let converted = build_request_body_for_target(
+            &body,
+            ProviderProtocol::AnthropicMessages,
+            ProviderProtocol::OpenAiResponses,
+            "third-party",
+            "openai",
+            "https://api.example.com/v1",
+            "gpt-6.2-astra",
+            false,
+            false,
+            None,
+        );
+        assert_eq!(converted["reasoning"]["effort"], json!("max"));
+        assert!(converted.get("temperature").is_none());
     }
 
     #[test]

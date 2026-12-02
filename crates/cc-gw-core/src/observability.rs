@@ -11,7 +11,7 @@ use serde::Serialize;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
 
 use crate::billing::{CostFold, PricingEngine, UsageTotals};
-use crate::convert::REASONING_SIGNATURE_PREFIX;
+use crate::convert::{REASONING_SIGNATURE_PREFIX, REASONING_SIGNATURE_PREFIX_V2};
 
 #[derive(Debug, Clone)]
 pub struct RequestLogInput {
@@ -546,8 +546,9 @@ fn redact_prefixed_tokens(input: &str, prefix: &str, replacement: &str) -> Strin
         output.push_str(&rest[..position]);
         output.push_str(replacement);
         let tail = &rest[position + prefix.len()..];
+        // Base64URL plus the `.` that separates the v2 payload from its MAC.
         let end = tail
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'))
             .unwrap_or(tail.len());
         rest = &tail[end..];
     }
@@ -611,6 +612,11 @@ fn redact_replayable_reasoning_state(payload: &str) -> String {
     let payload = redact_prefixed_tokens(
         payload,
         REASONING_SIGNATURE_PREFIX,
+        "[cc-gw reasoning state]",
+    );
+    let payload = redact_prefixed_tokens(
+        &payload,
+        REASONING_SIGNATURE_PREFIX_V2,
         "[cc-gw reasoning state]",
     );
     redact_json_string_field(&payload, "encrypted_content", "[redacted]")
@@ -1870,12 +1876,16 @@ mod tests {
     fn payload_redaction_removes_replayable_reasoning_state() {
         let payload = concat!(
             "{\"signature\":\"ccgw-r1.eyJ2IjoxfQ\",\"encrypted_content\":\"enc_secret\",",
+            "\"data\":\"ccgw-r2.eyJ2IjoyfQ.c2ln\",",
             "\"text\":\"mention encrypted_content but keep me\"}"
         );
         let redacted = redact_replayable_reasoning_state(payload);
 
         assert!(!redacted.contains("ccgw-r1."));
+        assert!(!redacted.contains("ccgw-r2."));
+        assert!(!redacted.contains("c2ln"), "v2 MAC must be redacted too");
         assert!(redacted.contains("\"signature\":\"[cc-gw reasoning state]\""));
+        assert!(redacted.contains("\"data\":\"[cc-gw reasoning state]\""));
         assert!(!redacted.contains("enc_secret"));
         assert!(redacted.contains("\"encrypted_content\":\"[redacted]\""));
         assert!(redacted.contains("mention encrypted_content but keep me"));

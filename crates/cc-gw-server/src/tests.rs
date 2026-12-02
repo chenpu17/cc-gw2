@@ -344,6 +344,7 @@ fn build_test_state(
     AppState {
         config: Arc::new(RwLock::new(config)),
         paths: Arc::new(paths),
+        reasoning_signature_key: Arc::new([7_u8; 32]),
         ui_root: ui_root.map(Arc::new),
         openai_compatibility_modes: Arc::new(Mutex::new(HashMap::new())),
         active_requests: Arc::new(AtomicU64::new(0)),
@@ -8684,8 +8685,8 @@ async fn anthropic_openai_responses_reasoning_signature_round_trips() {
         .expect("thinking signature")
         .to_string();
     assert!(
-        signature.starts_with(cc_gw_core::convert::REASONING_SIGNATURE_PREFIX),
-        "gateway must return its own replayable signature"
+        signature.starts_with(cc_gw_core::convert::REASONING_SIGNATURE_PREFIX_V2),
+        "gateway must return its own authenticated replayable signature"
     );
 
     let second = client

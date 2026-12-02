@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -690,6 +690,10 @@ fn build_openai_responses_message_item(item_id: &str, text: &str) -> Value {
     })
 }
 
+/// Anthropic carries a single tool-use id, so it is the only stable
+/// association available. Emit it as `call_id` (what tool results reference)
+/// and reuse it for the optional item `id` rather than inventing an `fc_*`
+/// alias that would not match any prior call.
 fn build_openai_responses_function_call_item(call_id: &str, name: &str, arguments: &str) -> Value {
     json!({
         "id": call_id,
@@ -782,6 +786,11 @@ pub struct CrossProtocolStreamTransformer {
     openai_tool_calls: BTreeMap<usize, OpenAiToolState>,
     anthropic_tools: BTreeMap<usize, AnthropicToolState>,
     responses_tool_names: BTreeMap<String, String>,
+    /// Maps every upstream alias (`item.id` / `item.call_id`) of a Responses
+    /// function call to the single canonical id used as the Anthropic
+    /// `tool_use.id` (normally `call_id`). Keeps added/delta/done/terminal
+    /// events from splitting one call into two blocks.
+    responses_tool_aliases: HashMap<String, String>,
     responses_text: String,
     responses_reasoning_content: String,
     /// Output-array indices allocated while streaming Anthropic content into
@@ -854,6 +863,7 @@ impl CrossProtocolStreamTransformer {
             openai_tool_calls: BTreeMap::new(),
             anthropic_tools: BTreeMap::new(),
             responses_tool_names: BTreeMap::new(),
+            responses_tool_aliases: HashMap::new(),
             responses_text: String::new(),
             responses_reasoning_content: String::new(),
             responses_next_output_index: 0,
@@ -1870,20 +1880,44 @@ impl CrossProtocolStreamTransformer {
 
     /// Responses function-call items carry both `id` (`fc_*`) and `call_id`
     /// (`call_*`), and upstreams disagree about which one appears in
-    /// `item_id`. Resolve any known alias to the id already used as the
-    /// Anthropic `tool_use.id` so terminal reconciliation cannot emit a second
-    /// block for the same call.
-    fn responses_existing_tool_id(&self, candidates: &[Option<&str>]) -> Option<String> {
-        candidates
+    /// `item_id`. Register every alias against one canonical id, normally the
+    /// `call_*` value because that is what tool results reference.
+    fn register_responses_tool_aliases(&mut self, aliases: &[Option<&str>], canonical: &str) {
+        for alias in aliases.iter().flatten().filter(|alias| !alias.is_empty()) {
+            self.responses_tool_aliases
+                .insert((*alias).to_string(), canonical.to_string());
+        }
+        self.responses_tool_aliases
+            .insert(canonical.to_string(), canonical.to_string());
+    }
+
+    /// Resolve any known alias to the single canonical id already used as the
+    /// Anthropic `tool_use.id`. An in-flight block always wins: a late alias
+    /// must close that block rather than announce a duplicate. Otherwise the
+    /// registered alias (preferring the first candidate, i.e. `call_id`) is
+    /// used, falling back to the first non-empty candidate.
+    fn resolve_responses_tool_id(&self, candidates: &[Option<&str>]) -> Option<String> {
+        let candidates: Vec<&str> = candidates
             .iter()
             .flatten()
+            .copied()
             .filter(|candidate| !candidate.is_empty())
-            .find_map(|candidate| {
-                self.openai_tool_calls
-                    .values()
-                    .find(|state| state.id == *candidate)
-                    .map(|state| state.id.clone())
-            })
+            .collect();
+        for candidate in &candidates {
+            if let Some(state) = self
+                .openai_tool_calls
+                .values()
+                .find(|state| state.id == *candidate)
+            {
+                return Some(state.id.clone());
+            }
+        }
+        for candidate in &candidates {
+            if let Some(canonical) = self.responses_tool_aliases.get(*candidate) {
+                return Some(canonical.clone());
+            }
+        }
+        candidates.first().map(|candidate| (*candidate).to_string())
     }
 
     fn responses_active_text_for(&self, key: &str) -> bool {
@@ -2133,8 +2167,7 @@ impl CrossProtocolStreamTransformer {
         let item_id = block.get("id").and_then(Value::as_str);
         let call_id = block.get("call_id").and_then(Value::as_str);
         let id = self
-            .responses_existing_tool_id(&[item_id, call_id])
-            .or_else(|| item_id.or(call_id).map(ToString::to_string))
+            .resolve_responses_tool_id(&[call_id, item_id])
             .unwrap_or_else(|| "call".to_string());
         if self.responses_tool_block_seen(&id) {
             self.close_responses_tool_block(&id, out);
@@ -2257,13 +2290,7 @@ impl CrossProtocolStreamTransformer {
             "function_call" => {
                 let item_call_id = item.get("call_id").and_then(Value::as_str);
                 let id = self
-                    .responses_existing_tool_id(&[item_id, item_call_id, event_item_id])
-                    .or_else(|| {
-                        item_id
-                            .or(item_call_id)
-                            .or(event_item_id)
-                            .map(ToString::to_string)
-                    })
+                    .resolve_responses_tool_id(&[item_call_id, item_id, event_item_id])
                     .unwrap_or_else(|| format!("call_{}", output_index.unwrap_or(0)));
                 if !self.responses_tool_block_seen(&id) {
                     let name = item
@@ -2430,6 +2457,25 @@ impl CrossProtocolStreamTransformer {
             }
             "response.output_item.added" => {
                 if let Some(item) = event.get("item") {
+                    let item_id = item.get("id").and_then(Value::as_str);
+                    let call_id = item.get("call_id").and_then(Value::as_str);
+                    let is_function_call = item.get("type").and_then(Value::as_str)
+                        == Some("function_call")
+                        || call_id.is_some();
+                    if is_function_call {
+                        // Register the alias pair before any delta can arrive.
+                        // `call_id` wins as canonical; if a block was already
+                        // opened from an earlier alias, that emitted id wins
+                        // so the terminal events still close the same block.
+                        let canonical = self.resolve_responses_tool_id(&[call_id, item_id]);
+                        if let Some(canonical) = canonical {
+                            self.register_responses_tool_aliases(&[item_id, call_id], &canonical);
+                            if let Some(name) = item.get("name").and_then(Value::as_str) {
+                                self.responses_tool_names
+                                    .insert(canonical.clone(), name.to_string());
+                            }
+                        }
+                    }
                     if let Some(name) = item.get("name").and_then(Value::as_str) {
                         for alias in [item.get("id"), item.get("call_id")]
                             .into_iter()
@@ -2446,31 +2492,40 @@ impl CrossProtocolStreamTransformer {
                 let delta = event.get("delta").and_then(Value::as_str);
                 if let (Some(item_id), Some(delta)) = (item_id, delta) {
                     let resolved_id = self
-                        .responses_existing_tool_id(&[Some(item_id)])
+                        .resolve_responses_tool_id(&[Some(item_id)])
                         .unwrap_or_else(|| item_id.to_string());
-                    let name = self.responses_tool_name(&resolved_id);
-                    let (map_index, block_index) =
-                        self.start_responses_tool_block(&resolved_id, &name, &mut out);
-                    if let Some(state) = self.openai_tool_calls.get_mut(&map_index) {
-                        state.arguments.push_str(delta);
+                    // A terminal item or arguments.done may already have closed
+                    // this block (terminal-only or out-of-order upstreams).
+                    // Emitting into a stopped block would corrupt the message.
+                    let already_stopped = self
+                        .openai_tool_calls
+                        .values()
+                        .any(|state| state.id == resolved_id && state.stopped);
+                    if !already_stopped {
+                        let name = self.responses_tool_name(&resolved_id);
+                        let (map_index, block_index) =
+                            self.start_responses_tool_block(&resolved_id, &name, &mut out);
+                        if let Some(state) = self.openai_tool_calls.get_mut(&map_index) {
+                            state.arguments.push_str(delta);
+                        }
+                        out.push(anthropic_event(
+                            "content_block_delta",
+                            json!({
+                                "type": "content_block_delta",
+                                "index": block_index,
+                                "delta": {
+                                    "type": "input_json_delta",
+                                    "partial_json": delta
+                                }
+                            }),
+                        ));
                     }
-                    out.push(anthropic_event(
-                        "content_block_delta",
-                        json!({
-                            "type": "content_block_delta",
-                            "index": block_index,
-                            "delta": {
-                                "type": "input_json_delta",
-                                "partial_json": delta
-                            }
-                        }),
-                    ));
                 }
             }
             "response.function_call_arguments.done" => {
                 if let Some(item_id) = item_id {
                     let resolved_id = self
-                        .responses_existing_tool_id(&[Some(item_id)])
+                        .resolve_responses_tool_id(&[Some(item_id)])
                         .unwrap_or_else(|| item_id.to_string());
                     let arguments = event.get("arguments").and_then(Value::as_str);
                     if !self.responses_tool_block_seen(&resolved_id) {
@@ -2654,6 +2709,9 @@ impl CrossProtocolStreamTransformer {
                                 "type": "response.output_item.added",
                                 "output_index": output_index,
                                 "item": {
+                                    // One Anthropic id; reuse it for both
+                                    // fields because tool results key on
+                                    // `call_id`.
                                     "id": id,
                                     "type": "function_call",
                                     "status": "in_progress",
@@ -4635,6 +4693,139 @@ mod tests {
             .find(|event| event["type"] == "message_delta")
             .expect("message_delta");
         assert_eq!(message_delta["delta"]["stop_reason"], "tool_use");
+    }
+
+    #[test]
+    fn openai_responses_to_anthropic_stream_resolves_item_id_alias_to_call_id() {
+        let mut transformer = CrossProtocolStreamTransformer::new(
+            ProviderProtocol::AnthropicMessages,
+            ProviderProtocol::OpenAiResponses,
+            "test-model",
+        )
+        .expect("supported transformer");
+        // Official upstream shape: the item announces `id: fc_1` plus
+        // `call_id: call_1`, but delta/done events key on `item_id: fc_1`.
+        // The block must still be emitted under the canonical `call_1`.
+        let chunks = transformer.push(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_alias\"}}\n\n\
+             data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"call_id\":\"call_1\",\"type\":\"function_call\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n\
+             data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":0,\"delta\":\"{\\\"q\\\":\"}\n\n\
+             data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":0,\"delta\":\"1}\"}\n\n\
+             data: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_1\",\"output_index\":0,\"arguments\":\"{\\\"q\\\":1}\"}\n\n\
+             data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"call_id\":\"call_1\",\"type\":\"function_call\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"}}\n\n\
+             data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_alias\",\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2},\"output\":[{\"id\":\"fc_1\",\"call_id\":\"call_1\",\"type\":\"function_call\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"}]}}\n\n",
+        );
+        let events = sse_data_events(&chunks.join(""));
+
+        let tool_starts: Vec<&Value> = events
+            .iter()
+            .filter(|event| {
+                event["type"] == "content_block_start"
+                    && event["content_block"]["type"] == "tool_use"
+            })
+            .collect();
+        assert_eq!(tool_starts.len(), 1, "aliases must not create two blocks");
+        assert_eq!(tool_starts[0]["content_block"]["id"], "call_1");
+        assert_eq!(tool_starts[0]["content_block"]["name"], "lookup");
+
+        let partial_json: Vec<&str> = events
+            .iter()
+            .filter(|event| event["type"] == "content_block_delta")
+            .map(|event| event["delta"]["partial_json"].as_str().unwrap())
+            .collect();
+        assert_eq!(partial_json, ["{\"q\":", "1}"]);
+
+        let stops: Vec<u64> = events
+            .iter()
+            .filter(|event| event["type"] == "content_block_stop")
+            .map(|event| event["index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(stops, [0]);
+    }
+
+    #[test]
+    fn openai_responses_to_anthropic_stream_terminal_item_closes_alias_block() {
+        let mut transformer = CrossProtocolStreamTransformer::new(
+            ProviderProtocol::AnthropicMessages,
+            ProviderProtocol::OpenAiResponses,
+            "test-model",
+        )
+        .expect("supported transformer");
+        // No delta/done events at all: the call only arrives in the terminal
+        // item (mixed aliases) and in `response.completed`. Exactly one block
+        // under the call id, arguments included.
+        let chunks = transformer.push(
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_2\",\"call_id\":\"call_2\",\"type\":\"function_call\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n\
+             data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_2\",\"call_id\":\"call_2\",\"type\":\"function_call\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":2}\"}}\n\n\
+             data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_alias\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":2},\"output\":[{\"id\":\"fc_2\",\"call_id\":\"call_2\",\"type\":\"function_call\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":2}\"}]}}\n\n",
+        );
+        let events = sse_data_events(&chunks.join(""));
+
+        let tool_starts: Vec<&Value> = events
+            .iter()
+            .filter(|event| {
+                event["type"] == "content_block_start"
+                    && event["content_block"]["type"] == "tool_use"
+            })
+            .collect();
+        assert_eq!(tool_starts.len(), 1);
+        assert_eq!(tool_starts[0]["content_block"]["id"], "call_2");
+
+        let partial_json: Vec<&str> = events
+            .iter()
+            .filter(|event| event["type"] == "content_block_delta")
+            .map(|event| event["delta"]["partial_json"].as_str().unwrap())
+            .collect();
+        assert_eq!(partial_json, ["{\"q\":2}"]);
+
+        let stops = events
+            .iter()
+            .filter(|event| event["type"] == "content_block_stop")
+            .count();
+        assert_eq!(stops, 1);
+    }
+
+    #[test]
+    fn openai_responses_to_anthropic_stream_ignores_delta_after_terminal_item() {
+        let mut transformer = CrossProtocolStreamTransformer::new(
+            ProviderProtocol::AnthropicMessages,
+            ProviderProtocol::OpenAiResponses,
+            "test-model",
+        )
+        .expect("supported transformer");
+        // Out-of-order upstream: the terminal item closes the call, then a
+        // stale delta referencing the item alias arrives. It must not reopen
+        // or append to the stopped block.
+        let chunks = transformer.push(
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_3\",\"call_id\":\"call_3\",\"type\":\"function_call\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n\
+             data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_3\",\"call_id\":\"call_3\",\"type\":\"function_call\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":3}\"}}\n\n\
+             data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_3\",\"output_index\":0,\"delta\":\"stale\"}\n\n\
+             data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_alias\",\"status\":\"completed\",\"output\":[{\"id\":\"fc_3\",\"call_id\":\"call_3\",\"type\":\"function_call\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":3}\"}]}}\n\n",
+        );
+        let events = sse_data_events(&chunks.join(""));
+
+        let tool_starts: Vec<&Value> = events
+            .iter()
+            .filter(|event| {
+                event["type"] == "content_block_start"
+                    && event["content_block"]["type"] == "tool_use"
+            })
+            .collect();
+        assert_eq!(tool_starts.len(), 1);
+        assert_eq!(tool_starts[0]["content_block"]["id"], "call_3");
+
+        let partial_json: Vec<&str> = events
+            .iter()
+            .filter(|event| event["type"] == "content_block_delta")
+            .map(|event| event["delta"]["partial_json"].as_str().unwrap())
+            .collect();
+        assert_eq!(partial_json, ["{\"q\":3}"], "stale delta must be dropped");
+
+        let stops = events
+            .iter()
+            .filter(|event| event["type"] == "content_block_stop")
+            .count();
+        assert_eq!(stops, 1);
     }
 
     #[test]

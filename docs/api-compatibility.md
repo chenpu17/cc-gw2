@@ -146,9 +146,19 @@ Dashboard 与事件流接口补充说明：
 - 也可根据路由转成 OpenAI Chat / OpenAI Responses 请求
 - 支持非流式和流式返回
 - OpenAI Responses 目标的无状态多轮推理延续：`thinking` / `redacted_thinking`
-  历史块会被编码成不透明签名（`ccgw-r1.` 前缀，内含原始 Responses
-  `reasoning` item），回放时还原为 `reasoning` 输入项；签名绑定
-  `providerId + model`，换 Provider/模型后不会误用旧签名。对原生
+  历史块会被编码成不透明签名（`ccgw-r2.` 前缀，内含原始 Responses
+  `reasoning` item），回放时还原为 `reasoning` 输入项。`ccgw-r2.` 是
+  HMAC-SHA256 认证信封：`ccgw-r2.<base64url(payload)>.<base64url(mac)>`，
+  载荷为 `{"v":2,"scope":"…","item":{…}}`，MAC 覆盖精确载荷字节。`scope`
+  绑定 providerId、后端模型、目标协议、**有效上游密钥的 SHA-256 指纹**
+  （不含密钥本身；无密钥鉴权时为空）、下游网关 API Key id 与 provider
+  baseUrl（字段以 `\u{1f}` 连接）。因此换 Provider / 模型 / 协议 / 上游密钥 /
+  客户端 Key / 端点后旧签名不会误用。HMAC 密钥持久化在
+  `~/.cc-gw/reasoning.key`（Unix 权限 0600），重启后仍可校验；加载失败时
+  使用进程内临时密钥（旧信封失效但不会误信）。历史上未认证的 `ccgw-r1.`
+  信封在生产环境（已配置签名密钥）会被拒绝，调用方安全回退到纯文本/工具
+  历史；不绑定客户端会话或分支（网关不维护该状态，跨会话重放仍受上述
+  scope 约束）。超过 1 MiB、截断或 MAC 不匹配的签名一律拒绝。对原生
   `openai-responses` 上游，转发时按需附加
   `include: ["reasoning.encrypted_content"]` 与 `store: false`，响应中的
   `reasoning` item（含 `encrypted_content`）会重新编码回 `thinking` /
@@ -247,13 +257,22 @@ Rust 后端支持配置自定义端点，并按路径动态代理。
   `openai-beta` / `openai-organization` / `openai-project` 等；`user-agent`、
   `x-app`、`x-stainless-*` 等协议中立身份/追踪头仍透传。鉴权头始终由网关按
   Provider 密钥重写，自定义 `extraHeaders` 可覆盖同名客户端头但不能覆盖鉴权。
-- 面向推理模型（`o*`、`gpt-5*` 等）且请求要求 reasoning 时，会移除
-  `temperature` / `top_p` / `logprobs` 等不支持的采样参数；非推理模型保持原样。
-  OpenAI `metadata` 会规范化为字符串键值（最多 16 项、键 ≤64 字符、值 ≤512
-  字符），非法项直接丢弃而不是让上游 400。
-- 请求日志/请求体存储默认对可回放的推理状态（`ccgw-r1.` 签名及
-  `encrypted_content`）做脱敏，只在显式开启 payload 存储且需要排障时保留其他
-  原始字段；源代码、工具输出等敏感内容落盘仍需操作者自行评估。
+- 面向推理模型（`o*`、`gpt-5*`、`gpt-6*`）且**有效** reasoning effort 非
+  `none` 时，会移除 `temperature` / `top_p` / `logprobs` / `top_logprobs` /
+  `presence_penalty` / `frequency_penalty` / `logit_bias`，并从 Responses
+  `include` 数组中移除 logprobs 项；`effort: "none"` 或非推理模型保持原样。
+  effort 会按目标模型能力收敛：官方 GPT-6.2 Astra/Sol 支持
+  low/medium/high/xhigh/max（`minimal` 收敛为 `low`，不支持 `none` 时省略该
+  配置而非发送非法值），GPT-6.1 Terra / GPT-6 Luna 支持
+  none/low/medium/high/xhigh/max，
+  o 系列 / GPT-5（以及未单独识别的 GPT-6 变体）沿用 `xhigh`/`max` → `high`
+  的旧行为。能力收敛只对官方 `api.openai.com` 目标、以及网关通过协议转换
+  自行生成 reasoning 参数的请求生效；第三方 OpenAI 兼容 Provider 的原生
+  同协议透传不重写。OpenAI `metadata` 会规范化为字符串键值（最多 16 项、
+  键 ≤64 字符、值 ≤512 字符），非法项直接丢弃而不是让上游 400。
+- 请求日志/请求体存储默认对可回放的推理状态（`ccgw-r1.` / `ccgw-r2.`
+  签名及 `encrypted_content`）做脱敏，只在显式开启 payload 存储且需要排障时
+  保留其他原始字段；源代码、工具输出等敏感内容落盘仍需操作者自行评估。
 
 ## 11. 验证方式
 

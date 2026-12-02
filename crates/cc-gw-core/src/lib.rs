@@ -10,6 +10,7 @@ pub mod observability;
 pub mod provider;
 pub mod provider_presets;
 pub mod ratelimit;
+pub mod reasoning_key;
 pub mod routing;
 pub mod storage;
 pub mod stream;

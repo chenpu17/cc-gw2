@@ -1,5 +1,9 @@
+use std::sync::Arc;
+
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::{Hmac, Mac};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::provider::ProviderProtocol;
 
@@ -546,6 +550,22 @@ fn anthropic_reasoning_text(block: &Value) -> Option<String> {
     }
 }
 
+/// Anthropic `thinking` / `output_config.effort` → OpenAI `reasoning` object.
+///
+/// Effort policy: recognized levels (`none`/`minimal`/`low`/`medium`/`high`/
+/// `xhigh`/`max`) are forwarded verbatim, including `xhigh` and `max`. The
+/// target model is not known at this layer, so clamping is deferred to
+/// [`normalize_openai_request_for_target`], which resolves the model's
+/// supported ladder from [`reasoning_efforts_for_model`]:
+///
+/// - GPT-6.2 Astra/Sol reject `none`/`minimal`; `minimal` clamps to `low` and
+///   an unsupported `none` is omitted so the upstream default applies.
+/// - GPT-6.1 Terra / GPT-6 Luna accept the full ladder.
+/// - o-series / GPT-5 (and unrecognized GPT-6 variants) keep the legacy
+///   heuristic: `minimal` passes through, `xhigh`/`max` clamp to `high`.
+///
+/// Unknown effort strings fall back to `medium` rather than being sent
+/// upstream where they would 400.
 fn anthropic_thinking_to_openai_reasoning(body: &Value) -> Option<Value> {
     let thinking = body.get("thinking");
     let explicit_effort = body
@@ -579,11 +599,11 @@ fn anthropic_thinking_to_openai_reasoning(body: &Value) -> Option<Value> {
     let effort = explicit_effort
         .map(|value| value.to_ascii_lowercase())
         .map(|value| match value.as_str() {
-            // Anthropic's `xhigh`/`max` have no direct OpenAI equivalent; the
-            // strongest supported value is `high`.
-            "minimal" => "minimal".to_string(),
-            "low" => "low".to_string(),
-            "high" | "xhigh" | "max" => "high".to_string(),
+            // Forward the requested level; clamping to the target model's
+            // supported ladder happens in the capability pass (see the doc
+            // comment above). `xhigh`/`max` survive here so GPT-6 can keep
+            // them, while the legacy heuristic clamps them to `high` later.
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => value,
             _ => "medium".to_string(),
         })
         .unwrap_or_else(|| {
@@ -748,18 +768,103 @@ fn openai_reasoning_text(block: &Value) -> Option<String> {
     }
 }
 
-/// Prefix for the opaque reasoning state the gateway packs into an Anthropic
-/// thinking block's `signature` (or `redacted_thinking.data`).
+/// Prefix for the legacy (unauthenticated) reasoning-state envelope. Still
+/// produced when no signing key is configured (unit tests) and decoded only
+/// in that mode; production always signs with [`REASONING_SIGNATURE_PREFIX_V2`].
 pub const REASONING_SIGNATURE_PREFIX: &str = "ccgw-r1.";
 
-/// Identity of the Responses backend that produced a reasoning item. Packed
-/// into the signature so a conversation replayed against a different
-/// provider/model does not send an `encrypted_content` blob that would be
-/// rejected (or, worse, interpreted by an unrelated account).
+/// Prefix for the authenticated reasoning-state envelope:
+/// `ccgw-r2.<base64url(payload)>.<base64url(hmac_sha256(payload))>`.
+pub const REASONING_SIGNATURE_PREFIX_V2: &str = "ccgw-r2.";
+
+/// Upper bound on a signature we are willing to decode. Real envelopes are a
+/// few KiB; anything larger is either corruption or a memory-exhaustion
+/// attempt and is rejected before base64 decoding.
+pub const MAX_REASONING_SIGNATURE_BYTES: usize = 1024 * 1024;
+
+/// Everything the signature is bound to, serialized into the MAC-covered
+/// envelope. Provider/model/protocol and the base URL come from admin config;
+/// the credential is represented only by its SHA-256 fingerprint so the key
+/// itself never enters a signature (which is visible to the client and logs).
+/// `client_key_id` is the downstream gateway API key that authorized the
+/// request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReasoningSignatureScope {
+    pub provider_id: String,
+    pub model: String,
+    pub target_protocol: String,
+    /// SHA-256 hex of the effective upstream API key; empty when the provider
+    /// authenticates without an API key.
+    pub credential_fingerprint: String,
+    pub client_key_id: i64,
+    pub base_url: String,
+}
+
+impl ReasoningSignatureScope {
+    pub fn new(
+        provider_id: impl Into<String>,
+        model: impl Into<String>,
+        target_protocol: impl Into<String>,
+        upstream_api_key: Option<&str>,
+        client_key_id: i64,
+        base_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider_id: provider_id.into(),
+            model: model.into(),
+            target_protocol: target_protocol.into(),
+            credential_fingerprint: upstream_credential_fingerprint(upstream_api_key),
+            client_key_id,
+            base_url: base_url.into(),
+        }
+    }
+
+    /// Stable serialization of every bound field. Joined with the ASCII unit
+    /// separator; none of the inputs are client-controlled or expected to
+    /// contain it.
+    fn binding_string(&self) -> String {
+        [
+            self.client_key_id.to_string(),
+            self.provider_id.clone(),
+            self.model.clone(),
+            self.target_protocol.clone(),
+            self.credential_fingerprint.clone(),
+            self.base_url.clone(),
+        ]
+        .join("\u{1f}")
+    }
+}
+
+/// SHA-256 hex of an upstream credential. Used as the credential dimension of
+/// a reasoning scope: deterministic, non-reversible, and usable even when the
+/// provider rotates named keys.
+pub fn upstream_credential_fingerprint(api_key: Option<&str>) -> String {
+    let Some(api_key) = api_key.map(str::trim).filter(|key| !key.is_empty()) else {
+        return String::new();
+    };
+    let digest = Sha256::digest(api_key.as_bytes());
+    let mut fingerprint = String::with_capacity(digest.len() * 2);
+    for byte in digest.iter() {
+        use std::fmt::Write as _;
+        let _ = write!(fingerprint, "{byte:02x}");
+    }
+    fingerprint
+}
+
+/// Identity of the Responses backend that produced a reasoning item, packed
+/// into the signature. A conversation replayed against a different
+/// provider/model/credential must not send an `encrypted_content` blob that
+/// would be rejected (or, worse, interpreted by an unrelated account).
+///
+/// Contexts built with [`Self::new`] are the unsigned legacy form used by unit
+/// tests. Production builds signed contexts with [`Self::signed`]; those
+/// authenticate the envelope and refuse legacy `ccgw-r1.` signatures.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReasoningSignatureContext {
     provider_id: String,
     model: String,
+    signing_key: Option<Arc<[u8; 32]>>,
+    scope: Option<ReasoningSignatureScope>,
 }
 
 impl ReasoningSignatureContext {
@@ -767,7 +872,22 @@ impl ReasoningSignatureContext {
         Self {
             provider_id: provider_id.into(),
             model: model.into(),
+            signing_key: None,
+            scope: None,
         }
+    }
+
+    pub fn signed(key: Arc<[u8; 32]>, scope: ReasoningSignatureScope) -> Self {
+        Self {
+            provider_id: scope.provider_id.clone(),
+            model: scope.model.clone(),
+            signing_key: Some(key),
+            scope: Some(scope),
+        }
+    }
+
+    fn signing_key(&self) -> Option<&Arc<[u8; 32]>> {
+        self.signing_key.as_ref()
     }
 
     fn fingerprint(&self) -> Option<String> {
@@ -785,74 +905,24 @@ impl ReasoningSignatureContext {
     }
 }
 
-/// Pack the original Responses reasoning item into a single signature string.
-/// The item is replayed verbatim (`id` + `encrypted_content` + `summary`) so the
-/// upstream can verify it; no synthetic id is ever invented by the gateway.
-pub(crate) fn encode_openai_reasoning_signature(
-    item: &Value,
-    context: Option<&ReasoningSignatureContext>,
-) -> Option<String> {
-    let encrypted = item
-        .get("encrypted_content")
-        .and_then(Value::as_str)?
-        .trim();
-    if encrypted.is_empty() {
-        return None;
-    }
+type ReasoningHmac = Hmac<Sha256>;
 
-    let mut replay = Map::new();
-    replay.insert("type".to_string(), Value::String("reasoning".to_string()));
-    if let Some(id) = item
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-    {
-        replay.insert("id".to_string(), Value::String(id.to_string()));
-    }
-    replay.insert(
-        "encrypted_content".to_string(),
-        Value::String(encrypted.to_string()),
-    );
-    if let Some(summary) = item.get("summary").cloned() {
-        replay.insert("summary".to_string(), summary);
-    }
-
-    let mut payload = Map::new();
-    payload.insert("v".to_string(), json!(1));
-    if let Some(fingerprint) = context.and_then(ReasoningSignatureContext::fingerprint) {
-        payload.insert("fp".to_string(), Value::String(fingerprint));
-    }
-    payload.insert("item".to_string(), Value::Object(replay));
-
-    let bytes = serde_json::to_vec(&Value::Object(payload)).ok()?;
-    Some(format!(
-        "{REASONING_SIGNATURE_PREFIX}{}",
-        URL_SAFE_NO_PAD.encode(bytes)
-    ))
+fn reasoning_hmac(key: &[u8], payload: &[u8]) -> [u8; 32] {
+    let mut mac = ReasoningHmac::new_from_slice(key).expect("HMAC accepts keys of any size");
+    mac.update(payload);
+    mac.finalize().into_bytes().into()
 }
 
-/// Decode a gateway signature back into a Responses reasoning input item.
-/// Returns `None` for foreign signatures, mismatched fingerprints, and any
-/// item that lacks replayable `encrypted_content`.
-pub(crate) fn decode_openai_reasoning_signature(
-    signature: &str,
-    context: Option<&ReasoningSignatureContext>,
-) -> Option<Value> {
-    let encoded = signature.trim().strip_prefix(REASONING_SIGNATURE_PREFIX)?;
-    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
-    let payload: Value = serde_json::from_slice(&bytes).ok()?;
-    if payload.get("v").and_then(Value::as_u64) != Some(1) {
-        return None;
-    }
-    if let Some(context) = context {
-        if !context.accepts(payload.get("fp").and_then(Value::as_str)) {
-            return None;
-        }
-    }
-    let item = payload.get("item")?;
-    if item.get("type").and_then(Value::as_str) != Some("reasoning") {
-        return None;
-    }
+fn verify_reasoning_hmac(key: &[u8], payload: &[u8], expected: &[u8]) -> bool {
+    let mut mac = ReasoningHmac::new_from_slice(key).expect("HMAC accepts keys of any size");
+    mac.update(payload);
+    mac.verify_slice(expected).is_ok()
+}
+
+/// Rebuild the minimal replay item the upstream accepts from whichever shape
+/// reached us (a raw Responses item on encode, a decoded envelope item on
+/// decode). `None` when there is no non-empty `encrypted_content`.
+fn pack_reasoning_replay_item(item: &Value) -> Option<Value> {
     let encrypted = item
         .get("encrypted_content")
         .and_then(Value::as_str)?
@@ -878,6 +948,124 @@ pub(crate) fn decode_openai_reasoning_signature(
         replay.insert("summary".to_string(), summary);
     }
     Some(Value::Object(replay))
+}
+
+fn decode_reasoning_replay_item(item: &Value) -> Option<Value> {
+    if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+        return None;
+    }
+    pack_reasoning_replay_item(item)
+}
+
+/// Pack the original Responses reasoning item into a single signature string.
+/// The item is replayed verbatim (`id` + `encrypted_content` + `summary`) so the
+/// upstream can verify it; no synthetic id is ever invented by the gateway.
+///
+/// With a signed context this emits the authenticated `ccgw-r2.` envelope.
+/// Without one it falls back to the legacy unauthenticated `ccgw-r1.` shape so
+/// existing unit tests (and hypothetical non-proxy callers) keep working.
+pub(crate) fn encode_openai_reasoning_signature(
+    item: &Value,
+    context: Option<&ReasoningSignatureContext>,
+) -> Option<String> {
+    let replay = pack_reasoning_replay_item(item)?;
+
+    if let Some((key, scope)) = context.and_then(|context| {
+        context
+            .signing_key()
+            .and_then(|key| context.scope.as_ref().map(|scope| (key, scope)))
+    }) {
+        let payload = json!({
+            "v": 2,
+            "scope": scope.binding_string(),
+            "item": replay,
+        });
+        let payload_bytes = serde_json::to_vec(&payload).ok()?;
+        let mac = reasoning_hmac(key.as_ref(), &payload_bytes);
+        return Some(format!(
+            "{REASONING_SIGNATURE_PREFIX_V2}{}.{}",
+            URL_SAFE_NO_PAD.encode(payload_bytes),
+            URL_SAFE_NO_PAD.encode(mac)
+        ));
+    }
+
+    let mut payload = Map::new();
+    payload.insert("v".to_string(), json!(1));
+    if let Some(fingerprint) = context.and_then(ReasoningSignatureContext::fingerprint) {
+        payload.insert("fp".to_string(), Value::String(fingerprint));
+    }
+    payload.insert("item".to_string(), replay);
+
+    let bytes = serde_json::to_vec(&Value::Object(payload)).ok()?;
+    Some(format!(
+        "{REASONING_SIGNATURE_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(bytes)
+    ))
+}
+
+fn decode_v1_reasoning_signature(
+    encoded: &str,
+    context: Option<&ReasoningSignatureContext>,
+) -> Option<Value> {
+    // A gateway with a signing key must never trust an unauthenticated
+    // envelope: anyone able to craft one could smuggle an arbitrary
+    // `encrypted_content` blob into an upstream request.
+    if context.is_some_and(|context| context.signing_key().is_some()) {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    let payload: Value = serde_json::from_slice(&bytes).ok()?;
+    if payload.get("v").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    if let Some(context) = context {
+        if !context.accepts(payload.get("fp").and_then(Value::as_str)) {
+            return None;
+        }
+    }
+    decode_reasoning_replay_item(payload.get("item")?)
+}
+
+fn decode_v2_reasoning_signature(
+    encoded: &str,
+    context: &ReasoningSignatureContext,
+) -> Option<Value> {
+    let (payload_encoded, mac_encoded) = encoded.split_once('.')?;
+    let key = context.signing_key()?;
+    let scope = context.scope.as_ref()?;
+    let payload_bytes = URL_SAFE_NO_PAD.decode(payload_encoded).ok()?;
+    let mac = URL_SAFE_NO_PAD.decode(mac_encoded).ok()?;
+    if mac.len() != 32 || !verify_reasoning_hmac(key.as_ref(), &payload_bytes, &mac) {
+        return None;
+    }
+    let payload: Value = serde_json::from_slice(&payload_bytes).ok()?;
+    if payload.get("v").and_then(Value::as_u64) != Some(2) {
+        return None;
+    }
+    if payload.get("scope").and_then(Value::as_str) != Some(scope.binding_string().as_str()) {
+        return None;
+    }
+    decode_reasoning_replay_item(payload.get("item")?)
+}
+
+/// Decode a gateway signature back into a Responses reasoning input item.
+/// Returns `None` for foreign signatures, mismatched scopes/fingerprints, and
+/// any item that lacks replayable `encrypted_content`.
+pub(crate) fn decode_openai_reasoning_signature(
+    signature: &str,
+    context: Option<&ReasoningSignatureContext>,
+) -> Option<Value> {
+    let signature = signature.trim();
+    if signature.len() > MAX_REASONING_SIGNATURE_BYTES {
+        return None;
+    }
+    if let Some(encoded) = signature.strip_prefix(REASONING_SIGNATURE_PREFIX_V2) {
+        return decode_v2_reasoning_signature(encoded, context?);
+    }
+    if let Some(encoded) = signature.strip_prefix(REASONING_SIGNATURE_PREFIX) {
+        return decode_v1_reasoning_signature(encoded, context);
+    }
+    None
 }
 
 pub(crate) fn reasoning_item_from_anthropic_block(
@@ -951,6 +1139,8 @@ fn normalize_openai_metadata(body: &mut Map<String, Value>) {
     }
 }
 
+/// Whether `model` belongs to an OpenAI reasoning family the gateway knows how
+/// to normalize. The GPT-6 family is recognized alongside o-series / GPT-5.
 fn is_openai_reasoning_model(model: &str) -> bool {
     let name = model
         .rsplit('/')
@@ -961,35 +1151,166 @@ fn is_openai_reasoning_model(model: &str) -> bool {
         || name.starts_with("o3")
         || name.starts_with("o4")
         || name.starts_with("gpt-5")
+        || name.starts_with("gpt-6")
+}
+
+/// GPT-6.1 Terra / GPT-6 Luna: the full effort ladder.
+const GPT6_FULL_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+/// GPT-6.2 Astra / Sol: reject `none` and `minimal`.
+const GPT6_2_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// Pre-GPT-6 heuristic shared by o-series, GPT-5 and unrecognized GPT-6
+/// variants: `minimal` is accepted, `xhigh`/`max` clamp to `high`.
+const LEGACY_REASONING_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high"];
+
+/// Resolve the ascending effort ladder a target model accepts, or `None` when
+/// the model is not a known reasoning family (sampling stays meaningful).
+///
+/// The table is deliberately small: only model families with a confirmed
+/// difference are listed. Unknown GPT-6 variants keep the legacy heuristic
+/// instead of guessing a new ladder.
+fn reasoning_efforts_for_model(model: &str) -> Option<&'static [&'static str]> {
+    let name = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    if name.starts_with("gpt-6.2-astra") || name.starts_with("gpt-6.2-sol") {
+        Some(GPT6_2_EFFORTS)
+    } else if name.starts_with("gpt-6.1-terra") || name.starts_with("gpt-6-luna") {
+        Some(GPT6_FULL_EFFORTS)
+    } else if is_openai_reasoning_model(&name) {
+        Some(LEGACY_REASONING_EFFORTS)
+    } else {
+        None
+    }
+}
+
+/// Clamp a requested effort onto a model's supported ladder.
+///
+/// `None` means "omit the reasoning config": the only case is `none` on a
+/// model that rejects it, where forwarding the literal would 400 and the
+/// upstream default (reasoning on) is the safest deterministic outcome.
+fn clamp_reasoning_effort(
+    requested: &str,
+    efforts: &'static [&'static str],
+) -> Option<&'static str> {
+    if let Some(supported) = efforts.iter().copied().find(|level| *level == requested) {
+        return Some(supported);
+    }
+    match requested {
+        "none" => None,
+        // `minimal` sits below GPT-6.2's lowest rung: clamp up to the lowest
+        // available level rather than silently disabling reasoning.
+        "minimal" => efforts.iter().copied().find(|level| *level != "none"),
+        // `xhigh`/`max` clamp down to the strongest supported level.
+        "xhigh" | "max" => efforts.last().copied(),
+        // Unrecognized levels settle on `medium` (or the nearest rung).
+        _ => efforts
+            .iter()
+            .copied()
+            .find(|level| *level == "medium")
+            .or_else(|| efforts.iter().copied().find(|level| *level == "high"))
+            .or_else(|| efforts.last().copied()),
+    }
+}
+
+/// Whether reasoning ends up active upstream after effort normalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReasoningState {
+    /// Not a known reasoning family: do not touch sampling parameters.
+    Unsupported,
+    /// Reasoning explicitly disabled (`effort: "none"`); sampling is valid.
+    Disabled,
+    /// Reasoning on: an explicit effort, or the model's non-none default.
+    Active,
+}
+
+fn write_reasoning_effort(body: &mut Map<String, Value>, effort: &str) {
+    if let Some(reasoning) = body.get_mut("reasoning").and_then(Value::as_object_mut) {
+        if reasoning.contains_key("effort") {
+            reasoning.insert("effort".to_string(), Value::String(effort.to_string()));
+        }
+    }
+    if body.contains_key("reasoning_effort") {
+        body.insert(
+            "reasoning_effort".to_string(),
+            Value::String(effort.to_string()),
+        );
+    }
+}
+
+/// Resolve the request's effective effort against the target model's ladder,
+/// rewriting the wire field(s) in place. The returned state decides sampling
+/// compatibility.
+fn normalize_reasoning_effort(body: &mut Map<String, Value>, model: &str) -> ReasoningState {
+    let Some(efforts) = reasoning_efforts_for_model(model) else {
+        return ReasoningState::Unsupported;
+    };
+    let nested_effort = body
+        .get("reasoning")
+        .and_then(|reasoning| reasoning.get("effort"))
+        .and_then(Value::as_str);
+    let flat_effort = body.get("reasoning_effort").and_then(Value::as_str);
+    let Some(requested) = nested_effort.or(flat_effort).map(str::to_ascii_lowercase) else {
+        // A reasoning family's default effort is never `none` (o-series and
+        // GPT-5 default to medium), so sampling is already incompatible.
+        return ReasoningState::Active;
+    };
+    match clamp_reasoning_effort(&requested, efforts) {
+        Some(effort) => {
+            write_reasoning_effort(body, effort);
+            if effort == "none" {
+                ReasoningState::Disabled
+            } else {
+                ReasoningState::Active
+            }
+        }
+        None => {
+            // The model rejects `none`; drop the whole config so the upstream
+            // default applies instead of forwarding an invalid literal.
+            body.remove("reasoning");
+            body.remove("reasoning_effort");
+            ReasoningState::Active
+        }
+    }
+}
+
+fn remove_openai_logprobs_include(body: &mut Map<String, Value>) {
+    if let Some(include) = body.get_mut("include").and_then(Value::as_array_mut) {
+        include.retain(|entry| {
+            !entry
+                .as_str()
+                .is_some_and(|value| value.to_ascii_lowercase().contains("logprobs"))
+        });
+    }
 }
 
 fn normalize_openai_reasoning_sampling(
     body: &mut Map<String, Value>,
     model: &str,
     protocol: ProviderProtocol,
+    policy: OpenAiTargetPolicy,
 ) {
     if !matches!(
         protocol,
         ProviderProtocol::OpenAiChatCompletions | ProviderProtocol::OpenAiResponses
-    ) || !is_openai_reasoning_model(model)
-    {
+    ) {
         return;
     }
-    // `effort: "none"` (either shape) is an explicit opt-out of reasoning,
-    // where sampling parameters are meaningful again.
-    let reasoning_disabled = body
-        .get("reasoning")
-        .and_then(|reasoning| reasoning.get("effort"))
-        .and_then(Value::as_str)
-        == Some("none")
-        || body.get("reasoning_effort").and_then(Value::as_str) == Some("none");
-    if reasoning_disabled {
+    // Third-party native passthrough: the gateway neither knows the upstream's
+    // capabilities nor authored the reasoning parameter, so never rewrite a
+    // deliberate client request.
+    if policy == OpenAiTargetPolicy::NativePassthrough {
         return;
     }
-    // OpenAI reasoning families reject fixed sampling even when the request
-    // does not spell out `reasoning`/`reasoning_effort` (for example an
-    // Anthropic request converted with only `temperature`). Model capability,
-    // not the presence of a reasoning field, decides.
+    if normalize_reasoning_effort(body, model) != ReasoningState::Active {
+        return;
+    }
+    // When reasoning is active (explicitly requested, requested by protocol
+    // conversion, or the model default), fixed sampling is incompatible with
+    // the OpenAI contract. The decision follows the *effective* effort, not
+    // the presence of a field. Converted third-party bodies are included: the
+    // gateway authored their reasoning parameter.
     for key in [
         "temperature",
         "top_p",
@@ -1001,15 +1322,38 @@ fn normalize_openai_reasoning_sampling(
     ] {
         body.remove(key);
     }
+    if protocol == ProviderProtocol::OpenAiResponses {
+        remove_openai_logprobs_include(body);
+    }
+}
+
+/// How much of the OpenAI capability contract to enforce for a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenAiTargetPolicy {
+    /// Official OpenAI endpoint (`api.openai.com`). The model ladder and
+    /// sampling rules are authoritative.
+    Official,
+    /// Third-party OpenAI-compatible provider reached through protocol
+    /// conversion: the gateway authored the reasoning parameter, so resolve it
+    /// against the model and drop incompatible sampling.
+    Converted,
+    /// Third-party OpenAI-compatible provider reached in its native protocol.
+    /// Its capabilities are unknown; the body is forwarded untouched.
+    NativePassthrough,
 }
 
 /// Apply the capability normalization every OpenAI-target request needs,
 /// regardless of whether the body was converted or passed through. Kept
 /// separate from the converters so same-protocol traffic gets the same guard.
+///
+/// `metadata` is normalized for every policy (OpenAI requires a flat string
+/// map; this was the historical behavior). Reasoning-effort and
+/// sampling-parameter rewriting is governed by `policy`.
 pub fn normalize_openai_request_for_target(
     body: &mut Value,
     model: &str,
     protocol: ProviderProtocol,
+    policy: OpenAiTargetPolicy,
 ) {
     if protocol == ProviderProtocol::AnthropicMessages {
         return;
@@ -1018,7 +1362,7 @@ pub fn normalize_openai_request_for_target(
         return;
     };
     normalize_openai_metadata(map);
-    normalize_openai_reasoning_sampling(map, model, protocol);
+    normalize_openai_reasoning_sampling(map, model, protocol, policy);
 }
 
 pub fn openai_error_to_anthropic(body: &Value) -> Value {
@@ -2157,9 +2501,15 @@ pub fn anthropic_request_to_openai_response_with_options(
                             let arguments =
                                 serde_json::to_string(block.get("input").unwrap_or(&json!({})))
                                     .unwrap_or_else(|_| "{}".to_string());
+                            // Only `call_id` is required on a replayed
+                            // `function_call` input item; `id` is optional. The
+                            // Anthropic block carries a single id, so replay it
+                            // as `call_id` and leave `id` out instead of
+                            // fabricating a second alias (see
+                            // `openai_responses_response_to_anthropic`, which
+                            // treats `call_id` as canonical).
                             input.push(json!({
                                 "type": "function_call",
-                                "id": json_string_or(block.get("id"), "call"),
                                 "call_id": json_string_or(block.get("id"), "call"),
                                 "name": json_string_or(block.get("name"), "tool"),
                                 "arguments": arguments
@@ -2505,7 +2855,12 @@ pub fn openai_responses_response_to_anthropic_with_context(
                         };
                         content.push(json!({
                             "type": "tool_use",
-                            "id": json_string_or(block.get("id").or_else(|| block.get("call_id")), "tool"),
+                            // `call_id` is the id tool results reference, so it
+                            // is the canonical Anthropic `tool_use.id`. The
+                            // upstream `id` (`fc_*`) is a different alias and
+                            // must not shadow it, or the following
+                            // `function_call_output.call_id` stops matching.
+                            "id": json_string_or(block.get("call_id").or_else(|| block.get("id")), "tool"),
                             "name": json_string_or(block.get("name"), "tool"),
                             "input": input
                         }));
@@ -2793,7 +3148,9 @@ pub fn anthropic_response_to_openai_response(body: &Value, model: &str) -> Value
                     .to_string();
                 // Responses models emit each function call as its own output
                 // item; nesting it inside a message's content hides it from
-                // standard clients.
+                // standard clients. Anthropic exposes one id, so it is both
+                // the item `id` and the `call_id` (the association clients
+                // reference); no separate `fc_*` id exists to preserve.
                 output.push(json!({
                     "id": call_id,
                     "type": "function_call",
@@ -3774,6 +4131,214 @@ mod tests {
     }
 
     #[test]
+    fn openai_responses_response_to_anthropic_prefers_call_id_over_item_id() {
+        // Upstream function-call items expose a distinct item `id` (`fc_*`)
+        // and `call_id` (`call_*`). `call_id` is what the following tool
+        // result references, so it must become the Anthropic `tool_use.id`.
+        let converted = openai_responses_response_to_anthropic(
+            &json!({
+                "id": "resp_tool",
+                "status": "completed",
+                "output": [{
+                    "id": "fc_example",
+                    "call_id": "call_example",
+                    "type": "function_call",
+                    "name": "lookup",
+                    "arguments": "{\"q\":1}"
+                }],
+                "usage": { "input_tokens": 8, "output_tokens": 1 }
+            }),
+            "test-model",
+        );
+
+        assert_eq!(converted["content"][0]["type"], json!("tool_use"));
+        assert_eq!(converted["content"][0]["id"], json!("call_example"));
+        assert_eq!(converted["content"][0]["name"], json!("lookup"));
+        assert_eq!(converted["content"][0]["input"], json!({ "q": 1 }));
+    }
+
+    #[test]
+    fn openai_responses_request_to_anthropic_prefers_call_id_over_item_id() {
+        let converted = openai_responses_request_to_anthropic(&json!({
+            "input": [{
+                "type": "function_call",
+                "id": "fc_example",
+                "call_id": "call_example",
+                "name": "lookup",
+                "arguments": "{\"q\":1}"
+            }]
+        }));
+
+        assert_eq!(
+            converted["messages"][0]["content"][0]["id"],
+            json!("call_example")
+        );
+        assert_eq!(
+            converted["messages"][0]["content"][0]["input"],
+            json!({ "q": 1 })
+        );
+    }
+
+    #[test]
+    fn anthropic_request_to_openai_response_replays_tool_use_id_as_call_id() {
+        let converted = anthropic_request_to_openai_response(&json!({
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call_example",
+                        "name": "lookup",
+                        "input": { "q": 1 }
+                    }]
+                },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call_example",
+                        "content": "42"
+                    }]
+                }
+            ]
+        }));
+
+        let input = converted["input"].as_array().expect("input array");
+        assert_eq!(input[0]["type"], json!("function_call"));
+        assert_eq!(input[0]["call_id"], json!("call_example"));
+        // Do not fabricate a second `fc_*` alias: `id` is optional on input
+        // items and replaying the call id there would create a foreign id.
+        assert!(input[0].get("id").is_none());
+        assert_eq!(input[1]["type"], json!("function_call_output"));
+        assert_eq!(input[1]["call_id"], json!("call_example"));
+        assert_eq!(input[1]["output"], json!("42"));
+    }
+
+    #[test]
+    fn responses_function_call_call_id_survives_replay_round_trip() {
+        let anthropic = openai_responses_request_to_anthropic(&json!({
+            "input": [{
+                "type": "function_call",
+                "id": "fc_example",
+                "call_id": "call_example",
+                "name": "lookup",
+                "arguments": "{\"q\":1}"
+            }]
+        }));
+        assert_eq!(
+            anthropic["messages"][0]["content"][0]["id"],
+            json!("call_example")
+        );
+
+        let responses = anthropic_request_to_openai_response(&anthropic);
+        assert_eq!(
+            responses["input"][0]["call_id"],
+            json!("call_example"),
+            "replay must keep the original call id, not the item alias"
+        );
+        assert!(responses["input"][0].get("id").is_none());
+    }
+
+    #[test]
+    fn anthropic_request_to_openai_response_replays_three_rounds_of_reasoning_and_tools() {
+        fn signed_thinking(text: &str, round: usize) -> Value {
+            let item = json!({
+                "type": "reasoning",
+                "id": format!("rs_round_{round}"),
+                "encrypted_content": format!("enc_round_{round}"),
+                "summary": [{ "type": "summary_text", "text": text }]
+            });
+            let signature =
+                encode_openai_reasoning_signature(&item, None).expect("reasoning signature");
+            json!({
+                "type": "thinking",
+                "thinking": text,
+                "signature": signature
+            })
+        }
+
+        let mut messages = Vec::new();
+        for round in 1..=3 {
+            messages.push(json!({
+                "role": "user",
+                "content": [{ "type": "text", "text": format!("ask {round}") }]
+            }));
+            messages.push(json!({
+                "role": "assistant",
+                "content": [
+                    signed_thinking(&format!("plan {round}"), round),
+                    {
+                        "type": "tool_use",
+                        "id": format!("call_{round}"),
+                        "name": "lookup",
+                        "input": { "round": round }
+                    }
+                ]
+            }));
+            messages.push(json!({
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": format!("call_{round}"),
+                    "content": format!("result {round}")
+                }]
+            }));
+        }
+
+        let converted = anthropic_request_to_openai_response(&json!({ "messages": messages }));
+        let input = converted["input"].as_array().expect("input array");
+
+        let mut cursor = 0usize;
+        for round in 1..=3 {
+            // user message
+            assert_eq!(input[cursor]["type"], json!("message"), "round {round}");
+            assert_eq!(
+                input[cursor]["content"][0]["text"],
+                json!(format!("ask {round}"))
+            );
+            cursor += 1;
+            // reasoning item replayed from the gateway signature
+            assert_eq!(input[cursor]["type"], json!("reasoning"), "round {round}");
+            assert_eq!(
+                input[cursor]["encrypted_content"],
+                json!(format!("enc_round_{round}"))
+            );
+            cursor += 1;
+            // function_call keyed by the call id, in history order
+            assert_eq!(
+                input[cursor]["type"],
+                json!("function_call"),
+                "round {round}"
+            );
+            assert_eq!(
+                input[cursor]["call_id"],
+                json!(format!("call_{round}")),
+                "round {round} call association"
+            );
+            assert!(input[cursor].get("id").is_none());
+            assert_eq!(
+                input[cursor]["arguments"],
+                json!(format!("{{\"round\":{round}}}"))
+            );
+            cursor += 1;
+            // following tool result references the same call id
+            assert_eq!(
+                input[cursor]["type"],
+                json!("function_call_output"),
+                "round {round}"
+            );
+            assert_eq!(
+                input[cursor]["call_id"],
+                json!(format!("call_{round}")),
+                "round {round} output association"
+            );
+            assert_eq!(input[cursor]["output"], json!(format!("result {round}")));
+            cursor += 1;
+        }
+        assert_eq!(cursor, input.len(), "no extra input items");
+    }
+
+    #[test]
     fn anthropic_request_to_openai_response_replays_signed_reasoning_and_multimodal_parts() {
         let reasoning_item = json!({
             "type": "reasoning",
@@ -3893,6 +4458,350 @@ mod tests {
                 Some(&ReasoningSignatureContext::new("provider-a", "gpt-5.2")),
             ),
             Some(item.clone())
+        );
+    }
+
+    fn signed_test_context(
+        provider: &str,
+        model: &str,
+        protocol: &str,
+        api_key: Option<&str>,
+        client_key_id: i64,
+        base_url: &str,
+        key_seed: u8,
+    ) -> ReasoningSignatureContext {
+        ReasoningSignatureContext::signed(
+            std::sync::Arc::new([key_seed; 32]),
+            ReasoningSignatureScope::new(
+                provider,
+                model,
+                protocol,
+                api_key,
+                client_key_id,
+                base_url,
+            ),
+        )
+    }
+
+    #[test]
+    fn signed_reasoning_signature_round_trips_with_matching_scope() {
+        let item = json!({
+            "type": "reasoning",
+            "id": "rs_original",
+            "encrypted_content": "enc_original",
+            "summary": [{ "type": "summary_text", "text": "plan" }]
+        });
+        let context = signed_test_context(
+            "provider-a",
+            "gpt-5.2",
+            "openai-responses",
+            Some("sk-upstream-secret"),
+            42,
+            "https://api.example.com/v1",
+            7,
+        );
+        let signature =
+            encode_openai_reasoning_signature(&item, Some(&context)).expect("signature");
+        assert!(
+            signature.starts_with(REASONING_SIGNATURE_PREFIX_V2),
+            "a signed context must emit an authenticated envelope"
+        );
+
+        let encoded = signature
+            .strip_prefix(REASONING_SIGNATURE_PREFIX_V2)
+            .expect("v2 body");
+        let (payload_segment, mac_segment) = encoded.split_once('.').expect("payload.mac");
+        assert_eq!(URL_SAFE_NO_PAD.decode(mac_segment).expect("mac").len(), 32);
+        let payload: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload_segment).expect("payload"))
+                .expect("payload json");
+        assert_eq!(payload["v"], json!(2));
+        let scope = payload["scope"].as_str().expect("scope string");
+        assert!(scope.contains(&upstream_credential_fingerprint(Some("sk-upstream-secret"))));
+        assert!(!scope.contains("sk-upstream-secret"), "no raw key in scope");
+        assert_eq!(scope.split('\u{1f}').count(), 6);
+
+        assert_eq!(
+            decode_openai_reasoning_signature(&signature, Some(&context)),
+            Some(item)
+        );
+    }
+
+    #[test]
+    fn signed_reasoning_signature_rejects_scope_mismatch() {
+        let item = json!({
+            "type": "reasoning",
+            "id": "rs_original",
+            "encrypted_content": "enc_original"
+        });
+        let context = signed_test_context(
+            "provider-a",
+            "gpt-5.2",
+            "openai-responses",
+            Some("key-a"),
+            1,
+            "https://a.example/v1",
+            7,
+        );
+        let signature =
+            encode_openai_reasoning_signature(&item, Some(&context)).expect("signature");
+
+        let mismatches = [
+            signed_test_context(
+                "provider-b",
+                "gpt-5.2",
+                "openai-responses",
+                Some("key-a"),
+                1,
+                "https://a.example/v1",
+                7,
+            ),
+            signed_test_context(
+                "provider-a",
+                "gpt-5.1",
+                "openai-responses",
+                Some("key-a"),
+                1,
+                "https://a.example/v1",
+                7,
+            ),
+            signed_test_context(
+                "provider-a",
+                "gpt-5.2",
+                "openai-chat",
+                Some("key-a"),
+                1,
+                "https://a.example/v1",
+                7,
+            ),
+            signed_test_context(
+                "provider-a",
+                "gpt-5.2",
+                "openai-responses",
+                Some("key-b"),
+                1,
+                "https://a.example/v1",
+                7,
+            ),
+            signed_test_context(
+                "provider-a",
+                "gpt-5.2",
+                "openai-responses",
+                None,
+                1,
+                "https://a.example/v1",
+                7,
+            ),
+            signed_test_context(
+                "provider-a",
+                "gpt-5.2",
+                "openai-responses",
+                Some("key-a"),
+                2,
+                "https://a.example/v1",
+                7,
+            ),
+            signed_test_context(
+                "provider-a",
+                "gpt-5.2",
+                "openai-responses",
+                Some("key-a"),
+                1,
+                "https://b.example/v1",
+                7,
+            ),
+            signed_test_context(
+                "provider-a",
+                "gpt-5.2",
+                "openai-responses",
+                Some("key-a"),
+                1,
+                "https://a.example/v1",
+                8,
+            ),
+        ];
+        for mismatch in mismatches {
+            assert!(
+                decode_openai_reasoning_signature(&signature, Some(&mismatch)).is_none(),
+                "signature must not validate outside its exact scope"
+            );
+        }
+        assert_eq!(
+            decode_openai_reasoning_signature(&signature, Some(&context)),
+            Some(item)
+        );
+    }
+
+    #[test]
+    fn signed_reasoning_signature_rejects_tampered_payload_or_mac() {
+        let item = json!({
+            "type": "reasoning",
+            "id": "rs_original",
+            "encrypted_content": "enc_original"
+        });
+        let context = signed_test_context(
+            "provider-a",
+            "gpt-5.2",
+            "openai-responses",
+            Some("key-a"),
+            1,
+            "https://a.example/v1",
+            7,
+        );
+        let signature =
+            encode_openai_reasoning_signature(&item, Some(&context)).expect("signature");
+        let encoded = signature
+            .strip_prefix(REASONING_SIGNATURE_PREFIX_V2)
+            .expect("v2 body");
+        let (payload_segment, mac_segment) = encoded.split_once('.').expect("payload.mac");
+
+        let bad_mac = format!(
+            "{REASONING_SIGNATURE_PREFIX_V2}{payload_segment}.{}",
+            URL_SAFE_NO_PAD.encode([0_u8; 32])
+        );
+        assert!(
+            decode_openai_reasoning_signature(&bad_mac, Some(&context)).is_none(),
+            "MAC mismatch must be rejected"
+        );
+
+        let mut tampered = URL_SAFE_NO_PAD.decode(payload_segment).expect("payload");
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        let bad_payload = format!(
+            "{REASONING_SIGNATURE_PREFIX_V2}{}.{mac_segment}",
+            URL_SAFE_NO_PAD.encode(&tampered)
+        );
+        assert!(
+            decode_openai_reasoning_signature(&bad_payload, Some(&context)).is_none(),
+            "payload tampering must invalidate the MAC"
+        );
+
+        let truncated = format!(
+            "{REASONING_SIGNATURE_PREFIX_V2}{payload_segment}.{}",
+            &mac_segment[..mac_segment.len() - 2]
+        );
+        assert!(
+            decode_openai_reasoning_signature(&truncated, Some(&context)).is_none(),
+            "truncated MACs must be rejected"
+        );
+    }
+
+    #[test]
+    fn legacy_reasoning_signatures_are_only_accepted_without_a_signing_key() {
+        let item = json!({
+            "type": "reasoning",
+            "id": "rs_original",
+            "encrypted_content": "enc_original"
+        });
+        let legacy_context = ReasoningSignatureContext::new("provider-a", "gpt-5.2");
+        let legacy =
+            encode_openai_reasoning_signature(&item, Some(&legacy_context)).expect("signature");
+        assert!(legacy.starts_with(REASONING_SIGNATURE_PREFIX));
+
+        let signed = signed_test_context(
+            "provider-a",
+            "gpt-5.2",
+            "openai-responses",
+            None,
+            1,
+            "https://a.example/v1",
+            7,
+        );
+        assert!(
+            decode_openai_reasoning_signature(&legacy, Some(&signed)).is_none(),
+            "production (signing key present) must reject unauthenticated v1 envelopes"
+        );
+        assert_eq!(
+            decode_openai_reasoning_signature(&legacy, Some(&legacy_context)),
+            Some(item.clone())
+        );
+        assert_eq!(decode_openai_reasoning_signature(&legacy, None), Some(item));
+    }
+
+    #[test]
+    fn reasoning_signature_rejects_oversized_and_malformed_input() {
+        let context = signed_test_context(
+            "provider-a",
+            "gpt-5.2",
+            "openai-responses",
+            Some("key-a"),
+            1,
+            "https://a.example/v1",
+            7,
+        );
+        let oversized = format!(
+            "{REASONING_SIGNATURE_PREFIX_V2}{}",
+            "A".repeat(MAX_REASONING_SIGNATURE_BYTES)
+        );
+        assert!(decode_openai_reasoning_signature(&oversized, Some(&context)).is_none());
+        assert!(
+            decode_openai_reasoning_signature(
+                &format!("{REASONING_SIGNATURE_PREFIX_V2}not-base64"),
+                Some(&context)
+            )
+            .is_none()
+        );
+        assert!(
+            decode_openai_reasoning_signature(
+                &format!("{REASONING_SIGNATURE_PREFIX_V2}eyJ2IjoyfQ"),
+                Some(&context)
+            )
+            .is_none(),
+            "a v2 envelope without a MAC segment must be rejected"
+        );
+        assert!(
+            decode_openai_reasoning_signature(
+                &format!("{REASONING_SIGNATURE_PREFIX_V2}eyJ2IjoyfQ.c2ln"),
+                None
+            )
+            .is_none(),
+            "v2 requires a signing context"
+        );
+        assert!(
+            decode_openai_reasoning_signature("not-a-gateway-signature", Some(&context)).is_none()
+        );
+    }
+
+    #[test]
+    fn signed_reasoning_signature_requires_encrypted_content() {
+        let key = std::sync::Arc::new([7_u8; 32]);
+        let scope = ReasoningSignatureScope::new(
+            "provider-a",
+            "gpt-5.2",
+            "openai-responses",
+            Some("key-a"),
+            1,
+            "https://a.example/v1",
+        );
+        let context = ReasoningSignatureContext::signed(key.clone(), scope.clone());
+
+        assert!(
+            encode_openai_reasoning_signature(&json!({ "type": "reasoning" }), Some(&context))
+                .is_none()
+        );
+        assert!(
+            encode_openai_reasoning_signature(
+                &json!({ "type": "reasoning", "encrypted_content": "   " }),
+                Some(&context)
+            )
+            .is_none()
+        );
+
+        let payload = json!({
+            "v": 2,
+            "scope": scope.binding_string(),
+            "item": { "type": "reasoning" }
+        });
+        let payload_bytes = serde_json::to_vec(&payload).expect("payload");
+        let mac = reasoning_hmac(key.as_ref(), &payload_bytes);
+        let signature = format!(
+            "{REASONING_SIGNATURE_PREFIX_V2}{}.{}",
+            URL_SAFE_NO_PAD.encode(&payload_bytes),
+            URL_SAFE_NO_PAD.encode(mac)
+        );
+        assert!(
+            decode_openai_reasoning_signature(&signature, Some(&context)).is_none(),
+            "an authenticated envelope without encrypted_content is not replayable"
         );
     }
 
@@ -5206,6 +6115,7 @@ mod tests {
             &mut body,
             "gpt-5.2",
             ProviderProtocol::OpenAiResponses,
+            OpenAiTargetPolicy::Official,
         );
 
         assert!(body.get("temperature").is_none());
@@ -5224,6 +6134,7 @@ mod tests {
             &mut anthropic,
             "claude-sonnet-4-5",
             ProviderProtocol::AnthropicMessages,
+            OpenAiTargetPolicy::Official,
         );
         assert_eq!(
             anthropic["metadata"],
@@ -5249,6 +6160,7 @@ mod tests {
             &mut body,
             "gpt-5.2",
             ProviderProtocol::OpenAiChatCompletions,
+            OpenAiTargetPolicy::Official,
         );
         for key in [
             "temperature",
@@ -5276,6 +6188,7 @@ mod tests {
             &mut nested,
             "gpt-5.2",
             ProviderProtocol::OpenAiResponses,
+            OpenAiTargetPolicy::Official,
         );
         assert_eq!(nested["temperature"], json!(0.2));
         assert_eq!(nested["top_p"], json!(0.8));
@@ -5289,6 +6202,7 @@ mod tests {
             &mut flat,
             "gpt-5.2",
             ProviderProtocol::OpenAiChatCompletions,
+            OpenAiTargetPolicy::Official,
         );
         assert_eq!(flat["temperature"], json!(0.3));
     }
@@ -5305,8 +6219,223 @@ mod tests {
             &mut body,
             "gpt-4.1",
             ProviderProtocol::OpenAiChatCompletions,
+            OpenAiTargetPolicy::Official,
         );
         assert_eq!(body["temperature"], json!(0.2));
         assert_eq!(body["top_p"], json!(0.8));
+    }
+
+    fn normalized_openai_body(
+        body: Value,
+        model: &str,
+        protocol: ProviderProtocol,
+        policy: OpenAiTargetPolicy,
+    ) -> Value {
+        let mut body = body;
+        normalize_openai_request_for_target(&mut body, model, protocol, policy);
+        body
+    }
+
+    #[test]
+    fn anthropic_thinking_preserves_high_effort_levels_for_conversion() {
+        // The converter emits the requested level verbatim; clamping to the
+        // target ladder is the capability pass's job because the target model
+        // is not known at conversion time.
+        let max = anthropic_request_to_openai_response(&json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "thinking": { "type": "enabled", "effort": "max" }
+        }));
+        assert_eq!(max["reasoning"]["effort"], json!("max"));
+        assert_eq!(max["reasoning"]["summary"], json!("auto"));
+
+        let xhigh = anthropic_request_to_openai_response(&json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "output_config": { "effort": "xhigh" }
+        }));
+        assert_eq!(xhigh["reasoning"]["effort"], json!("xhigh"));
+    }
+
+    #[test]
+    fn anthropic_thinking_disabled_does_not_emit_reasoning() {
+        let converted = anthropic_request_to_openai_response(&json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "thinking": { "type": "disabled" }
+        }));
+        assert!(converted.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn normalize_gpt_6_2_astra_keeps_supported_efforts() {
+        for effort in ["low", "medium", "high", "xhigh", "max"] {
+            let body = normalized_openai_body(
+                json!({
+                    "model": "gpt-6.2-astra",
+                    "reasoning": { "effort": effort, "summary": "detailed" }
+                }),
+                "gpt-6.2-astra",
+                ProviderProtocol::OpenAiResponses,
+                OpenAiTargetPolicy::Official,
+            );
+            assert_eq!(
+                body["reasoning"]["effort"],
+                json!(effort),
+                "effort {effort} must survive for GPT-6.2 Astra"
+            );
+            assert_eq!(body["reasoning"]["summary"], json!("detailed"));
+        }
+    }
+
+    #[test]
+    fn normalize_gpt_6_2_minimal_clamps_to_low() {
+        for model in [
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.2-sol-2026-01",
+            "openai/gpt-6.2-astra-2026-05",
+        ] {
+            let body = normalized_openai_body(
+                json!({ "reasoning_effort": "minimal", "temperature": 0.5 }),
+                model,
+                ProviderProtocol::OpenAiChatCompletions,
+                OpenAiTargetPolicy::Official,
+            );
+            assert_eq!(body["reasoning_effort"], json!("low"), "{model}");
+            assert!(body.get("temperature").is_none(), "{model}");
+        }
+    }
+
+    #[test]
+    fn normalize_gpt_6_2_drops_unsupported_none_instead_of_sending_it() {
+        let body = normalized_openai_body(
+            json!({
+                "reasoning": { "effort": "none" },
+                "reasoning_effort": "none",
+                "temperature": 0.2
+            }),
+            "gpt-6.2-astra",
+            ProviderProtocol::OpenAiResponses,
+            OpenAiTargetPolicy::Official,
+        );
+        assert!(body.get("reasoning").is_none());
+        assert!(body.get("reasoning_effort").is_none());
+        // Omitting `none` falls back to the model default (reasoning on), so
+        // fixed sampling is still incompatible.
+        assert!(body.get("temperature").is_none());
+    }
+
+    #[test]
+    fn normalize_gpt_6_1_terra_and_gpt_6_luna_keep_full_ladder() {
+        for model in ["gpt-6.1-terra", "gpt-6.1-terra-2026-03", "gpt-6-luna"] {
+            for effort in ["none", "low", "medium", "high", "xhigh", "max"] {
+                let body = normalized_openai_body(
+                    json!({ "reasoning": { "effort": effort } }),
+                    model,
+                    ProviderProtocol::OpenAiResponses,
+                    OpenAiTargetPolicy::Official,
+                );
+                assert_eq!(body["reasoning"]["effort"], json!(effort), "{model}");
+            }
+            // `none` disables reasoning, so sampling parameters are valid.
+            let nested = normalized_openai_body(
+                json!({ "reasoning": { "effort": "none" }, "temperature": 0.2 }),
+                model,
+                ProviderProtocol::OpenAiResponses,
+                OpenAiTargetPolicy::Official,
+            );
+            assert_eq!(nested["temperature"], json!(0.2), "{model}");
+            let flat = normalized_openai_body(
+                json!({ "reasoning_effort": "none", "temperature": 0.2 }),
+                model,
+                ProviderProtocol::OpenAiChatCompletions,
+                OpenAiTargetPolicy::Official,
+            );
+            assert_eq!(flat["temperature"], json!(0.2), "{model}");
+        }
+    }
+
+    #[test]
+    fn normalize_legacy_reasoning_models_clamp_xhigh_and_max_to_high() {
+        for model in ["o3", "o4-mini", "gpt-5.2", "gpt-6"] {
+            for effort in ["xhigh", "max"] {
+                let body = normalized_openai_body(
+                    json!({ "reasoning": { "effort": effort } }),
+                    model,
+                    ProviderProtocol::OpenAiResponses,
+                    OpenAiTargetPolicy::Official,
+                );
+                assert_eq!(
+                    body["reasoning"]["effort"],
+                    json!("high"),
+                    "{model} {effort}"
+                );
+            }
+        }
+        // `minimal` belongs to the legacy ladder and passes through.
+        let body = normalized_openai_body(
+            json!({ "reasoning_effort": "minimal" }),
+            "o3",
+            ProviderProtocol::OpenAiChatCompletions,
+            OpenAiTargetPolicy::Official,
+        );
+        assert_eq!(body["reasoning_effort"], json!("minimal"));
+    }
+
+    #[test]
+    fn normalize_official_responses_removes_logprobs_include_entries() {
+        let body = normalized_openai_body(
+            json!({
+                "reasoning": { "effort": "high" },
+                "include": [
+                    "reasoning.encrypted_content",
+                    "message.output_text.logprobs"
+                ],
+                "temperature": 0.4
+            }),
+            "gpt-5.2",
+            ProviderProtocol::OpenAiResponses,
+            OpenAiTargetPolicy::Official,
+        );
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        assert!(body.get("temperature").is_none());
+    }
+
+    #[test]
+    fn normalize_third_party_native_passthrough_is_not_rewritten() {
+        let body = normalized_openai_body(
+            json!({
+                "reasoning": { "effort": "max" },
+                "reasoning_effort": "minimal",
+                "temperature": 0.2,
+                "top_p": 0.8
+            }),
+            "gpt-6.2-astra",
+            ProviderProtocol::OpenAiChatCompletions,
+            OpenAiTargetPolicy::NativePassthrough,
+        );
+        assert_eq!(body["reasoning"]["effort"], json!("max"));
+        assert_eq!(body["reasoning_effort"], json!("minimal"));
+        assert_eq!(body["temperature"], json!(0.2));
+        assert_eq!(body["top_p"], json!(0.8));
+    }
+
+    #[test]
+    fn normalize_converted_third_party_applies_capability_ladder() {
+        let gpt62 = normalized_openai_body(
+            json!({ "reasoning": { "effort": "xhigh" }, "temperature": 0.2 }),
+            "gpt-6.2-sol",
+            ProviderProtocol::OpenAiResponses,
+            OpenAiTargetPolicy::Converted,
+        );
+        assert_eq!(gpt62["reasoning"]["effort"], json!("xhigh"));
+        assert!(gpt62.get("temperature").is_none());
+
+        let legacy = normalized_openai_body(
+            json!({ "reasoning_effort": "max", "temperature": 0.2 }),
+            "gpt-5.2",
+            ProviderProtocol::OpenAiChatCompletions,
+            OpenAiTargetPolicy::Converted,
+        );
+        assert_eq!(legacy["reasoning_effort"], json!("high"));
+        assert!(legacy.get("temperature").is_none());
     }
 }

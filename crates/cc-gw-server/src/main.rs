@@ -32,12 +32,13 @@ use cc_gw_core::{
         save_config,
     },
     convert::{
-        OpenAiResponsesRequestOptions, ReasoningSignatureContext, anthropic_error_to_openai,
-        anthropic_request_to_openai_chat, anthropic_request_to_openai_response_with_options,
-        anthropic_response_to_openai_chat, anthropic_response_to_openai_response,
-        normalize_openai_request_for_target, openai_chat_request_to_anthropic,
-        openai_chat_response_to_anthropic, openai_error_to_anthropic,
-        openai_responses_request_to_anthropic, openai_responses_response_to_anthropic_with_context,
+        OpenAiResponsesRequestOptions, OpenAiTargetPolicy, ReasoningSignatureContext,
+        anthropic_error_to_openai, anthropic_request_to_openai_chat,
+        anthropic_request_to_openai_response_with_options, anthropic_response_to_openai_chat,
+        anthropic_response_to_openai_response, normalize_openai_request_for_target,
+        openai_chat_request_to_anthropic, openai_chat_response_to_anthropic,
+        openai_error_to_anthropic, openai_responses_request_to_anthropic,
+        openai_responses_response_to_anthropic_with_context,
     },
     events::{RecordEventInput, get_event_stats, list_events, record_event},
     health::{BackendHealthRegistry, FailoverPolicy},
@@ -87,6 +88,9 @@ mod web_middleware;
 struct AppState {
     config: Arc<RwLock<GatewayConfig>>,
     paths: Arc<GatewayPaths>,
+    /// HMAC key authenticating `ccgw-r2.` reasoning-state envelopes. Loaded
+    /// from `~/.cc-gw/reasoning.key` (or ephemeral if that fails).
+    reasoning_signature_key: Arc<[u8; 32]>,
     ui_root: Option<Arc<PathBuf>>,
     openai_compatibility_modes: Arc<Mutex<HashMap<String, OpenAiCompatibilityMode>>>,
     active_requests: Arc<AtomicU64>,
@@ -466,9 +470,30 @@ async fn main() -> Result<()> {
     let server_started_at_ms = chrono::Utc::now().timestamp_millis();
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
 
+    let reasoning_signature_key =
+        match cc_gw_core::reasoning_key::load_or_init_reasoning_key(&paths.home_dir) {
+            Ok(key) => Arc::new(key),
+            Err(error) => {
+                // An ephemeral key is safe: envelopes signed by the previous
+                // process simply fail authentication and reasoning state falls
+                // back to text/tool history. Never fail startup over this.
+                warn!(
+                    "failed to load or create reasoning signature key: {error}; \
+                     using an ephemeral key for this process"
+                );
+                let mut key = [0_u8; 32];
+                {
+                    use rand::RngCore;
+                    rand::rng().fill_bytes(&mut key);
+                }
+                Arc::new(key)
+            }
+        };
+
     let state = AppState {
         config: Arc::new(RwLock::new(config.clone())),
         paths: Arc::new(paths),
+        reasoning_signature_key,
         ui_root,
         openai_compatibility_modes: Arc::new(Mutex::new(HashMap::new())),
         active_requests: Arc::new(AtomicU64::new(0)),

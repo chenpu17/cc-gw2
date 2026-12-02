@@ -313,6 +313,7 @@ dependencies = [
  "brotli",
  "chrono",
  "futures-util",
+ "hmac",
  "indexmap",
  "mime_guess",
  "rand",
