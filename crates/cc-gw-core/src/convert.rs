@@ -975,15 +975,30 @@ fn normalize_openai_reasoning_sampling(
     {
         return;
     }
-    let reasoning_requested =
-        body.contains_key("reasoning") || body.contains_key("reasoning_effort");
-    if !reasoning_requested {
+    // `effort: "none"` (either shape) is an explicit opt-out of reasoning,
+    // where sampling parameters are meaningful again.
+    let reasoning_disabled = body
+        .get("reasoning")
+        .and_then(|reasoning| reasoning.get("effort"))
+        .and_then(Value::as_str)
+        == Some("none")
+        || body.get("reasoning_effort").and_then(Value::as_str) == Some("none");
+    if reasoning_disabled {
         return;
     }
-    // OpenAI reasoning families reject fixed sampling for some models/modes.
-    // Dropping these only when reasoning is actively requested avoids changing
-    // ordinary non-reasoning calls to similarly named compatible models.
-    for key in ["temperature", "top_p", "logprobs", "top_logprobs"] {
+    // OpenAI reasoning families reject fixed sampling even when the request
+    // does not spell out `reasoning`/`reasoning_effort` (for example an
+    // Anthropic request converted with only `temperature`). Model capability,
+    // not the presence of a reasoning field, decides.
+    for key in [
+        "temperature",
+        "top_p",
+        "logprobs",
+        "top_logprobs",
+        "presence_penalty",
+        "frequency_penalty",
+        "logit_bias",
+    ] {
         body.remove(key);
     }
 }
@@ -2454,11 +2469,17 @@ pub fn openai_responses_response_to_anthropic_with_context(
 
     if let Some(output) = body.get("output").and_then(Value::as_array) {
         for item in output {
-            let blocks = item
-                .get("content")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_else(|| vec![item.clone()]);
+            // A `reasoning` item's content array holds reasoning parts, not
+            // assistant output parts. Keep the whole item so its
+            // `encrypted_content` still reaches signature encoding.
+            let blocks = if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+                vec![item.clone()]
+            } else {
+                item.get("content")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_else(|| vec![item.clone()])
+            };
             for block in blocks {
                 let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
                 match block_type {
@@ -3928,6 +3949,47 @@ mod tests {
     }
 
     #[test]
+    fn openai_responses_response_to_anthropic_reads_reasoning_content_array() {
+        let item = json!({
+            "id": "rs_content",
+            "type": "reasoning",
+            "encrypted_content": "enc_content",
+            "content": [{ "type": "reasoning_text", "text": "step by step" }]
+        });
+        let converted = openai_responses_response_to_anthropic(
+            &json!({
+                "status": "completed",
+                "output": [
+                    item,
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "final" }]
+                    }
+                ]
+            }),
+            "test-model",
+        );
+
+        assert_eq!(converted["content"][0]["type"].as_str(), Some("thinking"));
+        assert_eq!(
+            converted["content"][0]["thinking"].as_str(),
+            Some("step by step")
+        );
+        let signature = converted["content"][0]["signature"]
+            .as_str()
+            .expect("signature");
+        assert_eq!(
+            decode_openai_reasoning_signature(signature, None).expect("decoded")
+                ["encrypted_content"]
+                .as_str(),
+            Some("enc_content")
+        );
+        assert_eq!(converted["content"][1]["type"].as_str(), Some("text"));
+    }
+
+    #[test]
     fn anthropic_response_to_openai_response_restores_signed_reasoning_item() {
         let item = json!({
             "type": "reasoning",
@@ -5170,15 +5232,78 @@ mod tests {
     }
 
     #[test]
-    fn normalize_openai_request_for_target_keeps_sampling_without_reasoning() {
+    fn normalize_openai_request_for_target_drops_sampling_for_reasoning_model() {
+        // No explicit reasoning field: the model capability alone means fixed
+        // sampling would be rejected upstream.
         let mut body = json!({
             "model": "gpt-5.2",
+            "temperature": 0.2,
+            "top_p": 0.8,
+            "presence_penalty": 0.1,
+            "frequency_penalty": 0.1,
+            "logit_bias": { "50256": -100 },
+            "logprobs": true,
+            "top_logprobs": 3
+        });
+        normalize_openai_request_for_target(
+            &mut body,
+            "gpt-5.2",
+            ProviderProtocol::OpenAiChatCompletions,
+        );
+        for key in [
+            "temperature",
+            "top_p",
+            "presence_penalty",
+            "frequency_penalty",
+            "logit_bias",
+            "logprobs",
+            "top_logprobs",
+        ] {
+            assert!(body.get(key).is_none(), "{key} must be dropped");
+        }
+    }
+
+    #[test]
+    fn normalize_openai_request_for_target_keeps_sampling_when_reasoning_disabled() {
+        // `effort: "none"` is an explicit opt-out, so sampling is meaningful.
+        let mut nested = json!({
+            "model": "gpt-5.2",
+            "reasoning": { "effort": "none" },
+            "temperature": 0.2,
+            "top_p": 0.8
+        });
+        normalize_openai_request_for_target(
+            &mut nested,
+            "gpt-5.2",
+            ProviderProtocol::OpenAiResponses,
+        );
+        assert_eq!(nested["temperature"], json!(0.2));
+        assert_eq!(nested["top_p"], json!(0.8));
+
+        let mut flat = json!({
+            "model": "gpt-5.2",
+            "reasoning_effort": "none",
+            "temperature": 0.3
+        });
+        normalize_openai_request_for_target(
+            &mut flat,
+            "gpt-5.2",
+            ProviderProtocol::OpenAiChatCompletions,
+        );
+        assert_eq!(flat["temperature"], json!(0.3));
+    }
+
+    #[test]
+    fn normalize_openai_request_for_target_keeps_sampling_for_non_reasoning_model() {
+        let mut body = json!({
+            "model": "gpt-4.1",
+            "reasoning": { "effort": "high" },
             "temperature": 0.2,
             "top_p": 0.8
         });
         normalize_openai_request_for_target(
             &mut body,
-            "gpt-5.2",
+            "gpt-4.1",
             ProviderProtocol::OpenAiChatCompletions,
         );
         assert_eq!(body["temperature"], json!(0.2));

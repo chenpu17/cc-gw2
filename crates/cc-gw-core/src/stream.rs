@@ -2002,7 +2002,11 @@ impl CrossProtocolStreamTransformer {
             }
         }
         let key = responses_item_key(item_id, output_index);
-        if self.responses_active_reasoning_for(&key) {
+        // Reasoning is single-instance state. A delta may key the open block by
+        // `output_index` while the terminal item carries an `id` (or vice
+        // versa), so attach the signature to whichever reasoning block is still
+        // open rather than dropping it on the key mismatch.
+        if self.responses_active_reasoning_for(&key) || self.reasoning_block_started {
             self.reasoning_signature = signature;
             self.close_reasoning_block(out);
         }
@@ -2201,14 +2205,16 @@ impl CrossProtocolStreamTransformer {
                     self.emit_terminal_tool_block(part, out);
                 }
                 "reasoning" => {
-                    if let Some(text) = extract_openai_reasoning_text(part) {
-                        let signature = encode_openai_reasoning_signature(
-                            part,
-                            self.reasoning_context.as_ref(),
-                        );
+                    let text = extract_openai_reasoning_text(part);
+                    let signature =
+                        encode_openai_reasoning_signature(part, self.reasoning_context.as_ref());
+                    // Encrypted-only reasoning still carries replayable state;
+                    // `emit_terminal_reasoning_block` turns it into a redacted
+                    // block when there is no visible summary.
+                    if text.is_some() || signature.is_some() {
                         self.emit_terminal_reasoning_block(
                             &format!("{key}:r{part_index}"),
-                            &text,
+                            text.as_deref().unwrap_or(""),
                             signature,
                             out,
                         );
@@ -2546,7 +2552,10 @@ impl CrossProtocolStreamTransformer {
                             continue;
                         }
                     }
-                    if self.responses_active_reasoning_for(&key) {
+                    // Same single-instance reasoning rule as the
+                    // `output_item.done` path: the terminal item may be keyed
+                    // differently from the block the deltas opened.
+                    if self.responses_active_reasoning_for(&key) || self.reasoning_block_started {
                         self.reasoning_signature = signature;
                         self.close_reasoning_block(&mut out);
                     }
@@ -4357,6 +4366,118 @@ mod tests {
         );
         assert!(events.iter().any(|event| {
             event["type"] == "content_block_stop" && event["index"].as_u64() == Some(0)
+        }));
+    }
+
+    #[test]
+    fn openai_responses_to_anthropic_stream_attaches_signature_when_delta_omits_item_id() {
+        let context = ReasoningSignatureContext::new("provider-a", "gpt-5.2");
+        let item = json!({
+            "id": "rs_keyed",
+            "type": "reasoning",
+            "encrypted_content": "enc_keyed",
+            "summary": [{ "type": "summary_text", "text": "plan" }]
+        });
+        let signature =
+            encode_openai_reasoning_signature(&item, Some(&context)).expect("signature");
+        let mut transformer = CrossProtocolStreamTransformer::new(
+            ProviderProtocol::AnthropicMessages,
+            ProviderProtocol::OpenAiResponses,
+            "test-model",
+        )
+        .expect("supported transformer")
+        .with_reasoning_context(context);
+        // The delta identifies the reasoning item only by output_index; the
+        // terminal item switches to an `id`. They still describe one block.
+        let chunks = transformer.push(&format!(
+            "data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_keyed\"}}}}\n\n\
+             data: {{\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"plan\"}}\n\n\
+             data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{item}}}\n\n\
+             data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_keyed\",\"status\":\"completed\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}},\"output\":[{item}]}}}}\n\n"
+        ));
+        let events = sse_data_events(&chunks.join(""));
+
+        let thinking_deltas: Vec<&Value> = events
+            .iter()
+            .filter(|event| {
+                event["type"] == "content_block_delta" && event["delta"]["type"] == "thinking_delta"
+            })
+            .collect();
+        assert_eq!(thinking_deltas.len(), 1, "delta text must not be replayed");
+
+        let signature_delta = events
+            .iter()
+            .find(|event| {
+                event["type"] == "content_block_delta"
+                    && event["delta"]["type"] == "signature_delta"
+            })
+            .expect("signature delta");
+        assert_eq!(
+            signature_delta["delta"]["signature"].as_str(),
+            Some(signature.as_str())
+        );
+        assert_eq!(signature_delta["index"].as_u64(), Some(0));
+
+        let signature_position = events
+            .iter()
+            .position(|event| {
+                event["type"] == "content_block_delta"
+                    && event["delta"]["type"] == "signature_delta"
+            })
+            .expect("signature delta position");
+        let stop_position = events
+            .iter()
+            .position(|event| {
+                event["type"] == "content_block_stop" && event["index"].as_u64() == Some(0)
+            })
+            .expect("block stop position");
+        assert!(signature_position < stop_position);
+    }
+
+    #[test]
+    fn openai_responses_to_anthropic_stream_emits_redacted_block_for_reasoning_content_part() {
+        let reasoning_part = json!({ "type": "reasoning", "encrypted_content": "enc_part" });
+        let signature =
+            encode_openai_reasoning_signature(&reasoning_part, None).expect("signature");
+        let item = json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                reasoning_part,
+                { "type": "output_text", "text": "answer" }
+            ]
+        });
+        let mut transformer = CrossProtocolStreamTransformer::new(
+            ProviderProtocol::AnthropicMessages,
+            ProviderProtocol::OpenAiResponses,
+            "test-model",
+        )
+        .expect("supported transformer");
+        // Encrypted-only reasoning may sit inside a message item's content
+        // array; it must still survive as a redacted thinking block.
+        let chunks = transformer.push(&format!(
+            "data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_part\"}}}}\n\n\
+             data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{item}}}\n\n\
+             data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_part\",\"status\":\"completed\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}},\"output\":[{item}]}}}}\n\n"
+        ));
+        let events = sse_data_events(&chunks.join(""));
+
+        let redacted = events
+            .iter()
+            .find(|event| {
+                event["type"] == "content_block_start"
+                    && event["content_block"]["type"] == "redacted_thinking"
+            })
+            .expect("redacted thinking block");
+        assert_eq!(
+            redacted["content_block"]["data"].as_str(),
+            Some(signature.as_str())
+        );
+        assert!(events.iter().any(|event| {
+            event["type"] == "content_block_delta"
+                && event["delta"]["type"] == "text_delta"
+                && event["delta"]["text"] == "answer"
         }));
     }
 
