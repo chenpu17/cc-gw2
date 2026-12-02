@@ -57,6 +57,21 @@ pub fn provider_presets() -> Vec<ProviderPreset> {
 
 static PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
+        id: "openai",
+        label: "OpenAI 官方",
+        description: "OpenAI 官方平台，Claude Code 经 Responses API 接入；同时提供 Chat Completions 端点",
+        provider_type: "openai-responses",
+        base_url: "https://api.openai.com/v1",
+        endpoints: &[PresetEndpoint {
+            id: "openai-chat",
+            protocol: "openai",
+            base_url: "https://api.openai.com/v1",
+        }],
+        balance_adapter: None,
+        no_model_probe: false,
+        default_models: &[],
+    },
+    ProviderPreset {
         id: "opencode-zen",
         label: "OpenCode Zen",
         description: "Anthropic 兼容端点，面向编码代理的精选模型（常含免费档）",
@@ -173,12 +188,15 @@ mod tests {
     #[test]
     fn preset_catalog_is_well_formed() {
         let presets = provider_presets();
-        assert_eq!(presets.len(), 8, "catalog size pinned");
+        assert_eq!(presets.len(), 9, "catalog size pinned");
         for preset in &presets {
             assert!(!preset.id.is_empty() && !preset.label.is_empty());
             assert!(preset.base_url.starts_with("https://"));
             assert!(
-                preset.provider_type == "anthropic" || preset.provider_type == "openai",
+                matches!(
+                    preset.provider_type,
+                    "anthropic" | "openai" | "openai-responses"
+                ),
                 "{} has unexpected type {}",
                 preset.id,
                 preset.provider_type
@@ -229,6 +247,7 @@ mod tests {
                 "aliyun-bailian",
                 "deepseek",
                 "kimi",
+                "openai",
                 "volcano-coding",
                 "zhipu"
             ]

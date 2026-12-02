@@ -127,48 +127,75 @@ fn copy_if_present(source: &HeaderMap, target: &mut HeaderMap, key: &str) {
     }
 }
 
-fn should_forward_client_header(name: &HeaderName) -> bool {
-    !matches!(
-        name.as_str(),
-        "host"
-            | "connection"
-            | "authorization"
-            | "x-api-key"
-            | "accept-encoding"
-            | "cookie"
-            | "content-length"
-            | "content-encoding"
-            | "transfer-encoding"
-            | "keep-alive"
-            | "upgrade"
-            | "proxy-connection"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "upgrade-insecure-requests"
-    )
+/// Headers that are private to one wire protocol. Forwarding these to the
+/// other protocol's upstream is at best noise and at worst a rejection
+/// (e.g. Anthropic returning 400 for an unexpected `anthropic-beta` on an
+/// OpenAI-compatible endpoint).
+fn is_protocol_private_header(name: &HeaderName, protocol: ProviderProtocol) -> bool {
+    match protocol {
+        ProviderProtocol::AnthropicMessages => matches!(
+            name.as_str(),
+            "openai-beta"
+                | "openai-organization"
+                | "openai-project"
+                | "openai-processing-ms"
+                | "openai-version"
+        ),
+        ProviderProtocol::OpenAiChatCompletions | ProviderProtocol::OpenAiResponses => matches!(
+            name.as_str(),
+            "anthropic-beta"
+                | "anthropic-version"
+                | "anthropic-dangerous-direct-browser-access"
+                | "anthropic-organization-id"
+                | "anthropic-processing-ms"
+        ),
+    }
 }
 
-fn should_forward_passthrough_header(name: &HeaderName) -> bool {
-    !matches!(
-        name.as_str(),
-        "host"
-            | "connection"
-            | "accept-encoding"
-            | "cookie"
-            | "content-length"
-            | "content-encoding"
-            | "transfer-encoding"
-            | "keep-alive"
-            | "upgrade"
-            | "proxy-connection"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "upgrade-insecure-requests"
-    )
+fn should_forward_client_header(name: &HeaderName, protocol: ProviderProtocol) -> bool {
+    !is_protocol_private_header(name, protocol)
+        && !matches!(
+            name.as_str(),
+            "host"
+                | "connection"
+                | "authorization"
+                | "x-api-key"
+                | "accept-encoding"
+                | "cookie"
+                | "content-length"
+                | "content-encoding"
+                | "transfer-encoding"
+                | "keep-alive"
+                | "upgrade"
+                | "proxy-connection"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "upgrade-insecure-requests"
+        )
+}
+
+fn should_forward_passthrough_header(name: &HeaderName, protocol: ProviderProtocol) -> bool {
+    !is_protocol_private_header(name, protocol)
+        && !matches!(
+            name.as_str(),
+            "host"
+                | "connection"
+                | "accept-encoding"
+                | "cookie"
+                | "content-length"
+                | "content-encoding"
+                | "transfer-encoding"
+                | "keep-alive"
+                | "upgrade"
+                | "proxy-connection"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "upgrade-insecure-requests"
+        )
 }
 
 fn resolve_auth_style(provider: &ProviderConfig, protocol: ProviderProtocol) -> AuthStyle {
@@ -201,13 +228,13 @@ fn build_headers(
     set_header(&mut headers, "content-type", "application/json");
 
     for (name, value) in passthrough_headers {
-        if should_forward_passthrough_header(name) {
+        if should_forward_passthrough_header(name, protocol) {
             headers.insert(name.clone(), value.clone());
         }
     }
 
     for (name, value) in incoming_headers {
-        if should_forward_client_header(name) {
+        if should_forward_client_header(name, protocol) {
             headers.insert(name.clone(), value.clone());
         }
     }
@@ -771,6 +798,78 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("application/json")
         );
+    }
+
+    #[test]
+    fn protocol_private_headers_are_not_leaked_across_protocols() {
+        let provider = ProviderConfig {
+            id: "cross".to_string(),
+            provider_type: Some("openai".to_string()),
+            api_key: Some("provider-secret".to_string()),
+            base_url: "https://example.com".to_string(),
+            ..ProviderConfig::default()
+        };
+        let mut incoming = HeaderMap::new();
+        incoming.insert(
+            HeaderName::from_static("anthropic-beta"),
+            HeaderValue::from_static("interleaved-thinking-2025-05-14"),
+        );
+        incoming.insert(
+            HeaderName::from_static("anthropic-version"),
+            HeaderValue::from_static("2023-06-01"),
+        );
+        incoming.insert(
+            HeaderName::from_static("openai-beta"),
+            HeaderValue::from_static("responses=v1"),
+        );
+        incoming.insert(
+            HeaderName::from_static("x-app"),
+            HeaderValue::from_static("claude-code"),
+        );
+
+        let openai_headers = build_headers(
+            &provider,
+            ProviderProtocol::OpenAiChatCompletions,
+            &incoming,
+            &HeaderMap::new(),
+            true,
+        );
+        assert!(openai_headers.get("anthropic-beta").is_none());
+        assert!(openai_headers.get("anthropic-version").is_none());
+        assert_eq!(
+            openai_headers
+                .get("openai-beta")
+                .and_then(|value| value.to_str().ok()),
+            Some("responses=v1")
+        );
+        // Protocol-neutral client identity headers still pass through.
+        assert_eq!(
+            openai_headers
+                .get("x-app")
+                .and_then(|value| value.to_str().ok()),
+            Some("claude-code")
+        );
+
+        let anthropic_headers = build_headers(
+            &provider,
+            ProviderProtocol::AnthropicMessages,
+            &incoming,
+            &HeaderMap::new(),
+            true,
+        );
+        assert_eq!(
+            anthropic_headers
+                .get("anthropic-beta")
+                .and_then(|value| value.to_str().ok()),
+            Some("interleaved-thinking-2025-05-14")
+        );
+        assert_eq!(
+            anthropic_headers
+                .get("anthropic-version")
+                .and_then(|value| value.to_str().ok()),
+            Some("2023-06-01")
+        );
+        assert!(anthropic_headers.get("openai-beta").is_none());
     }
 
     #[test]

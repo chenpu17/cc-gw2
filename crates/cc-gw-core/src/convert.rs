@@ -1,4 +1,7 @@
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
+
+use crate::provider::ProviderProtocol;
 
 fn openai_cache_usage(usage: &Value) -> (Option<i64>, Option<i64>, i64) {
     let cache_read_tokens = usage
@@ -543,60 +546,68 @@ fn anthropic_reasoning_text(block: &Value) -> Option<String> {
     }
 }
 
-fn anthropic_thinking_to_openai_reasoning(value: Option<&Value>) -> Option<Value> {
-    let thinking = value?;
-    match thinking {
-        Value::Bool(false) | Value::Null => return None,
-        Value::Bool(true) => {
-            return Some(json!({
-                "effort": "medium",
-                "summary": "auto"
-            }));
+fn anthropic_thinking_to_openai_reasoning(body: &Value) -> Option<Value> {
+    let thinking = body.get("thinking");
+    let explicit_effort = body
+        .get("output_config")
+        .and_then(|config| config.get("effort"))
+        .or_else(|| thinking.and_then(|value| value.get("effort")))
+        .and_then(Value::as_str);
+    let thinking_requested = match thinking {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(Value::String(text)) => {
+            !text.trim().is_empty()
+                && !matches!(
+                    text.to_ascii_lowercase().as_str(),
+                    "disabled" | "off" | "none"
+                )
         }
-        Value::String(text) if text.trim().is_empty() => return None,
-        Value::String(_) => {
-            return Some(json!({
-                "effort": "medium",
-                "summary": "auto"
-            }));
+        Some(Value::Object(map)) => {
+            let kind = map.get("type").and_then(Value::as_str);
+            !matches!(kind, Some("disabled") | Some("off"))
+                && map.get("enabled") != Some(&Value::Bool(false))
+                && (kind.is_some() || !map.is_empty())
         }
-        Value::Object(map) => {
-            if matches!(
-                map.get("type").and_then(Value::as_str),
-                Some("disabled") | Some("off")
-            ) {
-                return None;
-            }
-            let mut reasoning = Map::new();
-            let effort = map
-                .get("effort")
-                .and_then(Value::as_str)
-                .filter(|value| matches!(*value, "minimal" | "low" | "medium" | "high"))
-                .map(ToString::to_string)
-                .or_else(|| {
-                    map.get("budget_tokens")
-                        .and_then(Value::as_i64)
-                        .map(|budget| match budget {
-                            0..=1024 => "low",
-                            1025..=8192 => "medium",
-                            _ => "high",
-                        })
-                        .map(ToString::to_string)
-                })
-                .unwrap_or_else(|| "medium".to_string());
-            reasoning.insert("effort".to_string(), Value::String(effort));
-            let summary = map
-                .get("summary")
-                .and_then(Value::as_str)
-                .filter(|value| matches!(*value, "auto" | "concise" | "detailed"))
-                .unwrap_or("auto");
-            reasoning.insert("summary".to_string(), Value::String(summary.to_string()));
-            return Some(Value::Object(reasoning));
-        }
-        _ => {}
+        _ => false,
+    };
+    if !thinking_requested && explicit_effort.is_none() {
+        return None;
     }
 
-    None
+    let effort = explicit_effort
+        .map(|value| value.to_ascii_lowercase())
+        .map(|value| match value.as_str() {
+            // Anthropic's `xhigh`/`max` have no direct OpenAI equivalent; the
+            // strongest supported value is `high`.
+            "minimal" => "minimal".to_string(),
+            "low" => "low".to_string(),
+            "high" | "xhigh" | "max" => "high".to_string(),
+            _ => "medium".to_string(),
+        })
+        .unwrap_or_else(|| {
+            thinking
+                .and_then(|value| value.get("budget_tokens"))
+                .and_then(Value::as_i64)
+                .map(|budget| match budget {
+                    0..=1024 => "low",
+                    1025..=8192 => "medium",
+                    _ => "high",
+                })
+                .unwrap_or("medium")
+                .to_string()
+        });
+    let summary = thinking
+        .and_then(|value| value.get("summary"))
+        .and_then(Value::as_str)
+        .filter(|value| matches!(*value, "auto" | "concise" | "detailed"))
+        .unwrap_or("auto");
+
+    let mut reasoning = Map::new();
+    reasoning.insert("effort".to_string(), Value::String(effort));
+    reasoning.insert("summary".to_string(), Value::String(summary.to_string()));
+    Some(Value::Object(reasoning))
 }
 
 /// Map an OpenAI Chat/Responses reasoning request onto Anthropic's `thinking`
@@ -656,7 +667,7 @@ fn openai_request_to_anthropic_thinking(body: &Value, max_tokens: Option<i64>) -
 
     let budget = match effort.as_deref() {
         Some("minimal" | "low") => 1024,
-        Some("high" | "xhigh") => 4096,
+        Some("high" | "xhigh" | "max") => 4096,
         _ => 2048,
     };
     clamp_anthropic_thinking_budget(budget, max_tokens)
@@ -737,6 +748,264 @@ fn openai_reasoning_text(block: &Value) -> Option<String> {
     }
 }
 
+/// Prefix for the opaque reasoning state the gateway packs into an Anthropic
+/// thinking block's `signature` (or `redacted_thinking.data`).
+pub const REASONING_SIGNATURE_PREFIX: &str = "ccgw-r1.";
+
+/// Identity of the Responses backend that produced a reasoning item. Packed
+/// into the signature so a conversation replayed against a different
+/// provider/model does not send an `encrypted_content` blob that would be
+/// rejected (or, worse, interpreted by an unrelated account).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReasoningSignatureContext {
+    provider_id: String,
+    model: String,
+}
+
+impl ReasoningSignatureContext {
+    pub fn new(provider_id: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            provider_id: provider_id.into(),
+            model: model.into(),
+        }
+    }
+
+    fn fingerprint(&self) -> Option<String> {
+        if self.provider_id.is_empty() && self.model.is_empty() {
+            return None;
+        }
+        Some(format!("{}\u{1f}{}", self.provider_id, self.model))
+    }
+
+    fn accepts(&self, fingerprint: Option<&str>) -> bool {
+        match self.fingerprint() {
+            None => true,
+            Some(expected) => fingerprint == Some(expected.as_str()),
+        }
+    }
+}
+
+/// Pack the original Responses reasoning item into a single signature string.
+/// The item is replayed verbatim (`id` + `encrypted_content` + `summary`) so the
+/// upstream can verify it; no synthetic id is ever invented by the gateway.
+pub(crate) fn encode_openai_reasoning_signature(
+    item: &Value,
+    context: Option<&ReasoningSignatureContext>,
+) -> Option<String> {
+    let encrypted = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)?
+        .trim();
+    if encrypted.is_empty() {
+        return None;
+    }
+
+    let mut replay = Map::new();
+    replay.insert("type".to_string(), Value::String("reasoning".to_string()));
+    if let Some(id) = item
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        replay.insert("id".to_string(), Value::String(id.to_string()));
+    }
+    replay.insert(
+        "encrypted_content".to_string(),
+        Value::String(encrypted.to_string()),
+    );
+    if let Some(summary) = item.get("summary").cloned() {
+        replay.insert("summary".to_string(), summary);
+    }
+
+    let mut payload = Map::new();
+    payload.insert("v".to_string(), json!(1));
+    if let Some(fingerprint) = context.and_then(ReasoningSignatureContext::fingerprint) {
+        payload.insert("fp".to_string(), Value::String(fingerprint));
+    }
+    payload.insert("item".to_string(), Value::Object(replay));
+
+    let bytes = serde_json::to_vec(&Value::Object(payload)).ok()?;
+    Some(format!(
+        "{REASONING_SIGNATURE_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(bytes)
+    ))
+}
+
+/// Decode a gateway signature back into a Responses reasoning input item.
+/// Returns `None` for foreign signatures, mismatched fingerprints, and any
+/// item that lacks replayable `encrypted_content`.
+pub(crate) fn decode_openai_reasoning_signature(
+    signature: &str,
+    context: Option<&ReasoningSignatureContext>,
+) -> Option<Value> {
+    let encoded = signature.trim().strip_prefix(REASONING_SIGNATURE_PREFIX)?;
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    let payload: Value = serde_json::from_slice(&bytes).ok()?;
+    if payload.get("v").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    if let Some(context) = context {
+        if !context.accepts(payload.get("fp").and_then(Value::as_str)) {
+            return None;
+        }
+    }
+    let item = payload.get("item")?;
+    if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+        return None;
+    }
+    let encrypted = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)?
+        .trim();
+    if encrypted.is_empty() {
+        return None;
+    }
+
+    let mut replay = Map::new();
+    replay.insert("type".to_string(), Value::String("reasoning".to_string()));
+    if let Some(id) = item
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        replay.insert("id".to_string(), Value::String(id.to_string()));
+    }
+    replay.insert(
+        "encrypted_content".to_string(),
+        Value::String(encrypted.to_string()),
+    );
+    if let Some(summary) = item.get("summary").cloned() {
+        replay.insert("summary".to_string(), summary);
+    }
+    Some(Value::Object(replay))
+}
+
+pub(crate) fn reasoning_item_from_anthropic_block(
+    block: &Value,
+    context: Option<&ReasoningSignatureContext>,
+) -> Option<Value> {
+    let signature = match block.get("type").and_then(Value::as_str) {
+        Some("thinking") => block.get("signature").and_then(Value::as_str),
+        Some("redacted_thinking") => block.get("data").and_then(Value::as_str),
+        _ => None,
+    }?;
+    decode_openai_reasoning_signature(signature, context)
+}
+
+fn append_include_encrypted_reasoning(result: &mut Map<String, Value>) {
+    let include = result
+        .entry("include".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let wanted = Value::String("reasoning.encrypted_content".to_string());
+    if let Some(array) = include.as_array_mut() {
+        if !array.contains(&wanted) {
+            array.push(wanted);
+        }
+    } else {
+        *include = Value::Array(vec![wanted]);
+    }
+}
+
+fn normalize_openai_metadata_value(metadata: &Value) -> Option<Value> {
+    let mut normalized = Map::new();
+    match metadata {
+        Value::Object(map) => {
+            for (key, value) in map {
+                if normalized.len() >= 16 {
+                    break;
+                }
+                if key.is_empty() || key.len() > 64 {
+                    continue;
+                }
+                let text = match value {
+                    Value::String(text) => text.clone(),
+                    Value::Number(number) => number.to_string(),
+                    Value::Bool(flag) => flag.to_string(),
+                    _ => continue,
+                };
+                if text.len() > 512 {
+                    continue;
+                }
+                normalized.insert(key.clone(), Value::String(text));
+            }
+        }
+        Value::String(text) if !text.is_empty() => {
+            normalized.insert("user_id".to_string(), Value::String(text.clone()));
+        }
+        _ => {}
+    }
+    (!normalized.is_empty()).then_some(Value::Object(normalized))
+}
+
+fn normalize_openai_metadata(body: &mut Map<String, Value>) {
+    match body
+        .get("metadata")
+        .and_then(normalize_openai_metadata_value)
+    {
+        Some(normalized) => {
+            body.insert("metadata".to_string(), normalized);
+        }
+        None => {
+            body.remove("metadata");
+        }
+    }
+}
+
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let name = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    name.starts_with("o1")
+        || name.starts_with("o3")
+        || name.starts_with("o4")
+        || name.starts_with("gpt-5")
+}
+
+fn normalize_openai_reasoning_sampling(
+    body: &mut Map<String, Value>,
+    model: &str,
+    protocol: ProviderProtocol,
+) {
+    if !matches!(
+        protocol,
+        ProviderProtocol::OpenAiChatCompletions | ProviderProtocol::OpenAiResponses
+    ) || !is_openai_reasoning_model(model)
+    {
+        return;
+    }
+    let reasoning_requested =
+        body.contains_key("reasoning") || body.contains_key("reasoning_effort");
+    if !reasoning_requested {
+        return;
+    }
+    // OpenAI reasoning families reject fixed sampling for some models/modes.
+    // Dropping these only when reasoning is actively requested avoids changing
+    // ordinary non-reasoning calls to similarly named compatible models.
+    for key in ["temperature", "top_p", "logprobs", "top_logprobs"] {
+        body.remove(key);
+    }
+}
+
+/// Apply the capability normalization every OpenAI-target request needs,
+/// regardless of whether the body was converted or passed through. Kept
+/// separate from the converters so same-protocol traffic gets the same guard.
+pub fn normalize_openai_request_for_target(
+    body: &mut Value,
+    model: &str,
+    protocol: ProviderProtocol,
+) {
+    if protocol == ProviderProtocol::AnthropicMessages {
+        return;
+    }
+    let Some(map) = body.as_object_mut() else {
+        return;
+    };
+    normalize_openai_metadata(map);
+    normalize_openai_reasoning_sampling(map, model, protocol);
+}
+
 pub fn openai_error_to_anthropic(body: &Value) -> Value {
     let error = body.get("error").unwrap_or(body);
     let message = error
@@ -782,10 +1051,22 @@ pub fn anthropic_error_to_openai(body: &Value) -> Value {
     })
 }
 
+/// OpenAI's two wire formats serialize function tools differently: Chat
+/// Completions nests `name`/`parameters` under a `function` object, while the
+/// Responses API expects them flattened onto the tool item itself. Tool choice
+/// object form differs the same way. Keep the distinction explicit so one
+/// protocol's shape never leaks into the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenAiToolWireFormat {
+    ChatCompletions,
+    Responses,
+}
+
 fn anthropic_tool_choice_to_openai(
     anthropic_tools: Option<&Value>,
     converted_tools: Option<&Value>,
     value: Option<&Value>,
+    wire_format: OpenAiToolWireFormat,
 ) -> Option<Value> {
     let tool_choice = value?;
     // If the request declared tools but every one was dropped (all were
@@ -828,10 +1109,16 @@ fn anthropic_tool_choice_to_openai(
                     if is_dropped_anthropic_server_tool(anthropic_tools, name) {
                         converted_tools.map(|_| Value::String("auto".to_string()))
                     } else {
-                        Some(json!({
-                            "type": "function",
-                            "function": { "name": name }
-                        }))
+                        Some(match wire_format {
+                            OpenAiToolWireFormat::ChatCompletions => json!({
+                                "type": "function",
+                                "function": { "name": name }
+                            }),
+                            OpenAiToolWireFormat::Responses => json!({
+                                "type": "function",
+                                "name": name
+                            }),
+                        })
                     }
                 }
                 _ => None,
@@ -1011,6 +1298,53 @@ fn anthropic_tools_to_openai(value: Option<&Value>) -> Option<Value> {
                 "type": "function",
                 "function": Value::Object(function)
             }))
+        })
+        .collect::<Vec<_>>();
+
+    if mapped.is_empty() {
+        None
+    } else {
+        Some(Value::Array(mapped))
+    }
+}
+
+/// Responses API variant of [`anthropic_tools_to_openai`]: function tools are
+/// flat (`type`/`name`/`parameters` on the item), not nested under `function`.
+/// `strict` is pinned to `false` because Anthropic's `input_schema` is arbitrary
+/// JSON Schema; claiming strict mode without validating it against OpenAI's
+/// strict-schema subset makes strict upstreams reject the tool.
+fn anthropic_tools_to_openai_responses(value: Option<&Value>) -> Option<Value> {
+    let tools = value?.as_array()?;
+    let mapped = tools
+        .iter()
+        .filter_map(|tool| {
+            let object = tool.as_object()?;
+            // Server-side tools have no OpenAI-wire equivalent.
+            if is_anthropic_server_tool(tool) {
+                return None;
+            }
+            let mut mapped = Map::new();
+            mapped.insert("type".to_string(), Value::String("function".to_string()));
+            mapped.insert(
+                "name".to_string(),
+                object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(|name| Value::String(name.to_string()))
+                    .unwrap_or_else(|| Value::String("tool".to_string())),
+            );
+            if let Some(description) = object.get("description").and_then(Value::as_str) {
+                mapped.insert(
+                    "description".to_string(),
+                    Value::String(description.to_string()),
+                );
+            }
+            mapped.insert(
+                "parameters".to_string(),
+                openai_tool_parameters(object.get("input_schema")),
+            );
+            mapped.insert("strict".to_string(), Value::Bool(false));
+            Some(Value::Object(mapped))
         })
         .collect::<Vec<_>>();
 
@@ -1219,6 +1553,7 @@ pub fn anthropic_request_to_openai_chat(body: &Value) -> Value {
         body.get("tools"),
         openai_tools.as_ref(),
         body.get("tool_choice"),
+        OpenAiToolWireFormat::ChatCompletions,
     ) {
         result.insert("tool_choice".to_string(), tool_choice);
     }
@@ -1660,8 +1995,30 @@ pub fn openai_responses_request_to_anthropic(body: &Value) -> Value {
     Value::Object(result)
 }
 
+/// Options for the Anthropic → OpenAI Responses request converter. Native
+/// Responses upstreams understand `include`/`store`; OpenAI-compatible
+/// providers may reject unknown fields, so the server only enables these for
+/// `openai-responses` providers.
+#[derive(Debug, Clone, Default)]
+pub struct OpenAiResponsesRequestOptions {
+    pub reasoning_context: Option<ReasoningSignatureContext>,
+    pub include_encrypted_reasoning: bool,
+    pub store: Option<bool>,
+}
+
 pub fn anthropic_request_to_openai_response(body: &Value) -> Value {
+    anthropic_request_to_openai_response_with_options(
+        body,
+        &OpenAiResponsesRequestOptions::default(),
+    )
+}
+
+pub fn anthropic_request_to_openai_response_with_options(
+    body: &Value,
+    options: &OpenAiResponsesRequestOptions,
+) -> Value {
     let mut input = Vec::<Value>::new();
+    let mut saw_reasoning_history = false;
 
     for message in body
         .get("messages")
@@ -1767,9 +2124,16 @@ pub fn anthropic_request_to_openai_response(body: &Value) -> Value {
                         }
                         "thinking" | "redacted_thinking" => {
                             flush_assistant_text(&mut input, &mut pending_text_parts);
-                            if let Some(reasoning_item) =
-                                openai_reasoning_item_from_anthropic_block(block, input.len() + 1)
-                            {
+                            saw_reasoning_history = true;
+                            // Only a gateway signature carries the original
+                            // Responses reasoning item. Unsigned thinking came
+                            // from an Anthropic upstream and has no replayable
+                            // `encrypted_content`; inventing an id here makes
+                            // strict Responses upstreams reject the next turn.
+                            if let Some(reasoning_item) = reasoning_item_from_anthropic_block(
+                                block,
+                                options.reasoning_context.as_ref(),
+                            ) {
                                 input.push(reasoning_item);
                             }
                         }
@@ -1815,7 +2179,7 @@ pub fn anthropic_request_to_openai_response(body: &Value) -> Value {
     if let Some(max_tokens) = body.get("max_tokens").cloned() {
         result.insert("max_output_tokens".to_string(), max_tokens);
     }
-    if let Some(reasoning) = anthropic_thinking_to_openai_reasoning(body.get("thinking")) {
+    if let Some(reasoning) = anthropic_thinking_to_openai_reasoning(body) {
         result.insert("reasoning".to_string(), reasoning);
     }
     if let Some(temperature) = body.get("temperature").cloned() {
@@ -1827,11 +2191,13 @@ pub fn anthropic_request_to_openai_response(body: &Value) -> Value {
     if let Some(metadata) = body.get("metadata").cloned() {
         result.insert("metadata".to_string(), metadata);
     }
-    let openai_tools = anthropic_tools_to_openai(body.get("tools"));
+    normalize_openai_metadata(&mut result);
+    let openai_tools = anthropic_tools_to_openai_responses(body.get("tools"));
     if let Some(tool_choice) = anthropic_tool_choice_to_openai(
         body.get("tools"),
         openai_tools.as_ref(),
         body.get("tool_choice"),
+        OpenAiToolWireFormat::Responses,
     ) {
         result.insert("tool_choice".to_string(), tool_choice);
     }
@@ -1840,6 +2206,16 @@ pub fn anthropic_request_to_openai_response(body: &Value) -> Value {
     }
     if let Some(parallel_tool_calls) = anthropic_parallel_tool_calls(body.get("tool_choice")) {
         result.insert("parallel_tool_calls".to_string(), parallel_tool_calls);
+    }
+    if options.include_encrypted_reasoning
+        && (result.contains_key("reasoning") || saw_reasoning_history)
+    {
+        append_include_encrypted_reasoning(&mut result);
+    }
+    if let Some(store) = options.store {
+        if !result.contains_key("store") {
+            result.insert("store".to_string(), Value::Bool(store));
+        }
     }
     Value::Object(result)
 }
@@ -2063,10 +2439,18 @@ pub fn openai_chat_response_to_anthropic(body: &Value, model: &str) -> Value {
 }
 
 pub fn openai_responses_response_to_anthropic(body: &Value, model: &str) -> Value {
+    openai_responses_response_to_anthropic_with_context(body, model, None)
+}
+
+pub fn openai_responses_response_to_anthropic_with_context(
+    body: &Value,
+    model: &str,
+    reasoning_context: Option<&ReasoningSignatureContext>,
+) -> Value {
     let mut content = Vec::<Value>::new();
     let mut saw_refusal = false;
     let mut saw_tool_use = false;
-    let mut reasoning = Vec::<String>::new();
+    let mut saw_reasoning_block = false;
 
     if let Some(output) = body.get("output").and_then(Value::as_array) {
         for item in output {
@@ -2120,8 +2504,31 @@ pub fn openai_responses_response_to_anthropic(body: &Value, model: &str) -> Valu
                         }
                     }
                     "reasoning" => {
-                        if let Some(text) = openai_reasoning_text(&block) {
-                            reasoning.push(text);
+                        let text = openai_reasoning_text(&block).unwrap_or_default();
+                        let signature =
+                            encode_openai_reasoning_signature(&block, reasoning_context);
+                        if let Some(signature) = signature {
+                            saw_reasoning_block = true;
+                            if text.trim().is_empty() {
+                                // Anthropic's redacted block is the canonical
+                                // way to preserve opaque reasoning state.
+                                content.push(json!({
+                                    "type": "redacted_thinking",
+                                    "data": signature
+                                }));
+                            } else {
+                                content.push(json!({
+                                    "type": "thinking",
+                                    "thinking": text,
+                                    "signature": signature
+                                }));
+                            }
+                        } else if !text.trim().is_empty() {
+                            saw_reasoning_block = true;
+                            content.push(json!({
+                                "type": "thinking",
+                                "thinking": text
+                            }));
                         }
                     }
                     _ => {}
@@ -2140,19 +2547,18 @@ pub fn openai_responses_response_to_anthropic(body: &Value, model: &str) -> Valu
             content.push(json!({ "type": "text", "text": text }));
         }
     }
-    if let Some(reasoning_content) = body.get("reasoning_content").and_then(Value::as_str) {
-        if !reasoning_content.trim().is_empty() {
-            reasoning.push(reasoning_content.to_string());
+    if !saw_reasoning_block {
+        if let Some(reasoning_content) = body.get("reasoning_content").and_then(Value::as_str) {
+            if !reasoning_content.trim().is_empty() {
+                content.insert(
+                    0,
+                    json!({
+                        "type": "thinking",
+                        "thinking": reasoning_content
+                    }),
+                );
+            }
         }
-    }
-    if !reasoning.is_empty() {
-        content.insert(
-            0,
-            json!({
-                "type": "thinking",
-                "thinking": reasoning.join("\n")
-            }),
-        );
     }
 
     let usage = body.get("usage").cloned().unwrap_or_else(|| json!({}));
@@ -2343,7 +2749,13 @@ pub fn anthropic_response_to_openai_response(body: &Value, model: &str) -> Value
                 output_text.push_str(&text);
             }
             "thinking" | "redacted_thinking" => {
-                if let Some(item) = openai_reasoning_item_from_anthropic_block(block, block_index) {
+                if let Some(reasoning_item) = reasoning_item_from_anthropic_block(block, None) {
+                    // Round-tripping a signature produced by this gateway: put
+                    // the original reasoning item back verbatim.
+                    output.push(reasoning_item);
+                } else if let Some(item) =
+                    openai_reasoning_item_from_anthropic_block(block, block_index)
+                {
                     output.push(item);
                 }
                 if let Some(text) = anthropic_reasoning_text(block) {
@@ -2504,8 +2916,66 @@ mod tests {
 
         let tools = converted["tools"].as_array().expect("tools array");
         assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["function"]["name"], "lookup");
-        assert_eq!(tools[0]["function"]["parameters"]["type"], "object");
+        assert_eq!(tools[0]["type"], json!("function"));
+        assert_eq!(tools[0]["name"], json!("lookup"));
+        assert_eq!(tools[0]["parameters"]["type"], json!("object"));
+        assert!(tools[0].get("function").is_none());
+    }
+
+    #[test]
+    fn anthropic_request_to_openai_response_flattens_function_tools() {
+        let converted = anthropic_request_to_openai_response(&json!({
+            "messages": [{ "role": "user", "content": "hello" }],
+            "tools": [{
+                "name": "lookup",
+                "description": "Look up a value",
+                "input_schema": {
+                    "type": "object",
+                    "properties": { "query": { "type": "string" } },
+                    "required": ["query"]
+                }
+            }],
+            "tool_choice": { "type": "tool", "name": "lookup" }
+        }));
+
+        let tools = converted["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 1);
+        // Responses function tools are flat; a nested `function` object is the
+        // Chat Completions shape and makes the official API reject the request.
+        assert_eq!(tools[0]["type"], json!("function"));
+        assert_eq!(tools[0]["name"], json!("lookup"));
+        assert_eq!(tools[0]["description"], json!("Look up a value"));
+        assert_eq!(
+            tools[0]["parameters"],
+            json!({
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"]
+            })
+        );
+        // Anthropic schemas are arbitrary JSON Schema, so never claim strict.
+        assert_eq!(tools[0]["strict"], json!(false));
+        assert!(tools[0].get("function").is_none());
+
+        assert_eq!(
+            converted["tool_choice"],
+            json!({ "type": "function", "name": "lookup" })
+        );
+    }
+
+    #[test]
+    fn anthropic_request_to_openai_response_defaults_missing_tool_schema() {
+        let converted = anthropic_request_to_openai_response(&json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [{ "name": "noop" }]
+        }));
+
+        assert_eq!(
+            converted["tools"][0]["parameters"],
+            json!({ "type": "object", "properties": {} })
+        );
+        assert_eq!(converted["tools"][0]["strict"], json!(false));
+        assert!(converted["tools"][0].get("description").is_none());
     }
 
     #[test]
@@ -3283,7 +3753,18 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_request_to_openai_response_preserves_reasoning_and_multimodal_parts() {
+    fn anthropic_request_to_openai_response_replays_signed_reasoning_and_multimodal_parts() {
+        let reasoning_item = json!({
+            "type": "reasoning",
+            "id": "rs_original",
+            "encrypted_content": "enc_original",
+            "summary": [{ "type": "summary_text", "text": "considering options" }]
+        });
+        let signature = encode_openai_reasoning_signature(
+            &reasoning_item,
+            Some(&ReasoningSignatureContext::new("provider-a", "gpt-5.2")),
+        )
+        .expect("signature");
         let converted = anthropic_request_to_openai_response(&json!({
             "thinking": { "type": "enabled", "budget_tokens": 2048 },
             "messages": [
@@ -3304,7 +3785,11 @@ mod tests {
                 },
                 {
                     "role": "assistant",
-                    "content": [{ "type": "thinking", "thinking": "considering options" }]
+                    "content": [{
+                        "type": "thinking",
+                        "thinking": "considering options",
+                        "signature": signature
+                    }]
                 }
             ]
         }));
@@ -3318,11 +3803,154 @@ mod tests {
             Some("input_file")
         );
         assert_eq!(converted["reasoning"]["effort"].as_str(), Some("medium"));
-        assert_eq!(converted["input"][1]["type"].as_str(), Some("reasoning"));
+        assert_eq!(converted["input"][1], reasoning_item);
+    }
+
+    #[test]
+    fn anthropic_request_to_openai_response_drops_unsigned_thinking_history() {
+        let converted = anthropic_request_to_openai_response(&json!({
+            "messages": [
+                { "role": "user", "content": "hi" },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thinking", "thinking": "internal" },
+                        { "type": "text", "text": "hello" }
+                    ]
+                }
+            ]
+        }));
+
+        assert_eq!(converted["input"][0]["type"].as_str(), Some("message"));
+        assert_eq!(converted["input"][1]["type"].as_str(), Some("message"));
         assert_eq!(
-            converted["input"][1]["summary"][0]["text"].as_str(),
-            Some("considering options")
+            converted["input"][1]["content"][0]["text"].as_str(),
+            Some("hello")
         );
+        assert!(
+            converted["input"]
+                .as_array()
+                .expect("input array")
+                .iter()
+                .all(|item| item["type"].as_str() != Some("reasoning"))
+        );
+    }
+
+    #[test]
+    fn reasoning_signature_rejects_a_different_backend() {
+        let item = json!({
+            "type": "reasoning",
+            "id": "rs_original",
+            "encrypted_content": "enc_original",
+            "summary": [{ "type": "summary_text", "text": "plan" }]
+        });
+        let signature = encode_openai_reasoning_signature(
+            &item,
+            Some(&ReasoningSignatureContext::new("provider-a", "gpt-5.2")),
+        )
+        .expect("signature");
+
+        assert!(
+            decode_openai_reasoning_signature(
+                &signature,
+                Some(&ReasoningSignatureContext::new("provider-b", "gpt-5.2")),
+            )
+            .is_none(),
+            "a signature from another provider must not be replayed"
+        );
+        assert!(
+            decode_openai_reasoning_signature(
+                &signature,
+                Some(&ReasoningSignatureContext::new("provider-a", "gpt-5.1")),
+            )
+            .is_none(),
+            "a signature from another model must not be replayed"
+        );
+        assert_eq!(
+            decode_openai_reasoning_signature(
+                &signature,
+                Some(&ReasoningSignatureContext::new("provider-a", "gpt-5.2")),
+            ),
+            Some(item.clone())
+        );
+    }
+
+    #[test]
+    fn openai_responses_response_to_anthropic_preserves_encrypted_reasoning_state() {
+        let converted = openai_responses_response_to_anthropic(
+            &json!({
+                "status": "completed",
+                "output": [
+                    {
+                        "id": "rs_1",
+                        "type": "reasoning",
+                        "encrypted_content": "enc_1",
+                        "summary": [{ "type": "summary_text", "text": "plan" }]
+                    },
+                    {
+                        "id": "rs_2",
+                        "type": "reasoning",
+                        "encrypted_content": "enc_2"
+                    },
+                    {
+                        "id": "out_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "done" }]
+                    }
+                ]
+            }),
+            "test-model",
+        );
+
+        assert_eq!(converted["content"][0]["type"].as_str(), Some("thinking"));
+        assert_eq!(converted["content"][0]["thinking"].as_str(), Some("plan"));
+        let signature = converted["content"][0]["signature"]
+            .as_str()
+            .expect("signature");
+        assert_eq!(
+            decode_openai_reasoning_signature(signature, None)
+                .expect("decoded item")["encrypted_content"]
+                .as_str(),
+            Some("enc_1")
+        );
+        assert_eq!(
+            converted["content"][1]["type"].as_str(),
+            Some("redacted_thinking")
+        );
+        assert!(
+            converted["content"][1]["data"]
+                .as_str()
+                .expect("data")
+                .starts_with(REASONING_SIGNATURE_PREFIX)
+        );
+        assert_eq!(converted["content"][2]["type"].as_str(), Some("text"));
+    }
+
+    #[test]
+    fn anthropic_response_to_openai_response_restores_signed_reasoning_item() {
+        let item = json!({
+            "type": "reasoning",
+            "id": "rs_original",
+            "encrypted_content": "enc_original",
+            "summary": [{ "type": "summary_text", "text": "plan" }]
+        });
+        let signature = encode_openai_reasoning_signature(
+            &item,
+            Some(&ReasoningSignatureContext::new("p", "m")),
+        )
+        .expect("signature");
+        let converted = anthropic_response_to_openai_response(
+            &json!({
+                "content": [
+                    { "type": "thinking", "thinking": "plan", "signature": signature },
+                    { "type": "text", "text": "hello" }
+                ]
+            }),
+            "test-model",
+        );
+
+        assert_eq!(converted["output"][0], item);
     }
 
     #[test]
@@ -4494,5 +5122,66 @@ mod tests {
             Some("https://example.com/spec.pdf")
         );
         assert_eq!(converted["content"][2]["title"].as_str(), Some("spec.pdf"));
+    }
+
+    #[test]
+    fn normalize_openai_request_for_target_fixes_metadata_and_reasoning_sampling() {
+        let mut body = json!({
+            "model": "gpt-5.2",
+            "reasoning": { "effort": "high" },
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "metadata": {
+                "user_id": "u-1",
+                "retries": 3,
+                "enabled": true,
+                "nested": { "drop": true },
+                "": "drop-empty-key"
+            }
+        });
+
+        normalize_openai_request_for_target(
+            &mut body,
+            "gpt-5.2",
+            ProviderProtocol::OpenAiResponses,
+        );
+
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("top_p").is_none());
+        assert_eq!(
+            body["metadata"],
+            json!({ "user_id": "u-1", "retries": "3", "enabled": "true" })
+        );
+
+        // Anthropic-target traffic keeps its metadata untouched.
+        let mut anthropic = json!({
+            "model": "claude-sonnet-4-5",
+            "metadata": { "user_id": 42, "nested": { "keep": true } }
+        });
+        normalize_openai_request_for_target(
+            &mut anthropic,
+            "claude-sonnet-4-5",
+            ProviderProtocol::AnthropicMessages,
+        );
+        assert_eq!(
+            anthropic["metadata"],
+            json!({ "user_id": 42, "nested": { "keep": true } })
+        );
+    }
+
+    #[test]
+    fn normalize_openai_request_for_target_keeps_sampling_without_reasoning() {
+        let mut body = json!({
+            "model": "gpt-5.2",
+            "temperature": 0.2,
+            "top_p": 0.8
+        });
+        normalize_openai_request_for_target(
+            &mut body,
+            "gpt-5.2",
+            ProviderProtocol::OpenAiChatCompletions,
+        );
+        assert_eq!(body["temperature"], json!(0.2));
+        assert_eq!(body["top_p"], json!(0.8));
     }
 }

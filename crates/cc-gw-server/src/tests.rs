@@ -3667,6 +3667,127 @@ async fn openai_responses_non_stream_routes_unregistered_target_model() {
     let _ = stdfs::remove_dir_all(home_dir);
 }
 
+/// Strict upstream gate for the P0 wire-shape bug: the official Responses API
+/// rejects Chat-Completions-style nested function tools and tool choices. This
+/// mock validates the outbound JSON rather than returning a canned 200, so a
+/// regression fails the proxy request itself.
+#[tokio::test]
+async fn anthropic_to_openai_responses_sends_flat_function_tools() {
+    let captures = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captures_for_route = Arc::clone(&captures);
+    let upstream = Router::new().route(
+        "/v1/responses",
+        post(move |AxumJson(payload): AxumJson<Value>| {
+            let captures = Arc::clone(&captures_for_route);
+            async move {
+                record_payload(&captures, &payload);
+                let tools_valid =
+                    payload
+                        .get("tools")
+                        .and_then(Value::as_array)
+                        .is_some_and(|tools| {
+                            tools.iter().all(|tool| {
+                                tool.get("type").and_then(Value::as_str) == Some("function")
+                                    && tool.get("name").and_then(Value::as_str).is_some()
+                                    && tool.get("function").is_none()
+                                    && tool.get("strict") == Some(&Value::Bool(false))
+                                    && tool
+                                        .get("parameters")
+                                        .and_then(|parameters| parameters.get("type"))
+                                        .and_then(Value::as_str)
+                                        == Some("object")
+                            })
+                        });
+                let choice_valid = payload.get("tool_choice")
+                    == Some(&json!({ "type": "function", "name": "lookup" }));
+                if !tools_valid || !choice_valid {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "invalid Responses tool wire shape" })),
+                    )
+                        .into_response();
+                }
+                Json(json!({
+                    "id": "resp_tools",
+                    "object": "response",
+                    "status": "completed",
+                    "output_text": "tool ok",
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "tool ok" }]
+                    }],
+                    "usage": { "input_tokens": 5, "output_tokens": 2, "total_tokens": 7 }
+                }))
+                .into_response()
+            }
+        }),
+    );
+    let (upstream_addr, upstream_handle) = spawn_router(upstream).await;
+
+    let mut config = GatewayConfig::default();
+    config.providers = vec![cc_gw_core::config::ProviderConfig {
+        id: "mock-openai-responses".to_string(),
+        label: "Mock OpenAI Responses".to_string(),
+        base_url: format!("http://{upstream_addr}"),
+        provider_type: Some("openai-responses".to_string()),
+        default_model: Some("gpt-responses-test".to_string()),
+        models: vec![cc_gw_core::config::ProviderModelConfig {
+            id: "gpt-responses-test".to_string(),
+            label: Some("GPT Responses Test".to_string()),
+            ..Default::default()
+        }],
+        ..cc_gw_core::config::ProviderConfig::default()
+    }];
+    if let Some(anthropic) = config.endpoint_routing.get_mut("anthropic") {
+        anthropic.defaults.completion =
+            Some("mock-openai-responses:gpt-responses-test".to_string());
+    }
+
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "responses-flat-tools").await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("http://{gateway_addr}/anthropic/v1/messages"))
+        .json(&json!({
+            "model": "claude-test",
+            "max_tokens": 128,
+            "messages": [{ "role": "user", "content": "Call lookup with query hello." }],
+            "tools": [{
+                "name": "lookup",
+                "description": "Look up a value",
+                "input_schema": {
+                    "type": "object",
+                    "properties": { "query": { "type": "string" } },
+                    "required": ["query"]
+                }
+            }],
+            "tool_choice": { "type": "tool", "name": "lookup" },
+            "stream": false
+        }))
+        .send()
+        .await
+        .expect("send anthropic request to responses provider");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let captured = captures.lock().expect("lock captures");
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0]["tools"][0]["type"], json!("function"));
+    assert_eq!(captured[0]["tools"][0]["name"], json!("lookup"));
+    assert_eq!(captured[0]["tools"][0]["strict"], json!(false));
+    assert!(captured[0]["tools"][0].get("function").is_none());
+    assert_eq!(
+        captured[0]["tool_choice"],
+        json!({ "type": "function", "name": "lookup" })
+    );
+    drop(captured);
+
+    gateway_handle.abort();
+    upstream_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
 #[tokio::test]
 async fn anthropic_endpoint_accepts_bearer_auth_for_gateway_api_keys() {
     let upstream = Router::new().route("/v1/messages", post(mock_anthropic_test));
@@ -6335,6 +6456,42 @@ async fn dropped_streams_finalize_logs_as_interrupted() {
         .expect("decode error logs");
     assert_eq!(error_logs.get("total").and_then(Value::as_u64), Some(1));
 
+    // `q` free-text search spans provider/model/error for the same row.
+    let keyword_logs: Value = client
+        .get(format!(
+            "http://{gateway_addr}/api/logs?q=terminated&limit=10"
+        ))
+        .send()
+        .await
+        .expect("request keyword logs")
+        .json()
+        .await
+        .expect("decode keyword logs");
+    assert_eq!(keyword_logs.get("total").and_then(Value::as_u64), Some(1));
+
+    let provider_logs: Value = client
+        .get(format!(
+            "http://{gateway_addr}/api/logs?q=mock-anthropic&limit=10"
+        ))
+        .send()
+        .await
+        .expect("request provider keyword logs")
+        .json()
+        .await
+        .expect("decode provider keyword logs");
+    assert_eq!(provider_logs.get("total").and_then(Value::as_u64), Some(1));
+
+    // A bare `%` is a literal, not a match-all wildcard.
+    let percent_logs: Value = client
+        .get(format!("http://{gateway_addr}/api/logs?q=%25&limit=10"))
+        .send()
+        .await
+        .expect("request percent keyword logs")
+        .json()
+        .await
+        .expect("decode percent keyword logs");
+    assert_eq!(percent_logs.get("total").and_then(Value::as_u64), Some(0));
+
     gateway_handle.abort();
     upstream_handle.abort();
     let _ = stdfs::remove_dir_all(home_dir);
@@ -8400,12 +8557,169 @@ async fn anthropic_to_openai_routes_thinking_requests_to_explicit_responses_prov
         recorded[0].get("reasoning"),
         Some(&json!({ "effort": "medium", "summary": "auto" }))
     );
-    assert_eq!(recorded[0]["input"][0]["type"].as_str(), Some("reasoning"));
+    // Native Responses targets get stateless encrypted reasoning so the next
+    // turn can replay the model's actual reasoning item.
     assert_eq!(
-        recorded[0]["input"][0]["summary"][0]["text"].as_str(),
-        Some("considering options")
+        recorded[0].get("include"),
+        Some(&json!(["reasoning.encrypted_content"]))
     );
-    assert_eq!(recorded[0]["input"][1]["role"].as_str(), Some("user"));
+    assert_eq!(recorded[0].get("store"), Some(&json!(false)));
+    // An unsigned Anthropic thinking block has no replayable
+    // `encrypted_content`; inventing a reasoning item would make strict
+    // Responses upstreams reject the request.
+    assert_eq!(recorded[0]["input"][0]["role"].as_str(), Some("user"));
+    assert!(
+        recorded[0]["input"]
+            .as_array()
+            .expect("input array")
+            .iter()
+            .all(|item| item["type"].as_str() != Some("reasoning"))
+    );
+
+    gateway_handle.abort();
+    upstream_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
+#[tokio::test]
+async fn anthropic_openai_responses_reasoning_signature_round_trips() {
+    let attempts = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let attempts_for_route = Arc::clone(&attempts);
+    let upstream = Router::new().route(
+        "/v1/responses",
+        post(move |AxumJson(payload): AxumJson<Value>| {
+            let attempts = Arc::clone(&attempts_for_route);
+            async move {
+                record_payload(&attempts, &payload);
+                Json(json!({
+                    "id": "resp_reasoning_round_trip",
+                    "object": "response",
+                    "model": "gpt-test",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "id": "rs_original",
+                            "type": "reasoning",
+                            "encrypted_content": "enc_original",
+                            "summary": [{
+                                "type": "summary_text",
+                                "text": "plan"
+                            }]
+                        },
+                        {
+                            "id": "msg_original",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": "done" }]
+                        }
+                    ],
+                    "usage": {
+                        "input_tokens": 4,
+                        "output_tokens": 2
+                    }
+                }))
+            }
+        }),
+    );
+    let (upstream_addr, upstream_handle) = spawn_router(upstream).await;
+
+    let mut config = GatewayConfig::default();
+    config.providers = vec![cc_gw_core::config::ProviderConfig {
+        id: "responses-openai".to_string(),
+        label: "Responses OpenAI".to_string(),
+        base_url: format!("http://{upstream_addr}"),
+        provider_type: Some("openai-responses".to_string()),
+        default_model: Some("gpt-test".to_string()),
+        models: vec![cc_gw_core::config::ProviderModelConfig {
+            id: "gpt-test".to_string(),
+            label: Some("GPT Test".to_string()),
+            ..Default::default()
+        }],
+        ..cc_gw_core::config::ProviderConfig::default()
+    }];
+    config.defaults.completion = Some("responses-openai:gpt-test".to_string());
+    if let Some(anthropic) = config.endpoint_routing.get_mut("anthropic") {
+        anthropic.defaults.completion = Some("responses-openai:gpt-test".to_string());
+    }
+
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "anthropic-openai-responses-reasoning-round-trip").await;
+    let client = reqwest::Client::new();
+
+    let first = client
+        .post(format!("http://{gateway_addr}/v1/messages"))
+        .json(&json!({
+            "model": "claude-test",
+            "max_tokens": 128,
+            "thinking": { "type": "enabled", "budget_tokens": 2048 },
+            "messages": [{ "role": "user", "content": "hello" }]
+        }))
+        .send()
+        .await
+        .expect("send first anthropic request");
+    assert_eq!(first.status(), StatusCode::OK);
+    let first_body: Value = first.json().await.expect("first response json");
+    let signature = first_body["content"]
+        .as_array()
+        .expect("content array")
+        .iter()
+        .find(|block| block["type"] == "thinking")
+        .and_then(|block| block["signature"].as_str())
+        .expect("thinking signature")
+        .to_string();
+    assert!(
+        signature.starts_with(cc_gw_core::convert::REASONING_SIGNATURE_PREFIX),
+        "gateway must return its own replayable signature"
+    );
+
+    let second = client
+        .post(format!("http://{gateway_addr}/v1/messages"))
+        .json(&json!({
+            "model": "claude-test",
+            "max_tokens": 128,
+            "thinking": { "type": "enabled", "budget_tokens": 2048 },
+            "messages": [
+                { "role": "user", "content": "hello" },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thinking", "thinking": "plan", "signature": signature },
+                        { "type": "text", "text": "done" }
+                    ]
+                },
+                { "role": "user", "content": "continue" }
+            ]
+        }))
+        .send()
+        .await
+        .expect("send second anthropic request");
+    assert_eq!(second.status(), StatusCode::OK);
+
+    let recorded = attempts.lock().expect("lock attempts");
+    assert_eq!(recorded.len(), 2);
+    let second_request = &recorded[1];
+    assert_eq!(
+        second_request.get("include"),
+        Some(&json!(["reasoning.encrypted_content"]))
+    );
+    assert_eq!(second_request.get("store"), Some(&json!(false)));
+
+    let reasoning_items: Vec<&Value> = second_request["input"]
+        .as_array()
+        .expect("input array")
+        .iter()
+        .filter(|item| item["type"] == "reasoning")
+        .collect();
+    assert_eq!(
+        reasoning_items,
+        vec![&json!({
+            "type": "reasoning",
+            "id": "rs_original",
+            "encrypted_content": "enc_original",
+            "summary": [{ "type": "summary_text", "text": "plan" }]
+        })],
+        "the original reasoning item must be replayed exactly once"
+    );
 
     gateway_handle.abort();
     upstream_handle.abort();
@@ -11485,7 +11799,7 @@ async fn provider_presets_route_serves_complete_catalog() {
         .expect("decode presets");
 
     let presets = payload["presets"].as_array().cloned().unwrap_or_default();
-    assert_eq!(presets.len(), 8, "catalog size pinned: {payload:?}");
+    assert_eq!(presets.len(), 9, "catalog size pinned: {payload:?}");
     for preset in &presets {
         for field in ["id", "label", "description", "type", "baseUrl"] {
             assert!(
@@ -11520,6 +11834,19 @@ async fn provider_presets_route_serves_complete_catalog() {
     assert_eq!(
         by_id("openrouter")["balanceAdapter"].as_str(),
         Some("openrouter")
+    );
+    // Official OpenAI is the Anthropic-client -> Responses entry point and also
+    // exposes a native Chat Completions surface sharing the same key.
+    let openai = by_id("openai");
+    assert_eq!(openai["type"].as_str(), Some("openai-responses"));
+    assert_eq!(
+        openai["baseUrl"].as_str(),
+        Some("https://api.openai.com/v1")
+    );
+    assert_eq!(
+        openai["endpoints"][0]["protocol"].as_str(),
+        Some("openai"),
+        "preset adds a native chat surface"
     );
     // Optional metadata is omitted, not null, when absent.
     assert!(by_id("zhipu").get("balanceAdapter").is_none());

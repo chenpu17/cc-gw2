@@ -2373,6 +2373,7 @@ pub(super) async fn api_logs(
             .get("session")
             .cloned()
             .filter(|value| !value.is_empty()),
+        q: query.get("q").cloned().filter(|value| !value.is_empty()),
     };
 
     match query_logs(&state.paths.db_path, &log_query) {
@@ -2448,6 +2449,11 @@ pub(super) async fn api_logs_export(
             .filter(|value| !value.is_empty()),
         session: raw
             .get("session")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .filter(|value| !value.is_empty()),
+        q: raw
+            .get("q")
             .and_then(Value::as_str)
             .map(ToString::to_string)
             .filter(|value| !value.is_empty()),

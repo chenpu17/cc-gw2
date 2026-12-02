@@ -11,6 +11,7 @@ use serde::Serialize;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
 
 use crate::billing::{CostFold, PricingEngine, UsageTotals};
+use crate::convert::REASONING_SIGNATURE_PREFIX;
 
 #[derive(Debug, Clone)]
 pub struct RequestLogInput {
@@ -348,6 +349,9 @@ pub struct LogQuery {
     pub client_kind: Option<String>,
     /// Exact session id — isolates one client conversation across turns.
     pub session: Option<String>,
+    /// Free-text keyword matched (substring) across provider, model,
+    /// client_model, session_id, error, and endpoint.
+    pub q: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -526,6 +530,83 @@ pub fn finalize_stale_request_logs(db_path: &Path) -> Result<u64> {
     Ok(updated as u64)
 }
 
+fn redact_prefixed_tokens(input: &str, prefix: &str, replacement: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(position) = rest.find(prefix) {
+        output.push_str(&rest[..position]);
+        output.push_str(replacement);
+        let tail = &rest[position + prefix.len()..];
+        let end = tail
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .unwrap_or(tail.len());
+        rest = &tail[end..];
+    }
+    output.push_str(rest);
+    output
+}
+
+fn redact_json_string_field(input: &str, field: &str, replacement: &str) -> String {
+    let needle = format!("\"{field}\"");
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(position) = rest.find(&needle) {
+        output.push_str(&rest[..position]);
+        let after = &rest[position..];
+        let Some(colon) = after.find(':') else {
+            output.push_str(after);
+            return output;
+        };
+        let (before_value, value_and_after) = after.split_at(colon + 1);
+        output.push_str(before_value);
+
+        let trimmed_start = value_and_after.len() - value_and_after.trim_start().len();
+        output.push_str(&value_and_after[..trimmed_start]);
+        let value = &value_and_after[trimmed_start..];
+        let Some(value) = value.strip_prefix('"') else {
+            rest = value_and_after;
+            continue;
+        };
+
+        let mut escaped = false;
+        let mut end = None;
+        for (index, character) in value.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                end = Some(index);
+                break;
+            }
+        }
+        let Some(end) = end else {
+            rest = value_and_after;
+            continue;
+        };
+        output.push('"');
+        output.push_str(replacement);
+        output.push('"');
+        rest = &value[end + 1..];
+    }
+    output.push_str(rest);
+    output
+}
+
+/// Reasoning continuity state is replayable credential material: a stored
+/// signature or `encrypted_content` blob lets anyone who can read the log
+/// database reconstruct the model's private reasoning. Redact both before
+/// payloads are compressed into `request_payloads`; the live proxy path still
+/// forwards them untouched.
+fn redact_replayable_reasoning_state(payload: &str) -> String {
+    let payload = redact_prefixed_tokens(
+        payload,
+        REASONING_SIGNATURE_PREFIX,
+        "[cc-gw reasoning state]",
+    );
+    redact_json_string_field(&payload, "encrypted_content", "[redacted]")
+}
+
 pub fn upsert_request_payload(
     db_path: &Path,
     request_id: i64,
@@ -539,13 +620,26 @@ pub fn upsert_request_payload(
         return Ok(());
     }
     let conn = open_db(db_path)?;
-    let client_request_blob = payload.client_request.map(compress_payload).transpose()?;
-    let upstream_request_blob = payload.upstream_request.map(compress_payload).transpose()?;
+    let client_request_blob = payload
+        .client_request
+        .map(redact_replayable_reasoning_state)
+        .map(|payload| compress_payload(&payload))
+        .transpose()?;
+    let upstream_request_blob = payload
+        .upstream_request
+        .map(redact_replayable_reasoning_state)
+        .map(|payload| compress_payload(&payload))
+        .transpose()?;
     let upstream_response_blob = payload
         .upstream_response
-        .map(compress_payload)
+        .map(redact_replayable_reasoning_state)
+        .map(|payload| compress_payload(&payload))
         .transpose()?;
-    let client_response_blob = payload.client_response.map(compress_payload).transpose()?;
+    let client_response_blob = payload
+        .client_response
+        .map(redact_replayable_reasoning_state)
+        .map(|payload| compress_payload(&payload))
+        .transpose()?;
     conn.execute(
         "INSERT INTO request_payloads (
            request_id, client_request, upstream_request, upstream_response, client_response
@@ -646,6 +740,30 @@ fn build_log_filters(query: &LogQuery) -> (String, Vec<String>) {
     if let Some(to) = query.to {
         conditions.push("timestamp <= ?".to_string());
         params.push(to.to_string());
+    }
+    if let Some(keyword) = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        // Treat LIKE wildcards in user input as literals: without escaping,
+        // searching `%` would match every row. SQLite's LIKE is
+        // case-insensitive for ASCII by default, which is what we want here.
+        let escaped = keyword
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        conditions.push(
+            "(provider LIKE ? ESCAPE '\\' OR model LIKE ? ESCAPE '\\' OR \
+             client_model LIKE ? ESCAPE '\\' OR session_id LIKE ? ESCAPE '\\' OR \
+             error LIKE ? ESCAPE '\\' OR endpoint LIKE ? ESCAPE '\\')"
+                .to_string(),
+        );
+        for _ in 0..6 {
+            params.push(pattern.clone());
+        }
     }
     if let Some(api_key_ids) = query
         .api_key_ids
@@ -1709,6 +1827,21 @@ mod tests {
     }
 
     #[test]
+    fn payload_redaction_removes_replayable_reasoning_state() {
+        let payload = concat!(
+            "{\"signature\":\"ccgw-r1.eyJ2IjoxfQ\",\"encrypted_content\":\"enc_secret\",",
+            "\"text\":\"mention encrypted_content but keep me\"}"
+        );
+        let redacted = redact_replayable_reasoning_state(payload);
+
+        assert!(!redacted.contains("ccgw-r1."));
+        assert!(redacted.contains("\"signature\":\"[cc-gw reasoning state]\""));
+        assert!(!redacted.contains("enc_secret"));
+        assert!(redacted.contains("\"encrypted_content\":\"[redacted]\""));
+        assert!(redacted.contains("mention encrypted_content but keep me"));
+    }
+
+    #[test]
     fn usage_metrics_cost_null_when_nothing_priced() {
         let root = std::env::temp_dir().join(format!(
             "cc-gw2-observability-cost-unpriced-{}",
@@ -2162,6 +2295,7 @@ mod tests {
                 api_key_ids: None,
                 client_kind: None,
                 session: None,
+                q: None,
             },
         )
         .expect("query logs");
@@ -2185,6 +2319,7 @@ mod tests {
                 api_key_ids: None,
                 client_kind: Some("claude-code".to_string()),
                 session: None,
+                q: None,
             },
         )
         .expect("query filtered logs");
@@ -2203,6 +2338,7 @@ mod tests {
                 api_key_ids: None,
                 client_kind: Some("codex".to_string()),
                 session: None,
+                q: None,
             },
         )
         .expect("query codex logs");
@@ -2227,6 +2363,7 @@ mod tests {
                 api_key_ids: None,
                 client_kind: None,
                 session: None,
+                q: None,
             },
         )
         .expect("export logs");
@@ -3263,6 +3400,162 @@ mod tests {
         )
         .expect("query by missing session");
         assert_eq!(missing_session.total, 0);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn log_text_search_matches_fields_and_escapes_like_wildcards() {
+        let root = std::env::temp_dir().join(format!(
+            "cc-gw2-observability-text-search-tests-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let db_path = root.join("gateway.db");
+        initialize_database(&db_path).expect("init database");
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let alpha_id = insert_request_log(
+            &db_path,
+            &RequestLogInput {
+                timestamp: now,
+                session_id: Some("sess-abc".to_string()),
+                source_ip: None,
+                client_kind: None,
+                user_agent: None,
+                endpoint: "anthropic".to_string(),
+                provider: "alpha-provider".to_string(),
+                model: "routed-alpha".to_string(),
+                client_model: Some("claude-sonnet-4".to_string()),
+                stream: false,
+                api_key_id: None,
+                api_key_name: None,
+                api_key_value: None,
+            },
+        )
+        .expect("insert alpha log");
+        finalize_request_log(
+            &db_path,
+            alpha_id,
+            &RequestLogUpdate {
+                status_code: Some(200),
+                ..RequestLogUpdate::default()
+            },
+        )
+        .expect("finalize alpha log");
+
+        let beta_id = insert_request_log(
+            &db_path,
+            &RequestLogInput {
+                timestamp: now - 1,
+                session_id: Some("sess-def".to_string()),
+                source_ip: None,
+                client_kind: None,
+                user_agent: None,
+                endpoint: "openai".to_string(),
+                provider: "beta-provider".to_string(),
+                model: "routed-beta".to_string(),
+                client_model: Some("gpt-4o".to_string()),
+                stream: false,
+                api_key_id: None,
+                api_key_name: None,
+                api_key_value: None,
+            },
+        )
+        .expect("insert beta log");
+        finalize_request_log(
+            &db_path,
+            beta_id,
+            &RequestLogUpdate {
+                status_code: Some(502),
+                error: Some("upstream boom".to_string()),
+                ..RequestLogUpdate::default()
+            },
+        )
+        .expect("finalize beta log");
+
+        // Underscore and percent are real characters in this row; they must be
+        // matched literally rather than as LIKE wildcards.
+        let gamma_id = insert_request_log(
+            &db_path,
+            &RequestLogInput {
+                timestamp: now - 2,
+                session_id: Some("sess-ghi".to_string()),
+                source_ip: None,
+                client_kind: None,
+                user_agent: None,
+                endpoint: "openai".to_string(),
+                provider: "gamma_provider".to_string(),
+                model: "routed-gamma".to_string(),
+                client_model: Some("share%model".to_string()),
+                stream: false,
+                api_key_id: None,
+                api_key_name: None,
+                api_key_value: None,
+            },
+        )
+        .expect("insert gamma log");
+
+        let search = |keyword: &str| {
+            query_logs(
+                &db_path,
+                &LogQuery {
+                    q: Some(keyword.to_string()),
+                    limit: 20,
+                    ..LogQuery::default()
+                },
+            )
+            .expect("query logs by keyword")
+        };
+        let ids =
+            |result: &LogListResult| result.items.iter().map(|item| item.id).collect::<Vec<_>>();
+
+        // Each searchable column resolves to the row that owns the keyword.
+        assert_eq!(ids(&search("alpha-provider")), vec![alpha_id]);
+        assert_eq!(ids(&search("routed-beta")), vec![beta_id]);
+        assert_eq!(ids(&search("gpt-4o")), vec![beta_id]);
+        assert_eq!(ids(&search("sess-def")), vec![beta_id]);
+        assert_eq!(ids(&search("boom")), vec![beta_id]);
+        assert_eq!(ids(&search("anthropic")), vec![alpha_id]);
+
+        // SQLite LIKE is ASCII case-insensitive, so a case-only variant works.
+        assert_eq!(search("PROVIDER").total, 3);
+
+        // Blank input must not filter anything.
+        assert_eq!(search("").total, 3);
+        assert_eq!(search("   ").total, 3);
+
+        // `%` is a literal here: only the row that actually contains `%`.
+        assert_eq!(ids(&search("%")), vec![gamma_id]);
+        // `_` is a literal too: only the provider with an underscore.
+        assert_eq!(ids(&search("_")), vec![gamma_id]);
+        // A backslash matches nothing (and must not corrupt the escape clause).
+        assert_eq!(search("\\").total, 0);
+
+        // Exports share the same filter semantics as the list endpoint.
+        let exported = export_logs(
+            &db_path,
+            &LogQuery {
+                q: Some("boom".to_string()),
+                limit: 20,
+                ..LogQuery::default()
+            },
+        )
+        .expect("export logs by keyword");
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].record.id, beta_id);
+
+        let exported_percent = export_logs(
+            &db_path,
+            &LogQuery {
+                q: Some("%".to_string()),
+                limit: 20,
+                ..LogQuery::default()
+            },
+        )
+        .expect("export logs by percent literal");
+        assert_eq!(exported_percent.len(), 1);
+        assert_eq!(exported_percent[0].record.id, gamma_id);
 
         let _ = std::fs::remove_dir_all(root);
     }

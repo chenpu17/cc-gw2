@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Value, json};
 
+use crate::convert::{ReasoningSignatureContext, encode_openai_reasoning_signature};
 use crate::observability::UsageStats;
 use crate::provider::ProviderProtocol;
 
@@ -796,6 +797,11 @@ pub struct CrossProtocolStreamTransformer {
     emit_anthropic_reasoning: bool,
     allow_anthropic_reasoning_fallback: bool,
     suppressed_anthropic_reasoning: String,
+    /// Backend identity used to fingerprint replayable reasoning signatures.
+    reasoning_context: Option<ReasoningSignatureContext>,
+    /// Signature to emit on the currently open Anthropic thinking block before
+    /// its `content_block_stop`.
+    reasoning_signature: Option<String>,
     finished: bool,
 }
 
@@ -857,12 +863,19 @@ impl CrossProtocolStreamTransformer {
             emit_anthropic_reasoning: true,
             allow_anthropic_reasoning_fallback: true,
             suppressed_anthropic_reasoning: String::new(),
+            reasoning_context: None,
+            reasoning_signature: None,
             finished: false,
         })
     }
 
     pub fn with_anthropic_reasoning(mut self, emit: bool) -> Self {
         self.emit_anthropic_reasoning = emit;
+        self
+    }
+
+    pub fn with_reasoning_context(mut self, context: ReasoningSignatureContext) -> Self {
+        self.reasoning_context = Some(context);
         self
     }
 
@@ -974,6 +987,19 @@ impl CrossProtocolStreamTransformer {
         if self.reasoning_block_started {
             if let Some(index) = self.reasoning_block_index {
                 if !self.reasoning_block_stopped {
+                    if let Some(signature) = self.reasoning_signature.take() {
+                        out.push(anthropic_event(
+                            "content_block_delta",
+                            json!({
+                                "type": "content_block_delta",
+                                "index": index,
+                                "delta": {
+                                    "type": "signature_delta",
+                                    "signature": signature
+                                }
+                            }),
+                        ));
+                    }
                     out.push(anthropic_event(
                         "content_block_stop",
                         json!({ "type": "content_block_stop", "index": index }),
@@ -984,6 +1010,7 @@ impl CrossProtocolStreamTransformer {
         self.reasoning_block_started = false;
         self.reasoning_block_stopped = true;
         self.reasoning_block_index = None;
+        self.reasoning_signature = None;
         self.responses_reasoning_item_id = None;
     }
 
@@ -1952,20 +1979,31 @@ impl CrossProtocolStreamTransformer {
 
     fn finish_openai_responses_reasoning_item(
         &mut self,
+        item: Option<&Value>,
         text: Option<&str>,
         item_id: Option<&str>,
         output_index: Option<u64>,
         out: &mut Vec<String>,
     ) {
+        let signature = item.and_then(|item| {
+            encode_openai_reasoning_signature(item, self.reasoning_context.as_ref())
+        });
         if !self.responses_reasoning_item_seen(item_id, output_index) {
-            if let Some(text) = text.filter(|text| !text.is_empty()) {
+            let text = text.filter(|text| !text.is_empty());
+            if text.is_some() || signature.is_some() {
                 self.mark_responses_reasoning_item(item_id, output_index);
                 let key = responses_item_key(item_id, output_index);
-                self.emit_terminal_reasoning_block(&key, text, out);
+                self.emit_terminal_reasoning_block(
+                    &key,
+                    text.unwrap_or(""),
+                    signature.clone(),
+                    out,
+                );
             }
         }
         let key = responses_item_key(item_id, output_index);
         if self.responses_active_reasoning_for(&key) {
+            self.reasoning_signature = signature;
             self.close_reasoning_block(out);
         }
     }
@@ -1998,12 +2036,24 @@ impl CrossProtocolStreamTransformer {
         self.close_text_block(out);
     }
 
-    fn emit_terminal_reasoning_block(&mut self, key: &str, text: &str, out: &mut Vec<String>) {
-        if text.is_empty() {
+    fn emit_terminal_reasoning_block(
+        &mut self,
+        key: &str,
+        text: &str,
+        signature: Option<String>,
+        out: &mut Vec<String>,
+    ) {
+        if text.is_empty() && signature.is_none() {
             return;
         }
         if !self.emit_anthropic_reasoning {
             self.suppressed_anthropic_reasoning.push_str(text);
+            return;
+        }
+        if text.is_empty() {
+            // Encrypted-only reasoning has no visible summary. Anthropic's
+            // redacted block is the supported shape for opaque thinking state.
+            self.emit_redacted_reasoning_block(signature.expect("signature"), out);
             return;
         }
         let index = self.start_responses_reasoning_block(key, out);
@@ -2015,7 +2065,64 @@ impl CrossProtocolStreamTransformer {
                 "delta": { "type": "thinking_delta", "thinking": text }
             }),
         ));
+        self.reasoning_signature = signature;
         self.close_reasoning_block(out);
+    }
+
+    fn emit_redacted_reasoning_block(&mut self, signature: String, out: &mut Vec<String>) {
+        self.close_reasoning_block(out);
+        self.close_text_block(out);
+        self.close_active_openai_tool_block(out);
+        let index = self.allocate_anthropic_block_index();
+        out.push(anthropic_event(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {
+                    "type": "redacted_thinking",
+                    "data": signature
+                }
+            }),
+        ));
+        out.push(anthropic_event(
+            "content_block_stop",
+            json!({ "type": "content_block_stop", "index": index }),
+        ));
+    }
+
+    /// Record reasoning text that arrived before the full item (for example a
+    /// `response.reasoning_summary_text.done` event). The block deliberately
+    /// stays open until `response.output_item.done` so the signature carried by
+    /// the complete item can be attached before `content_block_stop`.
+    fn record_openai_responses_reasoning_text(
+        &mut self,
+        text: Option<&str>,
+        item_id: Option<&str>,
+        output_index: Option<u64>,
+        out: &mut Vec<String>,
+    ) {
+        let Some(text) = text.filter(|text| !text.is_empty()) else {
+            return;
+        };
+        if self.responses_reasoning_item_seen(item_id, output_index) {
+            return;
+        }
+        self.mark_responses_reasoning_item(item_id, output_index);
+        if self.emit_anthropic_reasoning {
+            let key = responses_item_key(item_id, output_index);
+            let index = self.start_responses_reasoning_block(&key, out);
+            out.push(anthropic_event(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": { "type": "thinking_delta", "thinking": text }
+                }),
+            ));
+        } else {
+            self.suppressed_anthropic_reasoning.push_str(text);
+        }
     }
 
     fn emit_terminal_tool_block(&mut self, block: &Value, out: &mut Vec<String>) {
@@ -2095,9 +2202,14 @@ impl CrossProtocolStreamTransformer {
                 }
                 "reasoning" => {
                     if let Some(text) = extract_openai_reasoning_text(part) {
+                        let signature = encode_openai_reasoning_signature(
+                            part,
+                            self.reasoning_context.as_ref(),
+                        );
                         self.emit_terminal_reasoning_block(
                             &format!("{key}:r{part_index}"),
                             &text,
+                            signature,
                             out,
                         );
                     }
@@ -2129,6 +2241,7 @@ impl CrossProtocolStreamTransformer {
             "reasoning" => {
                 let text = extract_openai_reasoning_text(item);
                 self.finish_openai_responses_reasoning_item(
+                    Some(item),
                     text.as_deref(),
                     item_id,
                     output_index,
@@ -2302,7 +2415,7 @@ impl CrossProtocolStreamTransformer {
                 );
             }
             "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
-                self.finish_openai_responses_reasoning_item(
+                self.record_openai_responses_reasoning_text(
                     event.get("text").and_then(Value::as_str),
                     item_id,
                     output_index,
@@ -2417,13 +2530,24 @@ impl CrossProtocolStreamTransformer {
             match item_type {
                 "reasoning" => {
                     let key = responses_item_key(item_id, Some(output_index));
+                    let signature =
+                        encode_openai_reasoning_signature(item, self.reasoning_context.as_ref());
                     if !self.responses_reasoning_item_seen(item_id, Some(output_index)) {
-                        if let Some(text) = extract_openai_reasoning_text(item) {
+                        let text = extract_openai_reasoning_text(item);
+                        if text.is_some() || signature.is_some() {
                             self.mark_responses_reasoning_item(item_id, Some(output_index));
-                            self.emit_terminal_reasoning_block(&key, &text, &mut out);
+                            self.emit_terminal_reasoning_block(
+                                &key,
+                                text.as_deref().unwrap_or(""),
+                                signature,
+                                &mut out,
+                            );
+                            // `emit_terminal_reasoning_block` already closed it.
+                            continue;
                         }
                     }
                     if self.responses_active_reasoning_for(&key) {
+                        self.reasoning_signature = signature;
                         self.close_reasoning_block(&mut out);
                     }
                 }
@@ -2698,6 +2822,19 @@ impl CrossProtocolStreamTransformer {
         if self.reasoning_block_started && !self.reasoning_block_stopped {
             self.reasoning_block_stopped = true;
             if let Some(index) = self.reasoning_block_index {
+                if let Some(signature) = self.reasoning_signature.take() {
+                    out.push(anthropic_event(
+                        "content_block_delta",
+                        json!({
+                            "type": "content_block_delta",
+                            "index": index,
+                            "delta": {
+                                "type": "signature_delta",
+                                "signature": signature
+                            }
+                        }),
+                    ));
+                }
                 stop_indices.push(index);
             }
         }
@@ -3607,10 +3744,11 @@ fn materialize_openai_responses_stream(sse_stream: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CrossProtocolStreamTransformer, SseStreamObserver, UsageState, Utf8StreamDecoder,
-        materialize_stream_response, observe_buffered_stream_usage, sse_data_events,
-        usage_stats_option_from_payload,
+        CrossProtocolStreamTransformer, ReasoningSignatureContext, SseStreamObserver, UsageState,
+        Utf8StreamDecoder, encode_openai_reasoning_signature, materialize_stream_response,
+        observe_buffered_stream_usage, sse_data_events, usage_stats_option_from_payload,
     };
+    use crate::convert::decode_openai_reasoning_signature;
     use crate::provider::ProviderProtocol;
     use serde_json::{Value, json};
 
@@ -4119,6 +4257,107 @@ mod tests {
         // Refusal output must not be reported as a normal end_turn.
         assert!(joined.contains("\"stop_reason\":\"refusal\""));
         assert!(joined.contains("\"type\":\"message_stop\""));
+    }
+
+    #[test]
+    fn openai_responses_to_anthropic_stream_emits_reasoning_signature_delta() {
+        let context = ReasoningSignatureContext::new("provider-a", "gpt-5.2");
+        let item = json!({
+            "id": "rs_1",
+            "type": "reasoning",
+            "encrypted_content": "enc_1",
+            "summary": [{ "type": "summary_text", "text": "plan" }]
+        });
+        let signature =
+            encode_openai_reasoning_signature(&item, Some(&context)).expect("signature");
+        let mut transformer = CrossProtocolStreamTransformer::new(
+            ProviderProtocol::AnthropicMessages,
+            ProviderProtocol::OpenAiResponses,
+            "test-model",
+        )
+        .expect("supported transformer")
+        .with_reasoning_context(context.clone());
+        let chunks = transformer.push(&format!(
+            "data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_sig\"}}}}\n\n\
+             data: {{\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"output_index\":0,\"delta\":\"plan\"}}\n\n\
+             data: {{\"type\":\"response.reasoning_summary_text.done\",\"item_id\":\"rs_1\",\"output_index\":0,\"text\":\"plan\"}}\n\n\
+             data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{item}}}\n\n\
+             data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_sig\",\"status\":\"completed\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}},\"output\":[{item}]}}}}\n\n"
+        ));
+        let events = sse_data_events(&chunks.join(""));
+
+        let signature_delta = events
+            .iter()
+            .find(|event| {
+                event["type"] == "content_block_delta"
+                    && event["delta"]["type"] == "signature_delta"
+            })
+            .expect("signature delta");
+        assert_eq!(
+            signature_delta["delta"]["signature"].as_str(),
+            Some(signature.as_str())
+        );
+        assert_eq!(signature_delta["index"].as_u64(), Some(0));
+
+        // The signature must be delivered before the thinking block closes.
+        let signature_position = events
+            .iter()
+            .position(|event| {
+                event["type"] == "content_block_delta"
+                    && event["delta"]["type"] == "signature_delta"
+            })
+            .expect("signature delta position");
+        let stop_position = events
+            .iter()
+            .position(|event| {
+                event["type"] == "content_block_stop" && event["index"].as_u64() == Some(0)
+            })
+            .expect("block stop position");
+        assert!(signature_position < stop_position);
+
+        assert_eq!(
+            decode_openai_reasoning_signature(&signature, Some(&context)).expect("decoded")["encrypted_content"],
+            "enc_1"
+        );
+    }
+
+    #[test]
+    fn openai_responses_to_anthropic_stream_emits_redacted_block_for_encrypted_only_reasoning() {
+        let context = ReasoningSignatureContext::new("provider-a", "gpt-5.2");
+        let item = json!({
+            "id": "rs_1",
+            "type": "reasoning",
+            "encrypted_content": "enc_only"
+        });
+        let signature =
+            encode_openai_reasoning_signature(&item, Some(&context)).expect("signature");
+        let mut transformer = CrossProtocolStreamTransformer::new(
+            ProviderProtocol::AnthropicMessages,
+            ProviderProtocol::OpenAiResponses,
+            "test-model",
+        )
+        .expect("supported transformer")
+        .with_reasoning_context(context);
+        let chunks = transformer.push(&format!(
+            "data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_redacted\"}}}}\n\n\
+             data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{item}}}\n\n\
+             data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_redacted\",\"status\":\"completed\",\"output\":[{item}]}}}}\n\n"
+        ));
+        let events = sse_data_events(&chunks.join(""));
+
+        let start = events
+            .iter()
+            .find(|event| event["type"] == "content_block_start")
+            .expect("content block start");
+        assert_eq!(start["index"].as_u64(), Some(0));
+        assert_eq!(start["content_block"]["type"], "redacted_thinking");
+        assert_eq!(
+            start["content_block"]["data"].as_str(),
+            Some(signature.as_str())
+        );
+        assert!(events.iter().any(|event| {
+            event["type"] == "content_block_stop" && event["index"].as_u64() == Some(0)
+        }));
     }
 
     #[test]

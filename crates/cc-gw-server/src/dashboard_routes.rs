@@ -70,6 +70,7 @@ pub(super) async fn api_dashboard_summary(
                     api_key_ids: None,
                     client_kind: None,
                     session: None,
+                    q: None,
                 },
             )?;
             // Mask the encrypted api_key_value (decrypt → masked preview) so the

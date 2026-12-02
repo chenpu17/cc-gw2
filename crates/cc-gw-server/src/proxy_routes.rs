@@ -1154,16 +1154,32 @@ fn build_request_body_for_target(
     original_body: &Value,
     request_protocol: ProviderProtocol,
     target_protocol: ProviderProtocol,
+    provider_id: &str,
     provider_type: &str,
+    target_model: &str,
     compatibility_enabled: bool,
     stream_usage: bool,
 ) -> Value {
+    let native_responses = provider_type == "openai-responses";
     let mut converted = match (request_protocol, target_protocol) {
         (ProviderProtocol::AnthropicMessages, ProviderProtocol::OpenAiChatCompletions) => {
             anthropic_request_to_openai_chat(original_body)
         }
         (ProviderProtocol::AnthropicMessages, ProviderProtocol::OpenAiResponses) => {
-            anthropic_request_to_openai_response(original_body)
+            // Only the official wire format is guaranteed to understand
+            // `include`/`store`; compatible providers opt out so we never inject
+            // unknown fields upstream.
+            anthropic_request_to_openai_response_with_options(
+                original_body,
+                &OpenAiResponsesRequestOptions {
+                    reasoning_context: Some(ReasoningSignatureContext::new(
+                        provider_id,
+                        target_model,
+                    )),
+                    include_encrypted_reasoning: native_responses,
+                    store: native_responses.then_some(false),
+                },
+            )
         }
         (ProviderProtocol::OpenAiChatCompletions, ProviderProtocol::AnthropicMessages) => {
             openai_chat_request_to_anthropic(original_body)
@@ -1219,6 +1235,11 @@ fn build_request_body_for_target(
             );
         }
     }
+
+    // Applies to converted and same-protocol OpenAI traffic alike: normalize
+    // metadata to the string map the API accepts, and drop fixed sampling when
+    // an OpenAI reasoning model is asked to reason.
+    normalize_openai_request_for_target(&mut converted, target_model, target_protocol);
 
     converted
 }
@@ -1821,7 +1842,9 @@ pub(super) async fn proxy_standard_request(
             &body,
             protocol,
             target_protocol,
+            &target.provider_id,
             provider_type,
+            &target.model_id,
             endpoint_compatibility_enabled,
             target.provider.stream_usage.unwrap_or(false),
         );
@@ -2297,6 +2320,7 @@ pub(super) async fn proxy_standard_request(
                 target_protocol,
                 &candidate.provider_id,
                 requested_model.unwrap_or(""),
+                &candidate.model_id,
                 sanitize_classifier_response,
                 emit_anthropic_reasoning,
                 allow_anthropic_reasoning_fallback,
@@ -2383,6 +2407,7 @@ pub(super) async fn proxy_standard_request(
                 target_protocol,
                 &candidate.provider_id,
                 requested_model.unwrap_or(""),
+                &candidate.model_id,
                 emit_anthropic_reasoning,
                 allow_anthropic_reasoning_fallback,
                 network_recorder.clone(),
@@ -2407,6 +2432,7 @@ pub(super) async fn proxy_standard_request(
                     target_protocol,
                     &candidate.provider_id,
                     requested_model.unwrap_or(""),
+                    &candidate.model_id,
                     emit_anthropic_reasoning,
                     allow_anthropic_reasoning_fallback,
                     network_recorder.clone(),
@@ -2532,6 +2558,7 @@ async fn into_converted_response(
     target_protocol: ProviderProtocol,
     provider_id: &str,
     requested_model: &str,
+    backend_model: &str,
     emit_anthropic_reasoning: bool,
     allow_anthropic_reasoning_fallback: bool,
     network_recorder: NetworkByteRecorder,
@@ -2619,7 +2646,11 @@ async fn into_converted_response(
                 openai_chat_response_to_anthropic(&payload, model)
             }
             (ProviderProtocol::AnthropicMessages, ProviderProtocol::OpenAiResponses) => {
-                openai_responses_response_to_anthropic(&payload, model)
+                openai_responses_response_to_anthropic_with_context(
+                    &payload,
+                    model,
+                    Some(&ReasoningSignatureContext::new(provider_id, backend_model)),
+                )
             }
             (ProviderProtocol::OpenAiChatCompletions, ProviderProtocol::AnthropicMessages) => {
                 anthropic_response_to_openai_chat(&payload, model)
@@ -2650,6 +2681,7 @@ async fn into_materialized_stream_response(
     target_protocol: ProviderProtocol,
     provider_id: &str,
     requested_model: &str,
+    backend_model: &str,
     sanitize_classifier_response: bool,
     emit_anthropic_reasoning: bool,
     allow_anthropic_reasoning_fallback: bool,
@@ -2689,6 +2721,7 @@ async fn into_materialized_stream_response(
             target_protocol,
             provider_id,
             requested_model,
+            backend_model,
             emit_anthropic_reasoning,
             allow_anthropic_reasoning_fallback,
             network_recorder,
@@ -2840,7 +2873,11 @@ async fn into_materialized_stream_response(
                 openai_chat_response_to_anthropic(&payload, requested_model)
             }
             (ProviderProtocol::AnthropicMessages, ProviderProtocol::OpenAiResponses) => {
-                openai_responses_response_to_anthropic(&payload, requested_model)
+                openai_responses_response_to_anthropic_with_context(
+                    &payload,
+                    requested_model,
+                    Some(&ReasoningSignatureContext::new(provider_id, backend_model)),
+                )
             }
             (ProviderProtocol::OpenAiChatCompletions, ProviderProtocol::AnthropicMessages) => {
                 anthropic_response_to_openai_chat(&payload, requested_model)
@@ -2877,6 +2914,7 @@ async fn into_streaming_converted_response(
     target_protocol: ProviderProtocol,
     provider_id: &str,
     requested_model: &str,
+    backend_model: &str,
     emit_anthropic_reasoning: bool,
     allow_anthropic_reasoning_fallback: bool,
     network_recorder: NetworkByteRecorder,
@@ -2892,6 +2930,7 @@ async fn into_streaming_converted_response(
                 target_protocol,
                 provider_id,
                 requested_model,
+                backend_model,
                 emit_anthropic_reasoning,
                 allow_anthropic_reasoning_fallback,
                 network_recorder,
@@ -2944,6 +2983,12 @@ async fn into_streaming_converted_response(
             .map(|transformer| transformer.with_anthropic_reasoning(emit_anthropic_reasoning))
             .map(|transformer| {
                 transformer.with_anthropic_reasoning_fallback(allow_anthropic_reasoning_fallback)
+            })
+            .map(|transformer| {
+                transformer.with_reasoning_context(ReasoningSignatureContext::new(
+                    provider_id,
+                    backend_model,
+                ))
             }) {
             Ok(transformer) => transformer,
             Err(error) => {
@@ -4548,7 +4593,9 @@ mod tests {
             &body,
             ProviderProtocol::AnthropicMessages,
             ProviderProtocol::OpenAiChatCompletions,
+            "test-provider",
             "openai",
+            "gpt-test",
             false,
             false,
         );
@@ -4570,7 +4617,9 @@ mod tests {
             &body,
             ProviderProtocol::AnthropicMessages,
             ProviderProtocol::OpenAiChatCompletions,
+            "test-provider",
             "openai",
+            "gpt-test",
             false,
             true,
         );
@@ -4594,7 +4643,9 @@ mod tests {
             &non_stream,
             ProviderProtocol::AnthropicMessages,
             ProviderProtocol::OpenAiChatCompletions,
+            "test-provider",
             "openai",
+            "gpt-test",
             false,
             true,
         );
@@ -4608,7 +4659,9 @@ mod tests {
             &non_stream,
             ProviderProtocol::AnthropicMessages,
             ProviderProtocol::AnthropicMessages,
+            "test-provider",
             "anthropic",
+            "claude-test",
             false,
             true,
         );

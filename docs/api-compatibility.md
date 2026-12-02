@@ -42,7 +42,7 @@
 | `/api/providers/{id}/models/probe` | `POST` | 已兼容 | 探测上游模型列表；多协议端点的 Provider 依次探测主端点与各端点后合并去重，单面失败容忍 |
 | `/api/providers/{id}/balance/refresh` | `POST` | 新增 | 手动刷新余额：按 Provider 的 `balanceAdapter`（deepseek/moonshot/siliconflow/openrouter）调用上游仪表盘端点，生效命名密钥认证；成功返回 `BalanceSnapshot`（camelCase：`adapter/providerId/fetchedAt/display?/raw`）并暂存运行时态，失败 502 + `provider_balance_refresh_failed` warn 事件 |
 | `/api/providers/balances` | `GET` | 新增 | 全部 Provider 的最新余额快照 `{ balances: BalanceSnapshot[] }`（按 providerId 排序；未刷新过的 Provider 不出现） |
-| `/api/provider-presets` | `GET` | 新增 | 内置 Provider 预设模板目录 `{ presets: ProviderPreset[] }`（camelCase：`id/label/description/type/baseUrl/balanceAdapter?/noModelProbe?/defaultModels`；应用在前端填充创建对话框，无服务端 apply） |
+| `/api/provider-presets` | `GET` | 新增 | 内置 Provider 预设模板目录 `{ presets: ProviderPreset[] }`（camelCase：`id/label/description/type/baseUrl/balanceAdapter?/noModelProbe?/defaultModels`；应用在前端填充创建对话框，无服务端 apply）；内置 `openai` 模板使用 `openai-responses` 主协议与 `https://api.openai.com/v1`，并附带同 Base URL 的 `openai` Chat 端点（共享密钥）；走普通 API Key + Bearer 认证，不依赖 Codex OAuth |
 | `/api/custom-endpoints` | `GET` | 已兼容 | 获取自定义端点列表 |
 | `/api/custom-endpoints` | `POST` | 已兼容 | 创建自定义端点 |
 | `/api/custom-endpoints/{id}` | `PUT` | 已兼容 | 更新自定义端点 |
@@ -88,6 +88,7 @@
 - `records[*].payload` 与日志详情接口使用同一套四字段结构
 - 导出结果中的 `api_key_value` 会被置空，另附带 `api_key_value_available` 和 `api_key_value_masked`
 - v0.16 additive：日志列表 / 详情 / 导出统一附加成本字段 —— 顶层 `cost_currency`（展示货币，snake_case 随日志惯例），每条记录 `cost`（number \| null）与 `cost_breakdown`（camelCase 分项 `input/output/cacheRead/cacheCreation/total`，展示货币计）；无价模型为 `null`，详见 `docs/billing.md`
+- `GET /api/logs` 与 `POST /api/logs/export` 支持 `q=<keyword>` 模糊搜索：在 `provider`、`model`、`client_model`、`session_id`、`error`、`endpoint` 上做包含匹配（空串忽略）；LIKE 特殊字符 `%`、`_`、`\` 按字面量处理（`ESCAPE '\'`），用户输入不会被当作通配符。列表与导出共用同一套过滤逻辑
 
 Dashboard 与事件流接口补充说明：
 
@@ -141,6 +142,19 @@ Dashboard 与事件流接口补充说明：
 - Anthropic 请求可直接转发到 Anthropic Provider
 - 也可根据路由转成 OpenAI Chat / OpenAI Responses 请求
 - 支持非流式和流式返回
+- OpenAI Responses 目标的无状态多轮推理延续：`thinking` / `redacted_thinking`
+  历史块会被编码成不透明签名（`ccgw-r1.` 前缀，内含原始 Responses
+  `reasoning` item），回放时还原为 `reasoning` 输入项；签名绑定
+  `providerId + model`，换 Provider/模型后不会误用旧签名。对原生
+  `openai-responses` 上游，转发时按需附加
+  `include: ["reasoning.encrypted_content"]` 与 `store: false`，响应中的
+  `reasoning` item（含 `encrypted_content`）会重新编码回 `thinking` /
+  `redacted_thinking`，流式下通过 `signature_delta` 与
+  `redacted_thinking` 块下发。无签名的客户端 `thinking` 文本不会被伪造为
+  reasoning item，避免把普通文本冒充上游加密推理状态。
+- `count_tokens` 使用本地启发式估算（不调用上游 tokenizer）：图片按固定
+  估算、Base64 文档按解码体积缩放、其余结构按字段与文本长度估算；结果偏
+  保守，用于驱动客户端 `/compact` 时机，不承诺与官方计数逐 token 一致。
 
 ## 7. OpenAI 风格数据平面接口
 
@@ -214,11 +228,29 @@ Rust 后端支持配置自定义端点，并按路径动态代理。
   Responses 目标之间选择。仅暴露另一种 OpenAI 协议的 Provider 需要为客户端选择
   对应协议，或通过 Anthropic 客户端访问
 - 面向公网部署场景下的强安全兼容
+- Anthropic 工具定义的跨协议序列化按目标 wire format 区分：OpenAI Chat
+  Completions 使用嵌套 `function` 对象，OpenAI Responses 使用平铺的
+  `type`/`name`/`parameters` 并显式 `strict: false`（Anthropic `input_schema`
+  是任意 JSON Schema，不能冒充 strict schema）；`tool_choice` 的对象形式同理。
+  两种格式不得互相复用，否则官方 Responses API 会拒绝整个请求。
 - Anthropic 服务端工具（`web_search_*`、`web_fetch_*`、`code_execution_*` 等）
   没有 OpenAI 函数工具等价物：跨协议转发时会丢弃；引用它们的 `tool_choice`
   会一并移除（仍有普通工具时降级为 `auto`）。同协议透传不受影响。否则严格
   上游会以 `tools.0.function.parameters must be a JSON Schema of type object`
   拒绝整个请求。
+- 跨协议转发时按目标协议过滤私有 Header：发往 OpenAI 目标不携带
+  `anthropic-beta` / `anthropic-version` / `anthropic-dangerous-direct-browser-access`
+  / `anthropic-organization-id`，发往 Anthropic 目标不携带
+  `openai-beta` / `openai-organization` / `openai-project` 等；`user-agent`、
+  `x-app`、`x-stainless-*` 等协议中立身份/追踪头仍透传。鉴权头始终由网关按
+  Provider 密钥重写，自定义 `extraHeaders` 可覆盖同名客户端头但不能覆盖鉴权。
+- 面向推理模型（`o*`、`gpt-5*` 等）且请求要求 reasoning 时，会移除
+  `temperature` / `top_p` / `logprobs` 等不支持的采样参数；非推理模型保持原样。
+  OpenAI `metadata` 会规范化为字符串键值（最多 16 项、键 ≤64 字符、值 ≤512
+  字符），非法项直接丢弃而不是让上游 400。
+- 请求日志/请求体存储默认对可回放的推理状态（`ccgw-r1.` 签名及
+  `encrypted_content`）做脱敏，只在显式开启 payload 存储且需要排障时保留其他
+  原始字段；源代码、工具输出等敏感内容落盘仍需操作者自行评估。
 
 ## 11. 验证方式
 
