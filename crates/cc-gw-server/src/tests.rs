@@ -1570,6 +1570,17 @@ async fn billing_overrides_flow_into_logs_and_stats() {
         .expect("decode model stats");
     assert_eq!(models[0]["model"], "gpt-test");
     assert_eq!(models[0]["cost"].as_f64(), Some(2.0));
+    for key in [
+        "okRequests",
+        "rateLimitedRequests",
+        "failedRequests",
+        "pendingRequests",
+    ] {
+        assert!(
+            models[0].get(key).is_some_and(Value::is_number),
+            "model stats row missing numeric `{key}`"
+        );
+    }
 
     let prices: Value = client
         .get(format!("http://{gateway_addr}/api/billing/prices"))
@@ -6881,6 +6892,11 @@ async fn codex_originator_headers_persist_client_kind_and_session() {
         .expect("codex row in clientActivity");
     assert_eq!(codex_row.get("requests").and_then(Value::as_i64), Some(1));
     assert_eq!(codex_row.get("sessions").and_then(Value::as_i64), Some(1));
+    assert_eq!(
+        summary.get("hasTraffic").and_then(Value::as_bool),
+        Some(true),
+        "summary should report served traffic"
+    );
     // Guard-drained state: no in-flight requests at poll time.
     let status = summary
         .get("status")
@@ -9932,9 +9948,17 @@ async fn dashboard_summary_returns_all_sections() {
             "recentRequests",
             "recentErrors",
             "dbInfo",
+            "hasTraffic",
         ] {
             assert!(body.get(key).is_some(), "missing `{key}` in {url}");
         }
+        // Fresh database: no request has ever been logged, even though the
+        // events above exist. The endpoint-scoped variant must agree.
+        assert_eq!(
+            body.get("hasTraffic").and_then(Value::as_bool),
+            Some(false),
+            "unexpected hasTraffic in {url}"
+        );
         assert!(
             body.pointer("/status/uniqueClientAddressesLastHour")
                 .is_some(),

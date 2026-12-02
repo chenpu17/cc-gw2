@@ -50,6 +50,12 @@ export interface ModelUsageMetric {
   /** Row cost (display currency); null = unpriced (v0.16). */
   cost: number | null
   unpricedRequests: number
+  /** Observed status counts over the same window (v0.18). Optional for
+   * backward compatibility: older gateways omit them entirely. */
+  okRequests?: number
+  rateLimitedRequests?: number
+  failedRequests?: number
+  pendingRequests?: number
 }
 
 export interface ServiceStatus {

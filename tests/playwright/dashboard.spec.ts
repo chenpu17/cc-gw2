@@ -180,6 +180,36 @@ test('dashboard supports refresh, endpoint filters, compaction, and recent reque
   await refreshResponse
 })
 
+test('dashboard keeps the setup guide collapsed when the selected endpoint has no traffic', async ({ page, request }) => {
+  const baseUrl = harness.baseUrl()
+  // Only anthropic receives a request; scoping the dashboard to openai yields
+  // an empty overview. "Has this deployment ever served traffic?" must stay
+  // true so the cold-start guide does not resurrect on an idle filter.
+  const seeded = await request.post(`${baseUrl}/v1/messages`, {
+    data: anthropicPayload,
+    headers: { 'content-type': 'application/json' }
+  })
+  expect(seeded.status()).toBe(200)
+
+  await page.goto(`${baseUrl}/ui/`)
+  await expect(page.getByRole('heading', { name: '仪表盘', level: 1 })).toBeVisible()
+  await expect(page.getByText('完成初始化引导')).toBeVisible()
+
+  const endpointSelect = page.getByRole('combobox').first()
+  const filtered = page.waitForResponse((response) => {
+    const url = new URL(response.url())
+    return response.request().method() === 'GET'
+      && url.pathname.endsWith('/api/dashboard/summary')
+      && url.searchParams.get('endpoint') === 'openai'
+  })
+  await endpointSelect.click()
+  await page.getByRole('option', { name: 'openai' }).click()
+  await filtered
+
+  await expect(page.getByText('完成初始化引导')).toBeVisible()
+  await expect(page.getByText('先走通这三步')).toBeHidden()
+})
+
 test('dashboard trend defaults to tokens mode and supports switching', async ({ page }) => {
   const baseUrl = harness.baseUrl()
 
@@ -313,6 +343,41 @@ test('dashboard today cards render em dashes for an idle day', async ({ page }) 
   await expect(page.getByTestId('dashboard-today-value-error-rate')).toHaveText('—')
   await expect(page.getByTestId('dashboard-today-value-cache-read')).toHaveText('—')
   await expect(page.getByTestId('dashboard-today-value-cost')).toHaveText('—')
+})
+
+test('dashboard success rate stays neutral for a single failure in a large sample', async ({ page }) => {
+  const baseUrl = harness.baseUrl()
+  // 1 error in 1000 requests is 99.9% success: still worth showing the error
+  // hint, but the value itself should not be painted destructive.
+  await mockOverview(page, {
+    today: overviewSection(1000, 0, 0, 1),
+    yesterday: null
+  })
+
+  await page.goto(`${baseUrl}/ui/`)
+  await expect(page.getByRole('heading', { name: '仪表盘', level: 1 })).toBeVisible()
+
+  const success = page.getByTestId('dashboard-today-value-error-rate')
+  await expect(success).toHaveText('99.9%')
+  await expect(success.locator('.text-destructive')).toHaveCount(0)
+  await expect(page.getByTestId('dashboard-today-grid')).toContainText('查看失败请求')
+})
+
+test('dashboard success rate turns destructive at a material error share', async ({ page }) => {
+  const baseUrl = harness.baseUrl()
+  // 1 error in 100 requests is a 1% error rate: the threshold where the KPI
+  // switches to the destructive treatment.
+  await mockOverview(page, {
+    today: overviewSection(100, 0, 0, 1),
+    yesterday: null
+  })
+
+  await page.goto(`${baseUrl}/ui/`)
+  await expect(page.getByRole('heading', { name: '仪表盘', level: 1 })).toBeVisible()
+
+  const success = page.getByTestId('dashboard-today-value-error-rate')
+  await expect(success).toHaveText('99.0%')
+  await expect(success.locator('.text-destructive')).toHaveCount(1)
 })
 
 test('dashboard usage distribution surfaces query failure with retry', async ({ page, request }) => {

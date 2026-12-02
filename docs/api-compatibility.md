@@ -72,6 +72,8 @@
 
 三条维度统计路由返回相同形状的数组：`[{ key, requests, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, avgLatencyMs, cost, unpricedRequests }]`，按 requests 降序；`cost` 为已计价部分之和（展示货币），全未计价为 `null`。
 
+`/api/stats/model` 的每行（以及 Dashboard `modelStats` 中的同一个数组）additive 新增四个窗口观测计数字段：`okRequests`（2xx）、`rateLimitedRequests`（429）、`failedRequests`（除 429 外的 4xx/5xx，或无状态码但有 error）、`pendingRequests`（无状态码且无 error，视为仍在进行/未回写，由 `requests` 减去前三者推导）。这四个字段基于查询窗口内 `request_logs` 的 `status_code` / `error` 统计，属于真实流量的观测结果而非主动健康探测；429 单独计数，且不与失败重复计数。
+
 日志接口补充说明：
 
 - 日志项（列表与详情一致）additive 新增三个字段：`client_kind`（识别出的 agent 客户端类型，协议兜底为 `anthropic-compatible` / `openai-compatible`）、`user_agent`（截断后的原始 UA）、`error_detail`（失败请求的扩展错误上下文 JSON：失败阶段 / 完整错误链 / 上游状态码 / 截断的上游响应体 / aggregate failover 尝试链；成功请求为 null）。字段形状详见 `docs/database-schema.md`
@@ -102,6 +104,7 @@ Dashboard 与事件流接口补充说明：
   - `recentRequests`：与 `GET /api/logs?limit=5` 返回一致（`{ total, items }`）
   - `recentErrors`：最近 10 条 `level=error|warn` 事件，项形状与 `GET /api/events` 一致
   - `dbInfo`：与 `GET /api/db/info` 返回一致
+  - `hasTraffic`：布尔值，表示实例是否曾经记录过任意请求；**不随 `endpoint` 过滤**，用于区分“新装实例”和“只是当前筛选端点没有流量”
 - `GET /api/events/stream` 以 `text/event-stream` 推送连接建立后新记录的事件，每条消息为 `data: {eventJson}\n\n`，事件 JSON 形状与 `GET /api/events` 列表项一致；`?level=error,warn&type=xxx` 支持逗号分隔多值，在服务端过滤；keep-alive 注释心跳间隔 15s；Web 鉴权沿用 cookie session，`EventSource` 可直接使用
 
 ## 4. API Key 管理接口

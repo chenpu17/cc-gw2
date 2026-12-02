@@ -93,6 +93,10 @@ pub(super) async fn api_dashboard_summary(
         recent_errors.sort_by(|a, b| b.id.cmp(&a.id));
         recent_errors.truncate(10);
         let db_info = get_database_info(db_path)?;
+        // Unfiltered on purpose: scoping the dashboard to an endpoint with no
+        // traffic must not resurrect the cold-start guide for a deployment that
+        // has already served requests.
+        let has_traffic = has_any_request_log(db_path)?;
 
         Ok(json!({
             "status": status,
@@ -104,6 +108,7 @@ pub(super) async fn api_dashboard_summary(
             "recentRequests": recent_requests,
             "recentErrors": recent_errors,
             "dbInfo": db_info,
+            "hasTraffic": has_traffic,
         }))
     })();
 

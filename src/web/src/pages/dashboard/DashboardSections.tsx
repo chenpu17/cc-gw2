@@ -241,7 +241,9 @@ export function TodaySummaryBand({
         value={
           successRate === undefined ? (
             '—'
-          ) : errorRate > 0 ? (
+          ) : errorRate >= 1 ? (
+            // A single failure in a large sample shouldn't paint 99.9% red:
+            // only flag the metric once the error share reaches 1%.
             <span className="text-destructive">{successRate.toFixed(1)}%</span>
           ) : (
             `${successRate.toFixed(1)}%`

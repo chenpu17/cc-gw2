@@ -455,7 +455,8 @@ export default {
   },
   confirm: {
     delete: 'Remove provider “{{name}}”?',
-    deleteImpact: 'This will also clean up {{count}} routing rule(s) that reference this provider.',
+    deleteImpact_one: 'This will also clean up {{count}} routing rule that references this provider.',
+    deleteImpact_other: 'This will also clean up {{count}} routing rules that reference this provider.',
     deleteDefaultsImpact_one: 'This will also clear {{count}} default forwarding target that points at it.',
     deleteDefaultsImpact_other: 'This will also clear {{count}} default forwarding targets that point at it.',
     deleteAggregateImpact_one: 'This will also remove it from {{count}} aggregate-model member chain.',

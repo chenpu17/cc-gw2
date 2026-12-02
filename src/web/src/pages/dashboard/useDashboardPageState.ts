@@ -509,6 +509,9 @@ export function useDashboardPageState() {
     handleRefresh,
     bootstrapError,
     refreshError,
+    // Unfiltered server signal; falls back to the scoped overview below for
+    // older payloads.
+    hasTraffic: summary?.hasTraffic,
     isBootstrapping,
     isRefreshing,
     liveConnected: liveEvents.connected,

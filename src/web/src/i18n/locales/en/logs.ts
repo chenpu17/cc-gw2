@@ -8,7 +8,7 @@ export default {
   },
   filters: {
     search: 'Search',
-    searchPlaceholder: 'Search provider / model / session / error',
+    searchPlaceholder: 'Search provider / model / error',
     clearSearch: 'Clear search',
     more: 'More filters',
     less: 'Fewer filters',

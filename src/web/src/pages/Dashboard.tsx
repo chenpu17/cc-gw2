@@ -40,8 +40,11 @@ export default function DashboardPage() {
   const memoryDisplay = formatBytes(state.dbInfo?.memoryRssBytes)
   // Onboarding can stay incomplete (e.g. no API key yet) long after real traffic
   // exists — collapse the full guide then so it no longer owns the first screen.
+  // Prefer the unfiltered server signal: a filter scoped to an idle endpoint
+  // must not make an active deployment look like a fresh install.
   const hasTraffic =
-    (state.overview?.today.requests ?? 0) > 0 || (state.overview?.totals.requests ?? 0) > 0
+    state.hasTraffic
+    ?? ((state.overview?.today.requests ?? 0) > 0 || (state.overview?.totals.requests ?? 0) > 0)
 
   return (
     <div className="flex flex-col gap-6">

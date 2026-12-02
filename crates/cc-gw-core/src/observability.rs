@@ -208,6 +208,15 @@ pub struct ModelUsageMetric {
     pub cost: Option<f64>,
     /// 未计价请求数（该行 compute 无价时等于 requests，否则 0）。
     pub unpriced_requests: i64,
+    /// 同一 `days` 窗口内、按 status_code / error 归类的成功请求数（2xx）。
+    /// 这些是观测到的真实流量状态，不是主动健康探测。
+    pub ok_requests: i64,
+    /// 窗口内被限流（status_code = 429）的请求数；同时命中 failed_requests 的排除条件。
+    pub rate_limited_requests: i64,
+    /// 窗口内失败请求数（4xx/5xx 非 429，或无状态码但有 error）。
+    pub failed_requests: i64,
+    /// 窗口内仍无定论（无状态码且无 error，视为进行中/未回写）的请求数。
+    pub pending_requests: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -904,6 +913,20 @@ pub fn query_logs(db_path: &Path, query: &LogQuery) -> Result<LogListResult> {
     Ok(LogListResult { total, items })
 }
 
+/// Whether the gateway has ever recorded a request. Deliberately unfiltered:
+/// the dashboard uses it to decide whether onboarding guidance may stay
+/// collapsed, and an endpoint-scoped summary must not make an idle filter look
+/// like a fresh install.
+pub fn has_any_request_log(db_path: &Path) -> Result<bool> {
+    let conn = open_db(db_path)?;
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM request_logs LIMIT 1)",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
 pub fn get_log_detail(db_path: &Path, id: i64) -> Result<Option<LogDetail>> {
     let conn = open_db(db_path)?;
     let mut stmt = conn.prepare(
@@ -1357,11 +1380,18 @@ pub fn get_model_usage_metrics(
     let since = chrono::Utc::now().timestamp_millis() - days * 24 * 60 * 60 * 1000;
     // SUM 保持可空：整组 input 未知 → 该行未计价（而不是 0 tokens 冒充免费）。
     // cache 两列只为成本计算新增，展示口径不变；billable 列逐行钳零后求和。
+    // 末尾三列是窗口内的观测状态计数（成功/限流/失败），新列必须追加在最后，
+    // 以保持既有 row.get 下标不变；pending 在 Rust 侧用总数减去三者推导。
     let columns = format!(
         "SELECT model, provider, COUNT(*), SUM(input_tokens), SUM(output_tokens),
                 SUM(cache_read_tokens), SUM(cache_creation_tokens),
                 COALESCE(SUM(latency_ms), 0), AVG(ttft_ms), AVG(tpot_ms),
-                SUM(CASE WHEN input_tokens IS NULL THEN 1 ELSE 0 END), {}
+                SUM(CASE WHEN input_tokens IS NULL THEN 1 ELSE 0 END), {},
+                SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN (status_code >= 400 AND status_code != 429)
+                          OR (status_code IS NULL AND error IS NOT NULL)
+                    THEN 1 ELSE 0 END)
      FROM request_logs",
         crate::billing::BILLABLE_INPUT_SUM_SQL
     );
@@ -1409,6 +1439,12 @@ pub fn get_model_usage_metrics(
             Some(breakdown) => (Some(breakdown.total), unknown_usage),
             None => (None, requests),
         };
+        let ok_requests: i64 = row.get(12)?;
+        let rate_limited_requests: i64 = row.get(13)?;
+        let failed_requests: i64 = row.get(14)?;
+        // 三类互斥：2xx / 429 / 其余失败；剩余即无状态码且无 error 的进行中请求。
+        let pending_requests =
+            (requests - ok_requests - rate_limited_requests - failed_requests).max(0);
         items.push(ModelUsageMetric {
             model,
             provider,
@@ -1424,6 +1460,10 @@ pub fn get_model_usage_metrics(
             avg_tpot_ms: row.get(9)?,
             cost,
             unpriced_requests,
+            ok_requests,
+            rate_limited_requests,
+            failed_requests,
+            pending_requests,
         });
     }
     Ok(items)
@@ -1842,6 +1882,43 @@ mod tests {
     }
 
     #[test]
+    fn has_any_request_log_ignores_endpoint_scope() {
+        let root = std::env::temp_dir().join(format!(
+            "cc-gw2-observability-has-traffic-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let db_path = root.join("gateway.db");
+        initialize_database(&db_path).expect("init database");
+
+        assert!(!has_any_request_log(&db_path).expect("empty db"));
+        insert_request_log(
+            &db_path,
+            &RequestLogInput {
+                timestamp: chrono::Utc::now().timestamp_millis(),
+                session_id: None,
+                source_ip: None,
+                client_kind: None,
+                user_agent: None,
+                endpoint: "anthropic".to_string(),
+                provider: "mock".to_string(),
+                model: "stub-model".to_string(),
+                client_model: None,
+                stream: false,
+                api_key_id: None,
+                api_key_name: None,
+                api_key_value: None,
+            },
+        )
+        .expect("insert request log");
+
+        // No endpoint argument exists on purpose: traffic to one endpoint keeps
+        // onboarding collapsed while the dashboard is scoped to another.
+        assert!(has_any_request_log(&db_path).expect("after insert"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn usage_metrics_cost_null_when_nothing_priced() {
         let root = std::env::temp_dir().join(format!(
             "cc-gw2-observability-cost-unpriced-{}",
@@ -1917,6 +1994,84 @@ mod tests {
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].cost, None);
         assert_eq!(keys[0].unpriced_requests, 2);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn model_usage_metrics_count_observed_request_statuses() {
+        let root = std::env::temp_dir().join(format!(
+            "cc-gw2-observability-model-status-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let db_path = root.join("gateway.db");
+        initialize_database(&db_path).expect("init database");
+        let now = chrono::Utc::now().timestamp_millis();
+        let insert = || {
+            insert_request_log(
+                &db_path,
+                &RequestLogInput {
+                    timestamp: now,
+                    session_id: None,
+                    source_ip: None,
+                    client_kind: None,
+                    user_agent: None,
+                    endpoint: "openai".to_string(),
+                    provider: "mock".to_string(),
+                    model: "stub-model".to_string(),
+                    client_model: None,
+                    stream: false,
+                    api_key_id: None,
+                    api_key_name: None,
+                    api_key_value: None,
+                },
+            )
+            .expect("insert request log")
+        };
+        // 四条同窗口记录：成功 / 限流 / 服务端失败 / 未定论（无状态码且无 error）。
+        let ok = insert();
+        finalize_request_log(
+            &db_path,
+            ok,
+            &RequestLogUpdate {
+                status_code: Some(200),
+                ..RequestLogUpdate::default()
+            },
+        )
+        .expect("finalize ok log");
+        let limited = insert();
+        finalize_request_log(
+            &db_path,
+            limited,
+            &RequestLogUpdate {
+                status_code: Some(429),
+                ..RequestLogUpdate::default()
+            },
+        )
+        .expect("finalize limited log");
+        let failed = insert();
+        finalize_request_log(
+            &db_path,
+            failed,
+            &RequestLogUpdate {
+                status_code: Some(500),
+                error: Some("upstream error".to_string()),
+                ..RequestLogUpdate::default()
+            },
+        )
+        .expect("finalize failed log");
+        let _pending = insert();
+
+        let models = get_model_usage_metrics(&db_path, 7, 10, None, &test_pricing())
+            .expect("query model metrics");
+        assert_eq!(models.len(), 1);
+        let row = &models[0];
+        assert_eq!(row.requests, 4);
+        assert_eq!(row.ok_requests, 1);
+        assert_eq!(row.rate_limited_requests, 1);
+        assert_eq!(row.failed_requests, 1);
+        assert_eq!(row.pending_requests, 1);
 
         let _ = std::fs::remove_dir_all(root);
     }

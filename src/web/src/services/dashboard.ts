@@ -22,6 +22,8 @@ export interface DashboardSummary {
   recentRequests: LogListResponse
   recentErrors: GatewayEvent[]
   dbInfo: DatabaseInfo
+  /** True when any request has ever been logged, regardless of endpoint scope. */
+  hasTraffic?: boolean
 }
 
 export interface ClientActivityEntry {
