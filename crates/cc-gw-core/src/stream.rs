@@ -791,6 +791,11 @@ pub struct CrossProtocolStreamTransformer {
     /// `tool_use.id` (normally `call_id`). Keeps added/delta/done/terminal
     /// events from splitting one call into two blocks.
     responses_tool_aliases: HashMap<String, String>,
+    /// Argument deltas that arrived before the call's name/id were known.
+    /// Starting a block early would freeze a guessed `tool_use.id`/name, so
+    /// these are replayed once `output_item.added`/`.done`/terminal resolves
+    /// the canonical id and name (or flushed best-effort at message end).
+    pending_responses_tool_arguments: HashMap<String, String>,
     responses_text: String,
     responses_reasoning_content: String,
     /// Output-array indices allocated while streaming Anthropic content into
@@ -864,6 +869,7 @@ impl CrossProtocolStreamTransformer {
             anthropic_tools: BTreeMap::new(),
             responses_tool_names: BTreeMap::new(),
             responses_tool_aliases: HashMap::new(),
+            pending_responses_tool_arguments: HashMap::new(),
             responses_text: String::new(),
             responses_reasoning_content: String::new(),
             responses_next_output_index: 0,
@@ -1920,6 +1926,49 @@ impl CrossProtocolStreamTransformer {
         candidates.first().map(|candidate| (*candidate).to_string())
     }
 
+    fn take_pending_responses_tool_arguments(&mut self, candidates: &[Option<&str>]) -> String {
+        let mut arguments = String::new();
+        for candidate in candidates.iter().flatten() {
+            if let Some(part) = self.pending_responses_tool_arguments.remove(*candidate) {
+                arguments.push_str(&part);
+            }
+        }
+        arguments
+    }
+
+    /// Replay buffered argument deltas after `added`/`done`/terminal resolved
+    /// the canonical id and name. Dropped when the block already exists (the
+    /// terminal event carried the full arguments and supersedes the partials).
+    fn flush_pending_responses_tool_arguments(
+        &mut self,
+        candidates: &[Option<&str>],
+        out: &mut Vec<String>,
+    ) {
+        let Some(resolved_id) = self.resolve_responses_tool_id(candidates) else {
+            return;
+        };
+        let arguments = self.take_pending_responses_tool_arguments(candidates);
+        if arguments.is_empty() || self.responses_tool_block_seen(&resolved_id) {
+            return;
+        }
+        let name = self.responses_tool_name(&resolved_id);
+        let (map_index, block_index) = self.start_responses_tool_block(&resolved_id, &name, out);
+        if let Some(state) = self.openai_tool_calls.get_mut(&map_index) {
+            state.arguments.push_str(&arguments);
+        }
+        out.push(anthropic_event(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": block_index,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": arguments
+                }
+            }),
+        ));
+    }
+
     fn responses_active_text_for(&self, key: &str) -> bool {
         self.text_block_started
             && self
@@ -2169,6 +2218,9 @@ impl CrossProtocolStreamTransformer {
         let id = self
             .resolve_responses_tool_id(&[call_id, item_id])
             .unwrap_or_else(|| "call".to_string());
+        // The terminal item carries the full arguments; buffered partial
+        // deltas keyed by an earlier alias must not start a second block.
+        let _ = self.take_pending_responses_tool_arguments(&[call_id, item_id, Some(id.as_str())]);
         if self.responses_tool_block_seen(&id) {
             self.close_responses_tool_block(&id, out);
             return;
@@ -2292,6 +2344,14 @@ impl CrossProtocolStreamTransformer {
                 let id = self
                     .resolve_responses_tool_id(&[item_call_id, item_id, event_item_id])
                     .unwrap_or_else(|| format!("call_{}", output_index.unwrap_or(0)));
+                // The terminal item carries the full arguments, so buffered
+                // partial deltas are redundant (and may be keyed by an alias).
+                let _ = self.take_pending_responses_tool_arguments(&[
+                    item_call_id,
+                    item_id,
+                    event_item_id,
+                    Some(id.as_str()),
+                ]);
                 if !self.responses_tool_block_seen(&id) {
                     let name = item
                         .get("name")
@@ -2486,6 +2546,12 @@ impl CrossProtocolStreamTransformer {
                                 .insert(alias.to_string(), name.to_string());
                         }
                     }
+                    if is_function_call {
+                        // Deltas may have arrived first; now that the real id
+                        // and name are known, replay them under the canonical
+                        // `call_*` block.
+                        self.flush_pending_responses_tool_arguments(&[call_id, item_id], &mut out);
+                    }
                 }
             }
             "response.function_call_arguments.delta" => {
@@ -2502,23 +2568,37 @@ impl CrossProtocolStreamTransformer {
                         .values()
                         .any(|state| state.id == resolved_id && state.stopped);
                     if !already_stopped {
-                        let name = self.responses_tool_name(&resolved_id);
-                        let (map_index, block_index) =
-                            self.start_responses_tool_block(&resolved_id, &name, &mut out);
-                        if let Some(state) = self.openai_tool_calls.get_mut(&map_index) {
-                            state.arguments.push_str(delta);
+                        // A delta may precede `output_item.added`, and the
+                        // event key can be an `fc_*` alias while the canonical
+                        // `call_*` and tool name are unknown. Opening a block
+                        // now would freeze the wrong id/name; buffer the
+                        // argument until `added`/`done`/terminal resolves it.
+                        let ready = self.responses_tool_block_seen(&resolved_id)
+                            || self.responses_tool_names.contains_key(&resolved_id);
+                        if !ready {
+                            self.pending_responses_tool_arguments
+                                .entry(item_id.to_string())
+                                .or_default()
+                                .push_str(delta);
+                        } else {
+                            let name = self.responses_tool_name(&resolved_id);
+                            let (map_index, block_index) =
+                                self.start_responses_tool_block(&resolved_id, &name, &mut out);
+                            if let Some(state) = self.openai_tool_calls.get_mut(&map_index) {
+                                state.arguments.push_str(delta);
+                            }
+                            out.push(anthropic_event(
+                                "content_block_delta",
+                                json!({
+                                    "type": "content_block_delta",
+                                    "index": block_index,
+                                    "delta": {
+                                        "type": "input_json_delta",
+                                        "partial_json": delta
+                                    }
+                                }),
+                            ));
                         }
-                        out.push(anthropic_event(
-                            "content_block_delta",
-                            json!({
-                                "type": "content_block_delta",
-                                "index": block_index,
-                                "delta": {
-                                    "type": "input_json_delta",
-                                    "partial_json": delta
-                                }
-                            }),
-                        ));
                     }
                 }
             }
@@ -2528,13 +2608,23 @@ impl CrossProtocolStreamTransformer {
                         .resolve_responses_tool_id(&[Some(item_id)])
                         .unwrap_or_else(|| item_id.to_string());
                     let arguments = event.get("arguments").and_then(Value::as_str);
-                    if !self.responses_tool_block_seen(&resolved_id) {
-                        if let Some(arguments) = arguments.filter(|text| !text.is_empty()) {
+                    let pending = self.take_pending_responses_tool_arguments(&[
+                        Some(item_id),
+                        Some(resolved_id.as_str()),
+                    ]);
+                    if self.responses_tool_block_seen(&resolved_id) {
+                        // Deltas already streamed under the canonical block.
+                    } else if self.responses_tool_names.contains_key(&resolved_id) {
+                        let full = arguments
+                            .filter(|text| !text.is_empty())
+                            .map(ToString::to_string)
+                            .or_else(|| (!pending.is_empty()).then_some(pending));
+                        if let Some(arguments) = full {
                             let name = self.responses_tool_name(&resolved_id);
                             let (map_index, block_index) =
                                 self.start_responses_tool_block(&resolved_id, &name, &mut out);
                             if let Some(state) = self.openai_tool_calls.get_mut(&map_index) {
-                                state.arguments.push_str(arguments);
+                                state.arguments.push_str(&arguments);
                             }
                             out.push(anthropic_event(
                                 "content_block_delta",
@@ -2548,8 +2638,18 @@ impl CrossProtocolStreamTransformer {
                                 }),
                             ));
                         }
+                        self.close_responses_tool_block(&resolved_id, &mut out);
+                    } else if let Some(arguments) = arguments.filter(|text| !text.is_empty()) {
+                        // The canonical `call_*`/name did not arrive yet
+                        // (delta/done events key on `fc_*`). Defer the block
+                        // so `output_item.done`/terminal can supply both and
+                        // the client never sees a guessed tool id or name.
+                        self.pending_responses_tool_arguments
+                            .insert(item_id.to_string(), arguments.to_string());
+                    } else if !pending.is_empty() {
+                        self.pending_responses_tool_arguments
+                            .insert(item_id.to_string(), pending);
                     }
-                    self.close_responses_tool_block(&resolved_id, &mut out);
                 }
             }
             "response.output_item.done" => {
@@ -2865,6 +2965,46 @@ impl CrossProtocolStreamTransformer {
                         "stop_reason": Value::Null,
                         "stop_sequence": Value::Null,
                         "usage": { "input_tokens": 0, "output_tokens": 0 }
+                    }
+                }),
+            ));
+        }
+        // A degenerate upstream may end without `added`/`done`/terminal tool
+        // metadata. Flush buffered arguments with the best-known id/name
+        // rather than dropping the tool call entirely.
+        let pending_keys: Vec<String> = self
+            .pending_responses_tool_arguments
+            .keys()
+            .cloned()
+            .collect();
+        for key in pending_keys {
+            let arguments = self
+                .pending_responses_tool_arguments
+                .remove(&key)
+                .unwrap_or_default();
+            if arguments.is_empty() {
+                continue;
+            }
+            let resolved_id = self
+                .resolve_responses_tool_id(&[Some(key.as_str())])
+                .unwrap_or(key);
+            if self.responses_tool_block_seen(&resolved_id) {
+                continue;
+            }
+            let name = self.responses_tool_name(&resolved_id);
+            let (map_index, block_index) =
+                self.start_responses_tool_block(&resolved_id, &name, &mut out);
+            if let Some(state) = self.openai_tool_calls.get_mut(&map_index) {
+                state.arguments.push_str(&arguments);
+            }
+            out.push(anthropic_event(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": block_index,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": arguments
                     }
                 }),
             ));
@@ -3674,6 +3814,10 @@ fn materialize_openai_responses_stream(sse_stream: &str) -> Option<String> {
     let mut output_text = String::new();
     let mut usage = UsageState::default();
     let mut tool_calls = BTreeMap::<String, Value>::new();
+    // Maps the several ids a Responses function call exposes (`item.id`,
+    // `item.call_id`, event `item_id`) to one bucket so out-of-order or
+    // truncated streams do not materialize the same call twice.
+    let mut tool_aliases = HashMap::<String, String>::new();
 
     for event in events {
         let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
@@ -3720,27 +3864,54 @@ fn materialize_openai_responses_stream(sse_stream: &str) -> Option<String> {
                             .and_then(Value::as_str)
                             .unwrap_or("call")
                             .to_string();
-                        tool_calls.insert(
-                            item_id.clone(),
-                            json!({
-                                "id": json_string_or(item.get("id"), &item_id),
-                                "type": "function_call",
-                                "status": "completed",
-                                "call_id": json_string_or(item.get("call_id"), &item_id),
-                                "name": json_string_or(item.get("name"), "tool"),
-                                "arguments": json_string_or(item.get("arguments"), "")
-                            }),
-                        );
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&item_id)
+                            .to_string();
+                        // A delta may already have created a bucket under
+                        // either id; promote that bucket instead of creating a
+                        // second one under the canonical id.
+                        let canonical = [&call_id, &item_id]
+                            .into_iter()
+                            .find_map(|candidate| {
+                                tool_aliases.get(candidate).cloned().or_else(|| {
+                                    tool_calls
+                                        .contains_key(candidate)
+                                        .then(|| candidate.clone())
+                                })
+                            })
+                            .unwrap_or_else(|| call_id.clone());
+                        let entry = tool_calls
+                            .entry(canonical.clone())
+                            .or_insert_with(|| json!({ "arguments": "" }));
+                        entry["id"] = Value::String(item_id.clone());
+                        entry["type"] = Value::String("function_call".to_string());
+                        entry["status"] = Value::String("completed".to_string());
+                        entry["call_id"] = Value::String(call_id.clone());
+                        entry["name"] = json_string_or(item.get("name"), "tool");
+                        if entry["arguments"].as_str().map_or(true, str::is_empty)
+                            && let Some(arguments) = item.get("arguments").and_then(Value::as_str)
+                        {
+                            entry["arguments"] = Value::String(arguments.to_string());
+                        }
+                        for alias in [&item_id, &call_id] {
+                            tool_aliases.insert(alias.clone(), canonical.clone());
+                        }
                     }
                 }
             }
             "response.function_call_arguments.delta" => {
-                let item_id = event
+                let raw_id = event
                     .get("item_id")
                     .and_then(Value::as_str)
                     .unwrap_or("call");
+                let item_id = tool_aliases
+                    .get(raw_id)
+                    .cloned()
+                    .unwrap_or_else(|| raw_id.to_string());
                 let delta = event.get("delta").and_then(Value::as_str).unwrap_or("");
-                let entry = tool_calls.entry(item_id.to_string()).or_insert_with(|| {
+                let entry = tool_calls.entry(item_id.clone()).or_insert_with(|| {
                     json!({
                         "id": item_id,
                         "type": "function_call",
@@ -3757,6 +3928,24 @@ fn materialize_openai_responses_stream(sse_stream: &str) -> Option<String> {
                     .to_string();
                 next.push_str(delta);
                 entry["arguments"] = Value::String(next);
+            }
+            "response.function_call_arguments.done" => {
+                let raw_id = event
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("call");
+                let key = tool_aliases
+                    .get(raw_id)
+                    .cloned()
+                    .unwrap_or_else(|| raw_id.to_string());
+                if let (Some(entry), Some(arguments)) = (
+                    tool_calls.get_mut(&key),
+                    event.get("arguments").and_then(Value::as_str),
+                ) {
+                    if !arguments.is_empty() {
+                        entry["arguments"] = Value::String(arguments.to_string());
+                    }
+                }
             }
             "response.completed" | "response.done" | "response.incomplete" => {
                 response = event.get("response").cloned().or(response);
@@ -4741,6 +4930,46 @@ mod tests {
             .map(|event| event["index"].as_u64().unwrap())
             .collect();
         assert_eq!(stops, [0]);
+    }
+
+    #[test]
+    fn openai_responses_to_anthropic_stream_waits_for_added_before_opening_tool_block() {
+        let mut transformer = CrossProtocolStreamTransformer::new(
+            ProviderProtocol::AnthropicMessages,
+            ProviderProtocol::OpenAiResponses,
+            "test-model",
+        )
+        .expect("supported transformer");
+        // Argument deltas can precede `output_item.added`. Opening a block on
+        // the first delta would freeze the `fc_*` alias and the guessed
+        // `"tool"` name; they must trail the canonical call id and real name.
+        let chunks = transformer.push(
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_early\",\"output_index\":0,\"delta\":\"{\\\"q\\\":\"}\n\n\
+             data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_early\",\"call_id\":\"call_early\",\"type\":\"function_call\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n\
+             data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_early\",\"output_index\":0,\"delta\":\"1}\"}\n\n\
+             data: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_early\",\"output_index\":0,\"arguments\":\"{\\\"q\\\":1}\"}\n\n\
+             data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_early\",\"call_id\":\"call_early\",\"type\":\"function_call\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"}}\n\n\
+             data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_early\",\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2},\"output\":[{\"id\":\"fc_early\",\"call_id\":\"call_early\",\"type\":\"function_call\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"}]}}\n\n",
+        );
+        let events = sse_data_events(&chunks.join(""));
+
+        let tool_starts: Vec<&Value> = events
+            .iter()
+            .filter(|event| {
+                event["type"] == "content_block_start"
+                    && event["content_block"]["type"] == "tool_use"
+            })
+            .collect();
+        assert_eq!(tool_starts.len(), 1, "buffered delta must not open a block");
+        assert_eq!(tool_starts[0]["content_block"]["id"], "call_early");
+        assert_eq!(tool_starts[0]["content_block"]["name"], "lookup");
+
+        let partial_json: Vec<&str> = events
+            .iter()
+            .filter(|event| event["type"] == "content_block_delta")
+            .map(|event| event["delta"]["partial_json"].as_str().unwrap())
+            .collect();
+        assert_eq!(partial_json, ["{\"q\":", "1}"]);
     }
 
     #[test]
@@ -5832,6 +6061,60 @@ mod tests {
         assert!(payload.contains("\"text\":\"hello\""));
         assert!(!payload.contains("response.output_text.delta"));
         assert!(!payload.contains("data:"));
+    }
+
+    #[test]
+    fn materialize_openai_responses_stream_resolves_delta_first_tool_call() {
+        let payload = materialize_stream_response(
+            ProviderProtocol::OpenAiResponses,
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_early\",\"delta\":\"{\\\"q\\\":\"}\n\n\
+             data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_early\",\"call_id\":\"call_early\",\"type\":\"function_call\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n\
+             data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_early\",\"delta\":\"1}\"}\n\n\
+             data: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_early\",\"arguments\":\"{\\\"q\\\":1}\"}\n\n\
+             data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_early\",\"status\":\"completed\",\"output\":[{\"id\":\"fc_early\",\"call_id\":\"call_early\",\"type\":\"function_call\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"}]}}\n\n",
+        )
+        .expect("materialized payload");
+
+        let parsed: Value = serde_json::from_str(&payload).expect("valid json");
+        let function_calls: Vec<&Value> = parsed["output"]
+            .as_array()
+            .expect("output array")
+            .iter()
+            .filter(|item| item["type"] == "function_call")
+            .collect();
+        assert_eq!(
+            function_calls.len(),
+            1,
+            "aliases must not duplicate the call"
+        );
+        assert_eq!(function_calls[0]["id"], "fc_early");
+        assert_eq!(function_calls[0]["call_id"], "call_early");
+        assert_eq!(function_calls[0]["name"], "lookup");
+        assert_eq!(function_calls[0]["arguments"], "{\"q\":1}");
+    }
+
+    #[test]
+    fn materialize_openai_responses_stream_keeps_truncated_delta_tool_call() {
+        // The stream ends before `added`/`done`/terminal, so only an argument
+        // delta is available. The call must still surface once, best-effort.
+        let payload = materialize_stream_response(
+            ProviderProtocol::OpenAiResponses,
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_trunc\",\"delta\":\"{\\\"q\\\":\"}\n\n",
+        )
+        .expect("materialized payload");
+
+        let parsed: Value = serde_json::from_str(&payload).expect("valid json");
+        let function_calls: Vec<&Value> = parsed["output"]
+            .as_array()
+            .expect("output array")
+            .iter()
+            .filter(|item| item["type"] == "function_call")
+            .collect();
+        assert_eq!(function_calls.len(), 1);
+        assert_eq!(function_calls[0]["id"], "fc_trunc");
+        assert_eq!(function_calls[0]["call_id"], "fc_trunc");
+        assert_eq!(function_calls[0]["name"], "tool");
+        assert_eq!(function_calls[0]["arguments"], "{\"q\":");
     }
 
     #[test]
