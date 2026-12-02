@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useBlocker } from 'react-router-dom'
+import { useBlocker, useSearchParams } from 'react-router-dom'
 import { ConfirmDialog } from '@/components/ConfirmDialog'
 import { PageToolbar } from '@/components/PageToolbar'
 import { Badge } from '@/components/ui/badge'
@@ -15,6 +15,7 @@ import { CreateProviderDialog } from './workbench/CreateProviderDialog'
 import { NoModelConfiguredDialog } from './workbench/NoModelConfiguredDialog'
 import { ProvidersMasterDetail } from './workbench/ProvidersMasterDetail'
 import { TestConnectionDialog } from './workbench/TestConnectionDialog'
+import { WorkspaceTabs } from './models/WorkspaceTabs'
 
 /**
  * 提供商页（/providers）—— upstream provider CRUD, keys, models and balance.
@@ -62,6 +63,30 @@ export default function ProvidersPage() {
     return window.localStorage.getItem(storageKeys.workbench.providerSelection)
   })
 
+  // One-shot deep link from the models catalog: `/providers?provider=<id>`
+  // selects that provider and strips the param (same replace semantics as the
+  // models page). A later manual selection is never re-overridden by the URL.
+  const [searchParams, setSearchParams] = useSearchParams()
+  const providerParam = searchParams.get('provider')
+  const appliedProviderParamRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!providerParam) {
+      appliedProviderParamRef.current = null
+      return
+    }
+    if (appliedProviderParamRef.current === providerParam) return
+    appliedProviderParamRef.current = providerParam
+    setSelectedProviderId(providerParam)
+    setSearchParams(
+      (previous) => {
+        const next = new URLSearchParams(previous)
+        next.delete('provider')
+        return next
+      },
+      { replace: true }
+    )
+  }, [providerParam, setSearchParams])
+
   // Providers that should open straight in edit mode (freshly created, or an
   // external edit intent like the no-model dialog). Cleared once the
   // selection moves elsewhere so revisiting them later opens the profile.
@@ -81,14 +106,17 @@ export default function ProvidersPage() {
   }, [selectedProviderId])
 
   // Clear a stale selection once the config has loaded and settled (deleted
-  // provider or a hand-edited config that no longer contains it). While a
-  // refetch is in flight the list may not contain a just-created provider.
+  // provider or a hand-edited config that no longer contains it). The guard
+  // must check the `config` state itself, not just the query: the query can
+  // settle one render before `useWorkbenchConfig` copies it into state, and
+  // an empty `providers` in that window would drop a valid deep-link choice.
   useEffect(() => {
     if (!selectedProviderId) return
-    if (base.configQuery.isPending || base.configQuery.isFetching) return
+    if (!base.config) return
+    if (base.configQuery.isFetching) return
     if (providers.providers.some((item) => item.id === selectedProviderId)) return
     setSelectedProviderId(null)
-  }, [selectedProviderId, providers.providers, base.configQuery.isPending, base.configQuery.isFetching])
+  }, [selectedProviderId, providers.providers, base.config, base.configQuery.isFetching])
 
   const handleConfirmDialog = async () => {
     if (!confirmAction) return
@@ -111,6 +139,8 @@ export default function ProvidersPage() {
 
   return (
     <div className="flex flex-col gap-6">
+      <WorkspaceTabs active="providers" />
+
       <PageToolbar
         status={<Badge variant="secondary">{t('providers.groupCount', { count: providers.providerCount })}</Badge>}
         actions={

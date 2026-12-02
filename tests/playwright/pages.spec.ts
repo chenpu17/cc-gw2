@@ -23,7 +23,11 @@ test('web console pages load and navigation works', async ({ page }) => {
   await expect(page).toHaveURL(/\/ui\/logs$/)
   await expect(page.getByRole('heading', { name: '请求日志', level: 1 })).toBeVisible()
 
-  // 「模型与路由」拆为 提供商 /providers + 路由 /routing 两个独立页
+  // 「模型与路由」拆为 模型 /models + 提供商 /providers + 路由 /routing
+  await page.getByRole('link', { name: '模型' }).first().click()
+  await expect(page).toHaveURL(/\/ui\/models$/)
+  await expect(page.getByRole('heading', { name: '模型', level: 1 })).toBeVisible()
+
   await page.getByRole('link', { name: '提供商' }).first().click()
   await expect(page).toHaveURL(/\/ui\/providers$/)
   await expect(page.getByRole('heading', { name: '提供商', level: 1 })).toBeVisible()
@@ -104,12 +108,18 @@ test('theme and language switchers open menus', async ({ page }) => {
 })
 
 test('deep links and language preference survive reloads under /ui basename', async ({ page }) => {
-  // 旧路径 /ui/models 会重定向到 /ui/providers（提供商页）
+  // /ui/models 是模型工作台（与 /providers 同一工作的两个视图）
   await page.goto(`${harness.baseUrl()}/ui/models`)
-  await expect(page).toHaveURL(/\/ui\/providers$/)
-  await expect(page.getByRole('heading', { name: '提供商', level: 1 })).toBeVisible()
+  await expect(page).toHaveURL(/\/ui\/models$/)
+  await expect(page.getByRole('heading', { name: '模型', level: 1 })).toBeVisible()
+  await expect(page.getByTestId('workspace-tab-models')).toHaveAttribute('aria-selected', 'true')
 
   await page.reload()
+  await expect(page).toHaveURL(/\/ui\/models$/)
+  await expect(page.getByRole('heading', { name: '模型', level: 1 })).toBeVisible()
+
+  // 同一工作台切到提供商视图
+  await page.getByTestId('workspace-tab-providers').click()
   await expect(page).toHaveURL(/\/ui\/providers$/)
   await expect(page.getByRole('heading', { name: '提供商', level: 1 })).toBeVisible()
 

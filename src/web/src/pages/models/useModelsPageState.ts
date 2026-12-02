@@ -1,0 +1,177 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { useSearchParams } from 'react-router-dom'
+import { useApiQuery } from '@/hooks/useApiQuery'
+import type { ModelUsageMetric } from '@/pages/dashboard/types'
+import type { WorkbenchConfigState } from '@/pages/workbench/useWorkbenchConfig'
+import type { ApiError } from '@/services/api'
+import { queryKeys } from '@/services/queryKeys'
+import { statsApi } from '@/services/stats'
+import type { ProviderConfig } from '@/types/providers'
+import {
+  buildModelReferences,
+  filterCatalogRows,
+  findAggregateMemberships,
+  sortCatalogRows,
+  useCatalogRows
+} from './useModelsCatalog'
+import type { ModelFilters } from './types'
+
+export const MODEL_STATS_DAYS = 7
+export const MODEL_STATS_LIMIT = 50
+
+const EMPTY_FILTERS: ModelFilters = {
+  search: '',
+  providerId: 'all',
+  protocol: 'all',
+  status: 'all'
+}
+
+/**
+ * State of the models catalog: config-derived rows, optional 7-day stats,
+ * client-side filters, one-shot deep-link selection and the selected row's
+ * routing references. Stats never block the catalog — config rows render even
+ * while the stats query is loading or failing.
+ */
+export function useModelsPageState(base: WorkbenchConfigState) {
+  const { t } = useTranslation()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const providerParam = searchParams.get('provider')
+  const modelParam = searchParams.get('model')
+
+  const statsQuery = useApiQuery<ModelUsageMetric[], ApiError>(
+    queryKeys.stats.model(MODEL_STATS_DAYS, MODEL_STATS_LIMIT),
+    statsApi.modelRequest({ days: MODEL_STATS_DAYS, limit: MODEL_STATS_LIMIT }),
+    { retry: false, refetchOnWindowFocus: false }
+  )
+
+  const rows = useCatalogRows(base.config?.providers, statsQuery.data)
+
+  const [filters, setFilters] = useState<ModelFilters>(EMPTY_FILTERS)
+  const [sortByRequests, setSortByRequests] = useState(false)
+  const [selectedKey, setSelectedKey] = useState<string | null>(null)
+
+  const updateFilter = useCallback(<K extends keyof ModelFilters>(key: K, value: ModelFilters[K]) => {
+    setFilters((previous) => ({ ...previous, [key]: value }))
+  }, [])
+
+  const resetFilters = useCallback(() => setFilters(EMPTY_FILTERS), [])
+
+  // `/models?provider=<id>&model=<id>` selects a row once and then strips the
+  // params, so a later manual selection is not overridden by the URL.
+  const appliedParamRef = useRef<string | null>(null)
+  useEffect(() => {
+    const signature = `${providerParam ?? ''}\u0000${modelParam ?? ''}`
+    if (!providerParam && !modelParam) {
+      appliedParamRef.current = signature
+      return
+    }
+    if (!base.config || appliedParamRef.current === signature) return
+
+    appliedParamRef.current = signature
+    const match = rows.find(
+      (row) =>
+        (!providerParam || row.providerId === providerParam) &&
+        (!modelParam || row.modelId === modelParam)
+    )
+    if (match) setSelectedKey(match.key)
+
+    setSearchParams(
+      (previous) => {
+        const next = new URLSearchParams(previous)
+        next.delete('provider')
+        next.delete('model')
+        return next
+      },
+      { replace: true }
+    )
+  }, [base.config, modelParam, providerParam, rows, setSearchParams])
+
+  // Drop a selection that disappeared after a config refetch.
+  useEffect(() => {
+    if (selectedKey && !rows.some((row) => row.key === selectedKey)) {
+      setSelectedKey(null)
+    }
+  }, [rows, selectedKey])
+
+  // Scroll a deep-linked row into view once it has been selected.
+  const rowRefs = useRef(new Map<string, HTMLTableRowElement>())
+  const registerRow = useCallback((key: string, node: HTMLTableRowElement | null) => {
+    if (node) rowRefs.current.set(key, node)
+    else rowRefs.current.delete(key)
+  }, [])
+  useEffect(() => {
+    if (!selectedKey) return
+    rowRefs.current.get(selectedKey)?.scrollIntoView({ block: 'nearest' })
+  }, [selectedKey])
+
+  const filteredRows = useMemo(
+    () => sortCatalogRows(filterCatalogRows(rows, filters), sortByRequests),
+    [rows, filters, sortByRequests]
+  )
+
+  const selectedRow = useMemo(
+    () => rows.find((row) => row.key === selectedKey) ?? null,
+    [rows, selectedKey]
+  )
+
+  const selectedProvider: ProviderConfig | null = useMemo(
+    () => base.config?.providers.find((provider) => provider.id === selectedRow?.providerId) ?? null,
+    [base.config, selectedRow]
+  )
+
+  const references = useMemo(
+    () => buildModelReferences(base.config, base.customEndpoints, selectedRow),
+    [base.config, base.customEndpoints, selectedRow]
+  )
+
+  const aggregateMemberships = useMemo(
+    () => findAggregateMemberships(base.config, selectedRow),
+    [base.config, selectedRow]
+  )
+
+  const providerOptions = useMemo(
+    () =>
+      (base.config?.providers ?? []).map((provider) => ({
+        value: provider.id,
+        label: provider.label || provider.id
+      })),
+    [base.config]
+  )
+
+  const configError =
+    !base.config && base.configQuery.isError
+      ? base.configQuery.error?.message ?? t('common.status.error')
+      : null
+
+  return {
+    t,
+    config: base.config,
+    customEndpoints: base.customEndpoints,
+    costCurrency: base.config?.billing?.displayCurrency ?? 'CNY',
+    configPending: base.configQuery.isPending || (!base.config && base.configQuery.isFetching),
+    configError,
+    retryConfig: () => void base.configQuery.refetch(),
+    statsPending: statsQuery.isPending,
+    statsStale: !statsQuery.isPending && statsQuery.isFetching,
+    statsError: statsQuery.isError ? statsQuery.error?.message ?? t('common.status.error') : null,
+    retryStats: () => void statsQuery.refetch(),
+    rows,
+    filteredRows,
+    providerOptions,
+    filters,
+    updateFilter,
+    resetFilters,
+    sortByRequests,
+    toggleSortByRequests: () => setSortByRequests((previous) => !previous),
+    selectedRow,
+    selectedProvider,
+    selectedKey,
+    selectRow: setSelectedKey,
+    references,
+    aggregateMemberships,
+    registerRow
+  }
+}
+
+export type ModelsPageState = ReturnType<typeof useModelsPageState>

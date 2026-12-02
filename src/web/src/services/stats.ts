@@ -17,6 +17,15 @@ export interface DimensionUsageMetric {
 }
 
 export const statsApi = {
+  /** Per (provider, model) usage rows — bare array of `ModelUsageMetric`. */
+  modelRequest({ days = 7, limit = 50 }: { days?: number; limit?: number } = {}) {
+    return {
+      url: '/api/stats/model',
+      method: 'GET' as const,
+      params: { days, limit }
+    } satisfies AxiosRequestConfig
+  },
+
   dimensionRequest(dimension: UsageDimensionId, days: number, limit: number, endpoint?: string) {
     return {
       url: `/api/stats/${dimension}`,

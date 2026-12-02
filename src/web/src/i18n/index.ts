@@ -9,6 +9,7 @@ import zhCommon from './locales/zh/common'
 import zhLogin from './locales/zh/login'
 import zhDashboard from './locales/zh/dashboard'
 import zhLogs from './locales/zh/logs'
+import zhModels from './locales/zh/models'
 import zhProviders from './locales/zh/providers'
 import zhModelManagement from './locales/zh/modelManagement'
 import zhEvents from './locales/zh/events'
@@ -28,6 +29,7 @@ import enCommon from './locales/en/common'
 import enLogin from './locales/en/login'
 import enDashboard from './locales/en/dashboard'
 import enLogs from './locales/en/logs'
+import enModels from './locales/en/models'
 import enProviders from './locales/en/providers'
 import enModelManagement from './locales/en/modelManagement'
 import enEvents from './locales/en/events'
@@ -50,6 +52,7 @@ const resources = {
       login: zhLogin,
       dashboard: zhDashboard,
       logs: zhLogs,
+      models: zhModels,
       providers: zhProviders,
       modelManagement: zhModelManagement,
       events: zhEvents,
@@ -72,6 +75,7 @@ const resources = {
       login: enLogin,
       dashboard: enDashboard,
       logs: enLogs,
+      models: enModels,
       providers: enProviders,
       modelManagement: enModelManagement,
       events: enEvents,

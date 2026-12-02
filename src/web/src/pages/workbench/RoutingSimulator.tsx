@@ -12,10 +12,83 @@ import {
 } from '@/components/ui/select'
 import { useApiQuery } from '@/hooks/useApiQuery'
 import { routingApi } from '@/services/routing'
+import type { GatewayConfig, ProviderConfig } from '@/types/providers'
 import type { RouteMatchReason, RoutingSimulateResponse } from '@/types/routing'
 import { getEndpointFamilies, type ManagementTab } from './shared'
 
 const DEBOUNCE_MS = 350
+
+type ProtocolFamily = 'anthropic' | 'openai'
+type ProtocolSurface = ProtocolFamily | 'openai-responses'
+
+/**
+ * Protocol surfaces a provider serves natively — mirrors the backend's
+ * `serves_protocol_natively`. The primary surface comes from `type`; extra
+ * `endpoints[]` add surfaces without conversion.
+ */
+function providerSurfaces(provider: ProviderConfig): Set<ProtocolSurface> {
+  const surfaces = new Set<ProtocolSurface>()
+  const type = provider.type ?? 'openai'
+  if (type === 'anthropic') surfaces.add('anthropic')
+  else if (type === 'openai-responses') surfaces.add('openai-responses')
+  else if (type !== 'aggregate') surfaces.add('openai')
+  for (const surface of provider.endpoints ?? []) {
+    surfaces.add(surface.protocol)
+  }
+  return surfaces
+}
+
+/**
+ * Whether the simulated request can reach the target without cross-protocol
+ * conversion. An aggregate (a multi-candidate plan) has no surface of its own:
+ * it is native only when every real backend member natively serves the request
+ * surface, since failover may land on any of them. Returns null when the config
+ * cannot answer honestly (provider/model/member missing).
+ */
+function deriveProtocolMode(
+  config: GatewayConfig | null,
+  providerId: string,
+  modelId: string,
+  surface: ProtocolSurface,
+  candidateProviderIds: string[] = []
+): 'direct' | 'convert' | null {
+  if (!config) return null
+
+  if (candidateProviderIds.length > 1) {
+    const candidateProviders: ProviderConfig[] = []
+    for (const candidateId of candidateProviderIds) {
+      const candidate = config.providers.find((item) => item.id === candidateId)
+      if (!candidate) return null
+      candidateProviders.push(candidate)
+    }
+    return candidateProviders.every((item) => providerSurfaces(item).has(surface))
+      ? 'direct'
+      : 'convert'
+  }
+
+  const provider = config.providers.find((item) => item.id === providerId)
+  if (!provider) return null
+
+  if (provider.type === 'aggregate') {
+    const members = (provider.models ?? []).find((item) => item.id === modelId)?.members ?? []
+    if (members.length === 0) return null
+    const memberProviders: ProviderConfig[] = []
+    for (const member of members) {
+      const separator = member.target.indexOf(':')
+      if (separator <= 0) return null
+      const memberProvider = config.providers.find(
+        (item) => item.id === member.target.slice(0, separator)
+      )
+      if (!memberProvider) return null
+      memberProviders.push(memberProvider)
+    }
+    return memberProviders.every((item) => providerSurfaces(item).has(surface))
+      ? 'direct'
+      : 'convert'
+  }
+
+  return providerSurfaces(provider).has(surface) ? 'direct' : 'convert'
+}
 
 function getReasonMeta(
   reason: RouteMatchReason,
@@ -64,12 +137,14 @@ export function RoutingSimulator({
   tabs,
   endpoint: endpointProp,
   onEndpointChange,
-  hasUnsavedChanges = false
+  hasUnsavedChanges = false,
+  config = null
 }: {
   tabs: ManagementTab[]
   endpoint?: string
   onEndpointChange?: (endpointId: string) => void
   hasUnsavedChanges?: boolean
+  config?: GatewayConfig | null
 }) {
   const { t } = useTranslation()
   // `providers` is a workbench tab, not a routable endpoint.
@@ -99,6 +174,17 @@ export function RoutingSimulator({
   // family, so the simulator must let the operator pick which one to test.
   const showProtocol = isCustomEndpoint && families.anthropic && families.openai
   const simulatedProtocol = showProtocol ? protocol : undefined
+  // The family the simulated request actually speaks: an explicit selection on
+  // unified endpoints, otherwise the endpoint's first configured path.
+  const simulatedFamily: ProtocolFamily = showProtocol ? protocol : firstPathFamily
+  // Chat vs Responses matters for native passthrough: the backend derives it
+  // from the endpoint's first path protocol (or the explicit family selection).
+  const simulatedSurface: ProtocolSurface =
+    simulatedFamily === 'anthropic'
+      ? 'anthropic'
+      : !showProtocol && endpointProtocols?.[0] === 'openai-responses'
+        ? 'openai-responses'
+        : 'openai'
 
   // Switching between endpoints resets the simulator to that endpoint's first
   // path family. Guarded by a ref so a parent re-render with a new `tabs`
@@ -131,6 +217,15 @@ export function RoutingSimulator({
     }),
     { retry: false, refetchOnWindowFocus: false, staleTime: Infinity }
   )
+  const protocolMode = data
+    ? deriveProtocolMode(
+        config,
+        data.providerId,
+        data.modelId,
+        simulatedSurface,
+        data.candidates?.map((candidate) => candidate.providerId)
+      )
+    : null
 
   return (
     <section
@@ -141,6 +236,11 @@ export function RoutingSimulator({
         <h2 className="text-sm font-semibold text-foreground">{t('workbench.hitSim.title')}</h2>
         <p className="mt-0.5 text-xs text-muted-foreground">{t('workbench.hitSim.subtitle')}</p>
       </div>
+
+      {/* Simulation only resolves routing; it never contacts the provider. */}
+      <p data-testid="simulator-readonly-note" className="text-[11px] text-muted-foreground">
+        {t('workbench.hitSim.readonlyNote')}
+      </p>
 
       <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
         {endpointProp ? null : (
@@ -215,6 +315,7 @@ export function RoutingSimulator({
         loading={isFetching}
         errorMessage={error?.message ?? null}
         requestedModel={debouncedModel}
+        protocolMode={protocolMode}
       />
     </section>
   )
@@ -224,12 +325,14 @@ function ResultArea({
   result,
   loading,
   errorMessage,
-  requestedModel
+  requestedModel,
+  protocolMode
 }: {
   result?: RoutingSimulateResponse
   loading: boolean
   errorMessage: string | null
   requestedModel: string
+  protocolMode: 'direct' | 'convert' | null
 }) {
   const { t } = useTranslation()
 
@@ -275,6 +378,25 @@ function ResultArea({
         <div className="mt-1 text-xs text-muted-foreground">
           → {result.providerLabel}:{result.modelId}
         </div>
+        {protocolMode ? (
+          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+            <span
+              data-testid="simulator-protocol-mode"
+              className={
+                protocolMode === 'direct'
+                  ? 'inline-flex items-center border border-success bg-success-bg px-1.5 py-0.5 text-[10px] font-semibold text-success'
+                  : 'inline-flex items-center border border-warning bg-warning-bg px-1.5 py-0.5 text-[10px] font-semibold text-warning'
+              }
+            >
+              {protocolMode === 'direct'
+                ? t('workbench.hitSim.protocolModeDirect')
+                : t('workbench.hitSim.protocolModeConvert')}
+            </span>
+            <span className="text-[10.5px] text-muted-foreground">
+              {t('workbench.hitSim.protocolDerived')}
+            </span>
+          </div>
+        ) : null}
         {meta.detail ? (
           <div className="mt-1 text-[11px] text-muted-foreground">{meta.detail}</div>
         ) : null}

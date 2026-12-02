@@ -2,11 +2,12 @@ import { lazy } from 'react'
 import type { LazyExoticComponent, ComponentType } from 'react'
 import { Navigate, useSearchParams } from 'react-router-dom'
 import type { LucideIcon } from 'lucide-react'
-import { AlertTriangle, BarChart3, Cog, FileText, Key, Layers, LifeBuoy, Route, Settings } from 'lucide-react'
+import { Boxes, AlertTriangle, BarChart3, Cog, FileText, Key, Layers, LifeBuoy, Route, Settings } from 'lucide-react'
 
 const DashboardPage = lazy(() => import('@/pages/Dashboard'))
 const LogsPage = lazy(() => import('@/pages/Logs'))
 const EventsPage = lazy(() => import('@/pages/Events'))
+const ModelsPage = lazy(() => import('@/pages/ModelsPage'))
 const ProvidersPage = lazy(() => import('@/pages/ProvidersPage'))
 const RoutingPage = lazy(() => import('@/pages/RoutingPage'))
 const ApiKeysPage = lazy(() => import('@/pages/ApiKeys'))
@@ -15,10 +16,6 @@ const SetupPage = lazy(() => import('@/pages/Setup'))
 const AboutPage = lazy(() => import('@/pages/About'))
 const HelpPage = lazy(() => import('@/pages/Help'))
 const LoginPage = lazy(() => import('@/pages/Login'))
-
-function RedirectToProviders() {
-  return <Navigate to="/providers" replace />
-}
 
 /**
  * Compat shim for the old combined workbench URL: `/providers?tab=routing`
@@ -74,6 +71,17 @@ export const protectedAppRoutes: AppRouteDefinition[] = [
     }
   },
   {
+    path: '/models',
+    element: ModelsPage,
+    nav: {
+      icon: Boxes,
+      labelKey: 'nav.models',
+      titleKey: 'models.title',
+      descriptionKey: 'models.description',
+      matchPaths: ['/models']
+    }
+  },
+  {
     path: '/providers',
     element: ProvidersRouteCompat,
     nav: {
@@ -81,12 +89,8 @@ export const protectedAppRoutes: AppRouteDefinition[] = [
       labelKey: 'nav.providers',
       titleKey: 'providers.title',
       descriptionKey: 'providers.description',
-      matchPaths: ['/providers', '/models']
+      matchPaths: ['/providers']
     }
-  },
-  {
-    path: '/models',
-    element: RedirectToProviders
   },
   {
     path: '/routing',
@@ -177,7 +181,7 @@ export interface NavGroupDef {
  */
 export const navGroups: NavGroupDef[] = [
   { labelKey: 'nav.group.overview', paths: ['/', '/logs', '/events'] },
-  { labelKey: 'nav.group.configure', paths: ['/providers', '/routing', '/api-keys'] },
+  { labelKey: 'nav.group.configure', paths: ['/models', '/providers', '/routing', '/api-keys'] },
   { labelKey: 'nav.group.system', paths: ['/settings', '/help', '/about'] }
 ]
 

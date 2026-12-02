@@ -527,3 +527,126 @@ export function summarizeProviderReferences(
     aggregateMembers
   }
 }
+
+/** A backend that a routing target resolves to. Aggregate virtual models are
+ * returned as one entry whose `members` list the real upstreams, so the
+ * Models page never presents a virtual model as a callable upstream model. */
+export interface ResolvedRouteMember {
+  providerId: string
+  providerLabel: string
+  modelId: string
+}
+
+export interface ResolvedRouteTarget extends ResolvedRouteMember {
+  aggregate: boolean
+  missingProvider: boolean
+  /** Only for aggregate virtual models, in configured priority order. */
+  members: ResolvedRouteMember[]
+}
+
+function resolveMemberTarget(target: string, providers: ProviderConfig[]): ResolvedRouteMember | null {
+  const trimmed = target.trim()
+  if (!trimmed) return null
+  const separator = trimmed.indexOf(':')
+  if (separator > 0) {
+    const providerId = trimmed.slice(0, separator)
+    const modelId = trimmed.slice(separator + 1)
+    if (!providerId || !modelId) return null
+    const provider = providers.find((item) => item.id === providerId)
+    return { providerId, providerLabel: provider?.label || providerId, modelId }
+  }
+  const provider = providers.find(
+    (item) =>
+      item.type !== 'aggregate' &&
+      ((item.models ?? []).some((model) => model.id === trimmed) || item.defaultModel === trimmed)
+  )
+  if (!provider) return null
+  return { providerId: provider.id, providerLabel: provider.label || provider.id, modelId: trimmed }
+}
+
+/**
+ * Resolve a saved route/default target to provider backends, mirroring the
+ * gateway's target grammar: `providerId:modelId` is explicit, a bare model id
+ * is matched against every provider that configures it. This is a read-only
+ * projection for topology/model-reference UI — the hit simulator remains the
+ * authority for actual routing semantics.
+ */
+export function resolveRouteTarget(
+  target: string | null | undefined,
+  config: GatewayConfig | null
+): ResolvedRouteTarget[] {
+  const trimmed = target?.trim()
+  if (!trimmed || !config) return []
+  const providers = config.providers ?? []
+  const separator = trimmed.indexOf(':')
+
+  if (separator > 0) {
+    const providerId = trimmed.slice(0, separator)
+    const modelId = trimmed.slice(separator + 1)
+    if (!providerId || !modelId) return []
+    const provider = providers.find((item) => item.id === providerId)
+    const aggregate = provider?.type === 'aggregate'
+    const model = aggregate ? (provider?.models ?? []).find((item) => item.id === modelId) : undefined
+    return [
+      {
+        providerId,
+        providerLabel: provider?.label || providerId,
+        modelId,
+        aggregate,
+        missingProvider: !provider,
+        members: aggregate
+          ? (model?.members ?? [])
+              .map((member) => resolveMemberTarget(member.target, providers))
+              .filter((member): member is ResolvedRouteMember => Boolean(member))
+          : []
+      }
+    ]
+  }
+
+  const resolved: ResolvedRouteTarget[] = []
+  for (const provider of providers) {
+    const model = (provider.models ?? []).find((item) => item.id === trimmed)
+    if (!model) continue
+    const aggregate = provider.type === 'aggregate'
+    resolved.push({
+      providerId: provider.id,
+      providerLabel: provider.label || provider.id,
+      modelId: trimmed,
+      aggregate,
+      missingProvider: false,
+      members: aggregate
+        ? (model.members ?? [])
+            .map((member) => resolveMemberTarget(member.target, providers))
+            .filter((member): member is ResolvedRouteMember => Boolean(member))
+        : []
+    })
+  }
+  if (resolved.length === 0) {
+    // A provider default model is part of its configured surface even when the
+    // models array omits it.
+    const provider = providers.find(
+      (item) =>
+        item.type !== 'aggregate' &&
+        item.defaultModel === trimmed &&
+        !(item.models ?? []).some((model) => model.id === trimmed)
+    )
+    if (provider) {
+      resolved.push({
+        providerId: provider.id,
+        providerLabel: provider.label || provider.id,
+        modelId: trimmed,
+        aggregate: false,
+        missingProvider: false,
+        members: []
+      })
+    }
+  }
+
+  const seen = new Set<string>()
+  return resolved.filter((item) => {
+    const key = `${item.providerId}:${item.modelId}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}

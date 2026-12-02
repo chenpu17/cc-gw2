@@ -92,6 +92,16 @@ test('providers workbench visual shell stays aligned with redesign baseline', as
   await expectPageSnapshot(page, 'model-management-page.png')
 })
 
+test('models workbench visual shell stays aligned with redesign baseline', async ({ page }) => {
+  await page.goto(`${harness.baseUrl()}/ui/models`)
+  await waitForVisualReady(page, h1(page))
+  // The stats query resolves after the config-derived catalog; capture the
+  // settled table rather than a loading skeleton.
+  await expect(page.getByTestId('models-workspace')).toBeVisible()
+  await expect(page.getByTestId('models-table')).toBeVisible()
+  await expectPageSnapshot(page, 'models-page.png', { fullPage: true })
+})
+
 test('routing page visual shell stays aligned with redesign baseline', async ({ page }) => {
   await page.goto(`${harness.baseUrl()}/ui/routing`)
   await waitForVisualReady(page, h1(page))

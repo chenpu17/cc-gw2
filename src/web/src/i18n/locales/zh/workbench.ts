@@ -11,13 +11,36 @@ export default {
     subtitle: '每个端点一套独立规则',
     ruleCount: '{{count}} 条'
   },
-  flow: {
-    title: '请求流向',
-    clientStep: '客户端模型',
-    endpointStep: '端点',
-    matchStep: '路由规则匹配',
-    targetStep: '转发目标',
-    fallbackNote: '未命中规则时走默认转发'
+  topology: {
+    title: '路由拓扑',
+    subtitle: '根据当前已保存配置计算的只读投影；真实命中以模拟器与后端 resolver 为准。',
+    readOnlyBadge: '只读',
+    flowClient: '客户端',
+    flowEndpoint: '端点',
+    flowMatch: '命中规则 / 别名',
+    rulesTitle: '规则投影',
+    rulesOrderNote: '按配置顺序展示，不代表绝对优先级：协议规则优先，精确匹配优先于通配符，别名 / 直接匹配 / 默认由后端 resolver 决定。',
+    scopeShared: '共享',
+    aggregateBadge: '聚合',
+    memberCount_other: '{{count}} 个成员',
+    unknownProvider: '未知 Provider',
+    targetEmpty: '尚未填写转发目标',
+    unresolvedTarget: '未匹配到已配置 Provider',
+    openModel: '查看模型',
+    openLogs: '查看请求',
+    openModelAria: '在模型页查看 {{target}}',
+    openLogsAria: '在日志页查看 {{target}} 的请求',
+    moreRules_other: '再显示 {{count}} 条，查看全部规则',
+    defaultsTitle: '默认转发投影',
+    defaultCompletion: '补全默认',
+    defaultReasoning: '思考默认',
+    defaultBackground: '长上下文默认',
+    defaultsEmpty: '未设置默认转发；未命中规则的请求按模型名直接匹配 Provider。',
+    globalFallback: '全局兜底',
+    globalFallbackNote: '已启用；请求时由后端按协议优先选择已配置的 Provider，具体目标以模拟器结果为准。',
+    emptyTitle: '暂无路由规则',
+    emptyDescription: '该端点没有配置模型路由：请求将走端点默认转发，或按模型名直接匹配 Provider。',
+    emptyAction: '去添加路由规则'
   },
   endpointConfig: {
     title: '端点配置'
@@ -41,7 +64,11 @@ export default {
     longContextDetail: '估算约 {{estimate}} tokens，超过阈值 {{threshold}}',
     reasonFallback: '未命中规则 · 全局兜底',
     fallbackHint: '没有规则匹配该模型，将走全局兜底转发。',
-    unsavedNotice: '模拟结果按已保存配置计算，未保存的路由修改暂不参与。'
+    unsavedNotice: '模拟结果按已保存配置计算，未保存的路由修改暂不参与。',
+    readonlyNote: '模拟仅评估路由，不会调用上游 API。',
+    protocolModeDirect: '同族直通',
+    protocolModeConvert: '跨协议转换',
+    protocolDerived: '按已保存的提供商配置推导'
   },
   defaults: {
     title: '默认转发',

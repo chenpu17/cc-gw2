@@ -4,9 +4,9 @@ import type { GatewayConfig } from '@/types/providers'
 import { EndpointConfigCard } from './EndpointConfigCard'
 import { RoutingDefaultsCard } from './RoutingDefaultsCard'
 import { RoutingEndpointRail } from './RoutingEndpointRail'
-import { RoutingFlowBanner } from './RoutingFlowBanner'
 import { RoutingRulesList } from './RoutingRulesList'
 import { RoutingSimulator } from './RoutingSimulator'
+import { RoutingTopology } from './RoutingTopology'
 import type { RoutingState } from './useRoutingState'
 
 /**
@@ -38,7 +38,6 @@ export function RoutingWorkspace({
   useTranslation()
   const endpoint = selectedEndpointId ?? routing.endpointTabs[0]?.key ?? 'anthropic'
   const tabInfo = routing.endpointTabs.find((tab) => tab.key === endpoint)
-  const defaults = routing.defaultsByEndpoint[endpoint]
   const hasUnsavedChanges =
     Boolean(routing.isDirtyByEndpoint[endpoint]) || Boolean(routing.isDefaultsDirtyByEndpoint[endpoint])
 
@@ -53,7 +52,7 @@ export function RoutingWorkspace({
 
   return (
     <div data-testid="routing-workspace" className="flex flex-col gap-3.5">
-      <RoutingFlowBanner endpointPath={endpointPath} defaultTarget={defaults?.completion ?? null} />
+      <RoutingTopology routing={routing} endpoint={endpoint} endpointPath={endpointPath} config={config} />
       <div className="grid items-start gap-3.5 lg:grid-cols-[210px_minmax(0,2fr)_minmax(0,1fr)]">
         <RoutingEndpointRail
           tabs={routing.endpointTabs}
@@ -75,6 +74,7 @@ export function RoutingWorkspace({
             endpoint={endpoint}
             onEndpointChange={onSelectEndpoint}
             hasUnsavedChanges={hasUnsavedChanges}
+            config={config}
           />
           <EndpointConfigCard routing={routing} endpoint={endpoint} tabInfo={tabInfo} config={config} customEndpoints={customEndpoints} />
         </div>

@@ -1,0 +1,150 @@
+import { expect, test } from '@playwright/test'
+import { createGatewayHarness } from './harness'
+
+const harness = createGatewayHarness()
+// Adds `stub-model-failing` (always 500) to the stub provider plus an `agg`
+// aggregate provider whose `agg-model` chains the failing member and the
+// healthy one — enough to exercise virtual-model rows and member references.
+const aggregateHarness = createGatewayHarness({ aggregate: true })
+
+test.beforeAll(async () => {
+  await harness.start()
+  await aggregateHarness.start()
+})
+
+test.afterAll(async () => {
+  await aggregateHarness.stop()
+  await harness.stop()
+})
+
+test('models catalog lists configured models and jumps to their requests', async ({ page }) => {
+  await page.goto(`${harness.baseUrl()}/ui/models`)
+  await expect(page.getByRole('heading', { name: '模型', level: 1 })).toBeVisible()
+  await expect(page.getByTestId('workspace-tabs')).toBeVisible()
+  await expect(page.getByTestId('workspace-tab-models')).toHaveAttribute('aria-selected', 'true')
+
+  const row = page.getByTestId('model-row-stub:stub-model')
+  await expect(row).toBeVisible()
+  await expect(row).toContainText('Stub Model')
+  await expect(row).toContainText('Stub Provider')
+  // No sampled traffic yet: say so instead of inventing a status.
+  await expect(row.getByTestId('model-status-unsampled')).toBeVisible()
+
+  await row.click()
+  const detail = page.getByTestId('models-detail')
+  await expect(detail).toBeVisible()
+  await expect(detail.getByTestId('model-detail-connection')).toContainText('Stub Provider')
+  await expect(detail.getByTestId('model-detail-configuration')).toBeVisible()
+  // The endpoint defaults forward to `stub-model`, so it has routing references.
+  await expect(detail.getByTestId('model-detail-references')).toContainText('stub-model')
+  await expect(detail.getByTestId('model-detail-performance')).toBeVisible()
+
+  await detail.getByRole('link', { name: '查看匹配请求' }).click()
+  await expect(page).toHaveURL(/\/ui\/logs$/)
+  // The one-shot deep link seeds the logs filters and then strips the params.
+  await expect(page.getByText('提供商: Stub Provider')).toBeVisible()
+  await expect(page.getByText('模型 ID: stub-model')).toBeVisible()
+})
+
+test('models deep link selects the row once and strips its params', async ({ page }) => {
+  await page.goto(`${harness.baseUrl()}/ui/models?provider=stub&model=stub-model`)
+  await expect(page).toHaveURL(/\/ui\/models$/)
+  await expect(page.getByTestId('model-row-stub:stub-model')).toHaveAttribute(
+    'aria-current',
+    'true'
+  )
+  await expect(page.getByTestId('models-detail')).toContainText('stub-model')
+
+  // A later manual selection must not be overridden by a stale URL.
+  await page.getByRole('button', { name: '关闭详情' }).click()
+  await expect(page.getByTestId('models-detail')).toContainText('选择左侧模型')
+})
+
+test('models filters narrow the catalog and can be cleared', async ({ page }) => {
+  await page.goto(`${aggregateHarness.baseUrl()}/ui/models`)
+  await expect(page.getByTestId('model-row-agg:agg-model')).toBeVisible()
+  await expect(page.getByTestId('models-result-count')).toContainText('3 个结果')
+
+  const search = page.getByTestId('models-search')
+  await search.fill('agg-model')
+  await expect(page.getByTestId('models-result-count')).toContainText('1 个结果')
+  await expect(page.getByTestId('model-row-agg:agg-model')).toBeVisible()
+  await expect(page.getByTestId('model-row-stub:stub-model')).toHaveCount(0)
+
+  await search.fill('no-such-model')
+  await expect(page.getByTestId('models-result-count')).toContainText('0 个结果')
+  await expect(page.getByText('当前筛选条件下没有模型。')).toBeVisible()
+
+  await page.getByRole('button', { name: '清除筛选' }).click()
+  await expect(search).toHaveValue('')
+  await expect(page.getByTestId('models-result-count')).toContainText('3 个结果')
+})
+
+test('providers stay reachable from the shared tab strip and via deep link', async ({ page }) => {
+  await page.goto(`${harness.baseUrl()}/ui/models`)
+  await page.getByTestId('workspace-tab-providers').click()
+  await expect(page).toHaveURL(/\/ui\/providers$/)
+  await expect(page.getByRole('heading', { name: '提供商', level: 1 })).toBeVisible()
+  await expect(page.getByTestId('workspace-tab-providers')).toHaveAttribute('aria-selected', 'true')
+
+  // `/providers?provider=<id>` is a one-shot selection from the models page.
+  await page.goto(`${harness.baseUrl()}/ui/providers?provider=stub`)
+  await expect(page).toHaveURL(/\/ui\/providers$/)
+  await expect(page.getByTestId('provider-detail-panel')).toContainText('Stub Provider')
+})
+
+test('aggregate models show their member chain and reverse references', async ({ page }) => {
+  await page.goto(`${aggregateHarness.baseUrl()}/ui/models`)
+  const aggRow = page.getByTestId('model-row-agg:agg-model')
+  await expect(aggRow.getByText('聚合', { exact: true })).toBeVisible()
+  await expect(aggRow.getByTestId('model-status-unsampled')).toBeVisible()
+
+  await aggRow.click()
+  const detail = page.getByTestId('models-detail')
+  const connection = detail.getByTestId('model-detail-connection')
+  await expect(connection).toContainText('成员链')
+  await expect(connection).toContainText('stub-model-failing')
+  await expect(connection).toContainText('stub-model')
+  // Aggregates do not connect to an upstream directly and carry no metrics.
+  await expect(detail.getByTestId('model-detail-configuration')).toContainText(
+    '聚合模型不直接连接上游'
+  )
+  await expect(detail.getByTestId('model-detail-performance')).toContainText(
+    '流量记在成员后端'
+  )
+
+  // Selecting a backend member surfaces a reverse link to the virtual model.
+  await page.getByTestId('model-row-stub:stub-model-failing').click()
+  const references = page.getByTestId('model-detail-references')
+  const membership = references.getByRole('link', { name: /作为聚合模型 agg-model 的成员/ })
+  await expect(membership).toBeVisible()
+  await membership.click()
+
+  await expect(page).toHaveURL(/\/ui\/models$/)
+  await expect(page.getByTestId('model-row-agg:agg-model')).toHaveAttribute('aria-current', 'true')
+  await expect(page.getByTestId('models-detail')).toContainText('agg-model')
+})
+
+test('routing topology projects saved targets and links into the models workbench', async ({
+  page
+}) => {
+  await page.goto(`${harness.baseUrl()}/ui/routing`)
+  const topology = page.getByTestId('routing-topology')
+  await expect(topology).toBeVisible()
+  await expect(topology).toContainText('路由拓扑')
+  // The anthropic endpoint's completion default resolves to the stub backend.
+  await expect(topology).toContainText('Stub Provider:stub-model')
+
+  const simulator = page.getByTestId('routing-hit-simulator')
+  await expect(simulator).toContainText('→')
+  await expect(page.getByTestId('simulator-readonly-note')).toBeVisible()
+  // Anthropic endpoint → OpenAI provider must be flagged as cross-protocol.
+  await expect(page.getByTestId('simulator-protocol-mode')).toContainText('跨协议转换')
+
+  await topology.getByRole('link', { name: /在模型页查看/ }).first().click()
+  await expect(page).toHaveURL(/\/ui\/models$/)
+  await expect(page.getByTestId('model-row-stub:stub-model')).toHaveAttribute(
+    'aria-current',
+    'true'
+  )
+})

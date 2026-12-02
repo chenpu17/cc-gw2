@@ -11,13 +11,38 @@ export default {
     subtitle: 'Each endpoint has its own rule set',
     ruleCount: '{{count}}'
   },
-  flow: {
-    title: 'Request flow',
-    clientStep: 'Client model',
-    endpointStep: 'Endpoint',
-    matchStep: 'Route rule match',
-    targetStep: 'Forward target',
-    fallbackNote: 'Unmatched requests use the default'
+  topology: {
+    title: 'Routing topology',
+    subtitle: 'Read-only projection of the current saved config; actual hits are decided by the simulator and the backend resolver.',
+    readOnlyBadge: 'Read-only',
+    flowClient: 'Client',
+    flowEndpoint: 'Endpoint',
+    flowMatch: 'Rule / alias match',
+    rulesTitle: 'Rule projection',
+    rulesOrderNote: 'Shown in configuration order, not absolute priority: protocol rules win, exact beats wildcard, and alias/direct/default matching is decided by the backend resolver.',
+    scopeShared: 'Shared',
+    aggregateBadge: 'Aggregate',
+    memberCount_one: '{{count}} member',
+    memberCount_other: '{{count}} members',
+    unknownProvider: 'Unknown provider',
+    targetEmpty: 'Forward target not set',
+    unresolvedTarget: 'No configured provider matched',
+    openModel: 'View model',
+    openLogs: 'View requests',
+    openModelAria: 'View {{target}} on the Models page',
+    openLogsAria: 'View requests for {{target}} in Logs',
+    moreRules_one: '{{count}} more — view all rules',
+    moreRules_other: '{{count}} more — view all rules',
+    defaultsTitle: 'Default forwarding projection',
+    defaultCompletion: 'Completion default',
+    defaultReasoning: 'Thinking default',
+    defaultBackground: 'Long-context default',
+    defaultsEmpty: 'No default forwarding configured; unmatched requests match a provider directly by model name.',
+    globalFallback: 'Global fallback',
+    globalFallbackNote: 'Enabled; at request time the backend picks a configured provider (protocol-native first). Use the simulator result for the exact target.',
+    emptyTitle: 'No route rules',
+    emptyDescription: 'This endpoint has no model routes: requests use the endpoint default forwarding or match a provider directly by model name.',
+    emptyAction: 'Add route rules'
   },
   endpointConfig: {
     title: 'Endpoint config'
@@ -41,7 +66,11 @@ export default {
     longContextDetail: 'Estimated ~{{estimate}} tokens, over threshold {{threshold}}',
     reasonFallback: 'No rule matched · global fallback',
     fallbackHint: 'No rule matched this model; it will use the global fallback.',
-    unsavedNotice: 'Results use the saved config; your unsaved route edits are not simulated yet.'
+    unsavedNotice: 'Results use the saved config; your unsaved route edits are not simulated yet.',
+    readonlyNote: 'Simulation only evaluates routing; no upstream API is called.',
+    protocolModeDirect: 'Same-family native',
+    protocolModeConvert: 'Cross-protocol conversion',
+    protocolDerived: 'Derived from saved provider config'
   },
   defaults: {
     title: 'Default forwarding',
