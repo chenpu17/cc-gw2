@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { PageToolbar } from '@/components/PageToolbar'
 import { PageState } from '@/components/PageState'
 import { Button } from '@/components/ui/button'
+import { Disclosure } from '@/components/ui/disclosure'
 import {
   Select,
   SelectContent,
@@ -20,6 +21,7 @@ import {
   InfraDisclosure,
   InsightsGrid,
   PerformanceDisclosure,
+  ProviderObservations,
   RecentRequestsTable,
   SetupProgressStrip,
   StatusBand,
@@ -36,6 +38,10 @@ export default function DashboardPage() {
 
   const dbSizeDisplay = state.dbInfo ? formatBytes(state.dbInfo.totalBytes ?? state.dbInfo.sizeBytes) : '-'
   const memoryDisplay = formatBytes(state.dbInfo?.memoryRssBytes)
+  // Onboarding can stay incomplete (e.g. no API key yet) long after real traffic
+  // exists — collapse the full guide then so it no longer owns the first screen.
+  const hasTraffic =
+    (state.overview?.today.requests ?? 0) > 0 || (state.overview?.totals.requests ?? 0) > 0
 
   return (
     <div className="flex flex-col gap-6">
@@ -90,33 +96,91 @@ export default function DashboardPage() {
             </div>
           ) : null}
 
-          {/* Cold-start guide: visible until provider + route + API key + first request are all done */}
+          {/* Cold-start guide: visible until provider + route + API key + first
+              request are all done. Once real traffic exists the full guide
+              collapses (default closed) and the progress strip stays slim. */}
           {!state.setupComplete ? (
-            <DashboardGettingStarted
-              endpointCount={state.customEndpoints.length}
-              providerCount={state.status?.providers ?? 0}
-            />
+            <div className="space-y-3">
+              {hasTraffic ? (
+                <Disclosure
+                  variant="card"
+                  summaryClassName="px-4 py-3"
+                  contentClassName="border-t border-border px-4 py-4"
+                  summary={
+                    <span className="text-sm font-medium text-foreground">
+                      {t('dashboard.guide.collapsedSummary')}
+                    </span>
+                  }
+                  badge={
+                    <span className="text-xs tabular-nums text-muted-foreground">
+                      {t('dashboard.setupProgress.label', {
+                        done: state.setupDoneCount,
+                        total: SETUP_TOTAL_STEPS
+                      })}
+                    </span>
+                  }
+                >
+                  <DashboardGettingStarted
+                    endpointCount={state.customEndpoints.length}
+                    providerCount={state.status?.providers ?? 0}
+                    embedded
+                  />
+                </Disclosure>
+              ) : (
+                <DashboardGettingStarted
+                  endpointCount={state.customEndpoints.length}
+                  providerCount={state.status?.providers ?? 0}
+                />
+              )}
+              <SetupProgressStrip doneCount={state.setupDoneCount} total={SETUP_TOTAL_STEPS} />
+            </div>
           ) : null}
 
-          {/* Layer 1 — live status */}
-          <StatusBand status={state.status} recentThroughput={state.recentThroughput} />
+          {/* 1 — today's KPIs (cost first), explicitly scoped to "today" so it
+              is never confused with the 14-day trend below. */}
+          <section className="space-y-3" aria-labelledby="dashboard-today-heading">
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+              <h2 id="dashboard-today-heading" className="text-sm font-semibold text-foreground">
+                {t('dashboard.sections.today')}
+              </h2>
+              <span className="text-xs text-muted-foreground">{t('dashboard.sections.todayDesc')}</span>
+            </div>
+            <TodaySummaryBand overview={state.overview} endpointFilter={state.endpointFilter} />
+          </section>
 
-          <TodaySummaryBand overview={state.overview} endpointFilter={state.endpointFilter} />
+          {/* 2 — attention slot sits right below the KPIs so anomalies are
+              visible before any charts. */}
+          {state.attentionEvents.length > 0 ? (
+            <AttentionFeed connected={state.liveConnected} failed={state.liveFailed} events={state.attentionEvents} />
+          ) : (
+            <AttentionAllClear connected={state.liveConnected} failed={state.liveFailed} />
+          )}
 
-          <ClientActivityBand status={state.status} entries={state.clientActivity} />
-
-          {!state.setupComplete ? (
-            <SetupProgressStrip doneCount={state.setupDoneCount} total={SETUP_TOTAL_STEPS} />
-          ) : null}
-
-          {/* Layer 2 — trends & details */}
+          {/* 3 — 14-day trend (defaults to tokens mode) */}
           <TrendChart
             empty={!state.daily.length}
             loading={state.summaryPending}
             option={state.trendOption}
             mode={state.trendMode}
             onModeChange={state.setTrendMode}
+            tokensTotal={state.trendTokensTotal}
           />
+
+          {/* 4 — recent upstream observations (request samples, not health) */}
+          <ProviderObservations records={state.recentLogs} />
+
+          {/* 5 — live status */}
+          <StatusBand status={state.status} recentThroughput={state.recentThroughput} />
+
+          {/* 6 — latest requests */}
+          <RecentRequestsTable
+            records={state.recentLogs}
+            loading={state.summaryPending}
+            endpointFilter={state.endpointFilter}
+          />
+
+          {/* 7 — the rest: analysis & infrastructure */}
+          <ClientActivityBand status={state.status} entries={state.clientActivity} />
 
           <InsightsGrid daily={state.daily} models={state.models} />
 
@@ -144,21 +208,6 @@ export default function DashboardPage() {
             memoryDisplay={memoryDisplay}
             status={state.status}
           />
-
-          <RecentRequestsTable
-            records={state.recentLogs}
-            loading={state.summaryPending}
-            endpointFilter={state.endpointFilter}
-          />
-
-          {/* Layer 3 — the attention slot always settles at the bottom, in both
-              states: an expanded feed here cannot push the overview KPIs and
-              trends below the fold. */}
-          {state.attentionEvents.length > 0 ? (
-            <AttentionFeed connected={state.liveConnected} failed={state.liveFailed} events={state.attentionEvents} />
-          ) : (
-            <AttentionAllClear connected={state.liveConnected} failed={state.liveFailed} />
-          )}
         </>
       )}
     </div>

@@ -203,5 +203,10 @@ test('upstream without usage records null tokens and renders hint', async ({ pag
   // UI：logs 页该行的 tokens 单元格渲染「上游未返回 usage」
   await page.goto(`${baseUrl}/ui/logs`)
   await expect(page.getByRole('heading', { name: '请求日志', level: 1 })).toBeVisible()
+  // Tokens 不是关键列默认值，先通过列设置打开
+  await page.getByRole('button', { name: '列设置' }).click()
+  await page.getByRole('dialog').filter({ hasText: '列设置' }).first()
+    .getByRole('checkbox', { name: 'Tokens' }).click()
+  await page.keyboard.press('Escape')
   await expect(page.getByText('上游未返回 usage').first()).toBeVisible()
 })

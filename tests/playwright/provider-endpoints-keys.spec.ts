@@ -49,11 +49,26 @@ test('preset template create fills the detail panel and config', async ({ page, 
   const createDialog = page.getByRole('dialog', { name: '新增提供商' })
   await expect(createDialog).toBeVisible()
 
-  // 预设目录来自 GET /api/provider-presets（Rust 单源 8 条）
+  // 预设目录来自 GET /api/provider-presets（Rust 单源 9 条）
   const presetsResponse = await request.get(`${baseUrl}/api/provider-presets`)
   expect(presetsResponse.status()).toBe(200)
   const { presets } = await presetsResponse.json()
-  expect(presets.length).toBe(8)
+  expect(presets.length).toBe(9)
+  expect(presets).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        id: 'openai',
+        type: 'openai-responses',
+        baseUrl: 'https://api.openai.com/v1',
+        endpoints: [
+          expect.objectContaining({
+            protocol: 'openai',
+            baseUrl: 'https://api.openai.com/v1'
+          })
+        ]
+      })
+    ])
+  )
 
   // DeepSeek 预设：类型/Base URL/余额适配器一并预填（手动配置组只有协议
   // 模板，厂商类型只存在于预设目录）

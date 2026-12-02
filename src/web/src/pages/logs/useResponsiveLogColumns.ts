@@ -3,16 +3,20 @@ import { useTranslation } from 'react-i18next'
 import { type LogColumnId } from './shared'
 
 /**
- * Low-priority columns give way first as the table container narrows. Core
- * metric columns (tokens / cost / duration / status / endpoint / provider)
- * and the two sticky columns are never auto-hidden.
+ * Secondary columns give way first as the table container narrows. The Stage A
+ * default key columns (client / routedModel / cost / duration / status) are
+ * what the compact logs view is for, so they never auto-hide — at medium
+ * widths the compact table already fits, and hiding the identity columns there
+ * contradicted the "who called, routed where" first glance. Genuine overflow
+ * beyond the remaining columns falls back to the scroll hint.
  */
 export const LOG_COLUMN_AUTO_HIDE_PRIORITY: LogColumnId[] = [
   'error',
-  'client',
   'apiKey',
   'requestedModel',
-  'routedModel'
+  'endpoint',
+  'provider',
+  'tokens'
 ]
 
 /**

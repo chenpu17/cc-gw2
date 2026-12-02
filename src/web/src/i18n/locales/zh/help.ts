@@ -48,6 +48,7 @@ export default {
       items: [
         '🎯 **设置环境变量**（推荐方式）：\n```bash\nexport ANTHROPIC_BASE_URL=http://127.0.0.1:4100/anthropic\nexport ANTHROPIC_API_KEY=sk-ant-oat01-8HEmUDacamV1...\n```\n写入 `~/.bashrc` 或 `~/.zshrc` 后执行 `source ~/.bashrc` / `source ~/.zshrc` 让变量生效。Claude Code 启动时会自动读取这两个变量并指向 cc-gw。',
         '💡 **API Key 怎么填**：如果在 cc-gw 里启用了 API Key 限制，使用你在"API 密钥"页面创建的密钥；如未启用（保留默认通配符密钥），可以填任意非空字符串，仅用于占位。',
+        '🌉 **使用 OpenAI 官方 API Key**：在"提供商"页用"OpenAI 官方"预设创建提供商（`openai-responses`、`https://api.openai.com/v1`），填入普通 API Key 即可，不需要 Codex OAuth。然后在"路由"页添加映射，例如把 Claude Code 请求的 `claude-sonnet-4-5` 映射到 `openai:gpt-5.2`。Claude Code 仍使用上面的 `/anthropic` 入口与网关 Key；网关会转换为 Responses API，并在多轮工具调用间延续推理状态。',
         '✅ **快速验证**：\n```bash\nclaude "你好，请简短回应"\n```\n输出正常即代表配置成功，可在"请求日志"页看到对应记录；如果想观察完整的 Agent ↔ LLM ↔ Tools 交互时序，进入"性能分析"开启录制后再发起请求。'
       ]
     },

@@ -62,9 +62,28 @@ test('logs web ui supports filters, columns, detail modal and export', async ({ 
   await expect(page.getByTestId('logs-filters-card')).toHaveCSS('position', 'static')
   await expect(page.getByRole('button', { name: '列设置' })).toBeVisible()
 
+  // 默认关键列：客户端 / 路由模型 / 耗时 / 状态 / 成本；时间列始终显示
+  for (const label of ['客户端', '路由模型', '耗时', '状态', '成本']) {
+    await expect(page.locator('thead').getByText(label).first()).toBeVisible()
+  }
+  await expect(page.locator('thead').getByText('时间').first()).toBeVisible()
+  await expect(page.locator('thead').getByText('Tokens')).toHaveCount(0)
+  // 次级列默认关闭：密集表格先给「谁调用、路由到哪、结果如何」
+  for (const label of ['端点', '提供商', '密钥', '请求模型', '错误信息']) {
+    await expect(page.locator('thead').getByText(label)).toHaveCount(0)
+  }
+  // 紧凑筛选条：状态与客户端选择器始终可用
+  await expect(page.getByRole('combobox', { name: '状态' })).toBeVisible()
+  await expect(page.getByRole('combobox', { name: '客户端' })).toBeVisible()
+
   await page.getByRole('button', { name: '列设置' }).click()
   await expect(page.locator('label').filter({ hasText: 'Tokens' })).toBeVisible()
   await expect(page.locator('label').filter({ hasText: '耗时' })).toBeVisible()
+  // Tokens 不在关键列默认值中：先打开、再关闭，验证列开关双向生效
+  await page.locator('label').filter({ hasText: 'Tokens' }).click()
+  await page.keyboard.press('Escape')
+  await expect(page.locator('thead').getByText('Tokens')).toBeVisible()
+  await page.getByRole('button', { name: '列设置' }).click()
   await page.locator('label').filter({ hasText: 'Tokens' }).click()
   await page.keyboard.press('Escape')
   await expect(page.locator('thead').getByText('Tokens')).not.toBeVisible()
@@ -72,12 +91,23 @@ test('logs web ui supports filters, columns, detail modal and export', async ({ 
   // v0.16 成本列：列偏好 v3 迁移后默认可见
   await expect(page.locator('thead').getByText('成本')).toBeVisible()
 
-  // 筛选面板默认展开，无需手动展开
+  // 快捷视图始终可见；模型筛选在「更多筛选」里，默认收起
   await page.getByRole('button', { name: '仅看失败' }).click()
   await expect(page.getByText('状态: 失败')).toBeVisible()
   await page.getByRole('button', { name: '全部流量' }).click()
+  await page.getByRole('button', { name: '更多筛选' }).click()
+  // The filter is only proven by the list request carrying `model=` — the seed
+  // data already contains "stub-model" in rows, so a text assertion alone would
+  // pass even if the filter never applied.
+  const modelFiltered = page.waitForRequest((request) => {
+    const url = new URL(request.url())
+    return request.method() === 'GET'
+      && url.pathname.endsWith('/api/logs')
+      && url.searchParams.get('model') === 'stub-model'
+  })
   await page.getByPlaceholder('如 deepseek-chat').fill('stub-model')
-  await expect(page.getByText('stub-model').first()).toBeVisible()
+  await modelFiltered
+  await expect(page.getByText('模型 ID: stub-model')).toBeVisible()
 
   await page.getByRole('combobox').last().click()
   await page.getByRole('option', { name: '50' }).click()
@@ -131,6 +161,127 @@ test('logs deep links seed status and client filters then clear the query string
   await page.reload()
   await expect(page.getByText('状态: 失败')).toBeVisible()
   await expect(page.getByText('客户端: Anthropic 兼容客户端')).toBeVisible()
+})
+
+test('logs compact search sends q, shows a chip, and clears from a deep link seed', async ({ page, request }) => {
+  const baseUrl = harness.baseUrl()
+  const valid = await request.post(`${baseUrl}/v1/messages`, {
+    data: messagePayload,
+    headers: { 'content-type': 'application/json' }
+  })
+  expect(valid.status()).toBe(200)
+  await pollForAnyLog(request, baseUrl)
+
+  // 深链播种 q，随后地址栏参数被清理（与其它筛选深链一致）
+  await page.goto(`${baseUrl}/ui/logs?q=no-such-log-entry`)
+  await expect(page.getByRole('heading', { name: '请求日志', level: 1 })).toBeVisible()
+  await expect(page.getByTestId('logs-search-input')).toHaveValue('no-such-log-entry')
+  await expect(page.getByText('搜索: no-such-log-entry')).toBeVisible()
+  await expect(page).toHaveURL(/\/ui\/logs$/)
+
+  // 输入触发带 q 的列表请求；清空 chip 后恢复完整列表
+  const searchResponse = page.waitForResponse((response) => {
+    const url = new URL(response.url())
+    return response.request().method() === 'GET'
+      && url.pathname.endsWith('/logs')
+      && url.searchParams.get('q') === 'still-no-such-entry'
+  })
+  await page.getByTestId('logs-search-input').fill('still-no-such-entry')
+  await searchResponse
+  await expect(page.getByText('搜索: still-no-such-entry')).toBeVisible()
+  // 桌面表格与窄屏卡片列表都挂载了空态，只断言可见的那一份。
+  await expect(page.getByText('当前筛选条件下没有匹配记录').filter({ visible: true })).toBeVisible()
+
+  await page.getByText('搜索: still-no-such-entry').click()
+  await expect(page.getByTestId('logs-search-input')).toHaveValue('')
+  await expect(page.locator('tbody tr[data-log-id]').first()).toBeVisible()
+
+  // 紧凑时间预设：写入 from/to 并生成日期 chip；「自定义」展开高级日期输入
+  const now = new Date()
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime()
+  const startOfWeekWindow = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6).getTime()
+  const expectRangeRequest = (from: number, to: number) =>
+    page.waitForRequest((request) => {
+      const url = new URL(request.url())
+      return request.method() === 'GET'
+        && url.pathname.endsWith('/api/logs')
+        && Number(url.searchParams.get('from')) === from
+        && Number(url.searchParams.get('to')) === to
+    })
+
+  const timePreset = page.getByRole('combobox', { name: '时间范围' })
+  const todayFiltered = expectRangeRequest(startOfToday, endOfToday)
+  await timePreset.click()
+  await page.getByRole('option', { name: '今天', exact: true }).click()
+  await todayFiltered
+  await expect(page.getByText(/^起始日期: \d{4}-\d{2}-\d{2}$/)).toBeVisible()
+  await expect(page.getByText(/^结束日期: \d{4}-\d{2}-\d{2}$/)).toBeVisible()
+
+  // 近 7 天 = 6 天前 00:00 至今天 23:59:59.999
+  const weekFiltered = expectRangeRequest(startOfWeekWindow, endOfToday)
+  await timePreset.click()
+  await page.getByRole('option', { name: '近 7 天' }).click()
+  await weekFiltered
+
+  await timePreset.click()
+  await page.getByRole('option', { name: '自定义' }).click()
+  const fromDateInput = page.getByLabel('起始日期')
+  await expect(fromDateInput).toBeVisible()
+  await expect(fromDateInput).toBeFocused()
+})
+
+test('logs last-24h preset re-anchors a stale persisted window on load', async ({ page }) => {
+  const baseUrl = harness.baseUrl()
+  // Simulate a tab that selected "last 24 hours" days ago: the persisted date
+  // scope is an absolute timestamp, so a naive reload would keep showing the
+  // old window while the selector still claims "last 24 hours".
+  const staleFrom = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString()
+  await page.addInitScript((value) => {
+    window.localStorage.setItem('cc-gw.logs.from-date', JSON.stringify(value))
+    window.localStorage.setItem('cc-gw.logs.to-date', JSON.stringify(''))
+  }, staleFrom)
+
+  // The first request may still carry the stale scope (the roll effect runs
+  // after mount); wait for the re-anchored one.
+  const reanchored = page.waitForRequest((request) => {
+    const url = new URL(request.url())
+    if (request.method() !== 'GET' || !url.pathname.endsWith('/api/logs')) return false
+    const from = Number(url.searchParams.get('from'))
+    if (!Number.isFinite(from) || from <= 0) return false
+    const ageHours = (Date.now() - from) / 3_600_000
+    return ageHours > 23.5 && ageHours < 24.5
+  })
+
+  await page.goto(`${baseUrl}/ui/logs`)
+  await expect(page.getByRole('heading', { name: '请求日志', level: 1 })).toBeVisible()
+  await expect(page.getByRole('combobox', { name: '时间范围' })).toContainText('近 24 小时')
+  await reanchored
+})
+
+test('logs keeps an explicit all-columns selection after a reload', async ({ page }) => {
+  const baseUrl = harness.baseUrl()
+  await page.goto(`${baseUrl}/ui/logs`)
+  await expect(page.getByRole('heading', { name: '请求日志', level: 1 })).toBeVisible()
+
+  // Turn on every secondary column: the stored value is then byte-identical to
+  // the pre-redesign "all columns" default. The one-shot default migration must
+  // not mistake this deliberate choice for the untouched old default.
+  await page.getByRole('button', { name: '列设置' }).click()
+  const columnPanel = page.getByRole('dialog').filter({ hasText: '列设置' }).first()
+  for (const label of ['端点', '提供商', '请求模型', '密钥', 'Tokens', '错误信息']) {
+    await columnPanel.getByRole('checkbox', { name: label }).click()
+  }
+  await page.keyboard.press('Escape')
+  for (const label of ['端点', '提供商', '请求模型', '密钥', 'Tokens', '错误信息']) {
+    await expect(page.locator('th').filter({ hasText: label }).first()).toBeVisible()
+  }
+
+  await page.reload()
+  await expect(page.getByRole('heading', { name: '请求日志', level: 1 })).toBeVisible()
+  for (const label of ['端点', '提供商', '客户端', '请求模型', '路由模型', '密钥', 'Tokens', '成本', '耗时', '状态', '错误信息']) {
+    await expect(page.locator('th').filter({ hasText: label }).first()).toBeVisible()
+  }
 })
 
 test('payload copy falls back to execCommand inside the detail dialog', async ({ page, request }) => {
@@ -229,14 +380,16 @@ test('logs table controls respect column toggles, pagination, and export payload
 
   await page.getByRole('button', { name: '列设置' }).click()
   const columnPanel = page.getByRole('dialog').filter({ hasText: '列设置' }).first()
+  // 关键列默认不含 Tokens：打开后应出现，再重置回关键列默认值
+  await expect(page.locator('th').filter({ hasText: 'Tokens' }).first()).toHaveCount(0)
   await columnPanel.getByRole('checkbox', { name: 'Tokens' }).click()
   await page.keyboard.press('Escape')
-  await expect(page.locator('th').filter({ hasText: 'Tokens' }).first()).toHaveCount(0)
+  await expect(page.locator('th').filter({ hasText: 'Tokens' }).first()).toBeVisible()
 
   await page.getByRole('button', { name: '列设置' }).click()
   await columnPanel.getByRole('button', { name: '重置' }).click()
   await page.keyboard.press('Escape')
-  await expect(page.locator('th').filter({ hasText: 'Tokens' }).first()).toBeVisible()
+  await expect(page.locator('th').filter({ hasText: 'Tokens' }).first()).toHaveCount(0)
 
   // 「客户端」列：默认可见（识别出的 client_kind，无则 '—'），可隐藏
   await expect(page.locator('th').filter({ hasText: '客户端' }).first()).toBeVisible()
@@ -249,12 +402,13 @@ test('logs table controls respect column toggles, pagination, and export payload
     const url = new URL(response.url())
     return response.request().method() === 'GET' && url.pathname.endsWith('/logs') && url.searchParams.get('limit') === '50'
   })
-  // 筛选默认展开后第一个 combobox 是 provider 筛选，每页条数选择器在最后
+  // 紧凑筛选栏有时间/状态/客户端三个 combobox，每页条数选择器在最后
   const perPageCombobox = page.getByRole('combobox').last()
   await perPageCombobox.click()
   await page.getByRole('option', { name: '50' }).click()
   await paginationResponse
 
+  await page.getByRole('button', { name: '更多筛选' }).click()
   await page.getByPlaceholder('如 deepseek-chat').fill('stub-model')
   const exportResponse = page.waitForResponse((response) => response.url().endsWith('/logs/export') && response.request().method() === 'POST')
   await page.getByRole('button', { name: /导出(?: ZIP)? 日志/ }).click()
@@ -275,25 +429,38 @@ test('logs table auto-hides low-priority columns as the content area narrows', a
   // Load directly at the canonical 1440 desktop with real rows: the loading
   // skeleton is wider than the populated table, so judging overflow against it
   // used to hide a column that the loaded data does not need. Wait for data
-  // rows, then require every column and no auto-hide badge.
+  // rows, then require the auto-hide candidate columns and no auto-hide badge.
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto(`${baseUrl}/ui/logs`)
   await expect(page.getByRole('heading', { name: '请求日志', level: 1 })).toBeVisible()
   await expect(page.locator('tbody tr[data-log-id]').first()).toBeVisible()
+
+  // 默认关键列（客户端/路由模型/成本/耗时/状态）不参与自动隐藏；先把
+  // 错误/密钥/请求模型/Tokens 这些次级列打开，凑齐 9 个数据列。
+  await page.getByRole('button', { name: '列设置' }).click()
+  const columnPanel = page.getByRole('dialog').filter({ hasText: '列设置' }).first()
+  for (const label of ['错误信息', '密钥', '请求模型', 'Tokens']) {
+    await columnPanel.getByRole('checkbox', { name: label }).click()
+  }
+  await page.keyboard.press('Escape')
+  await expect(page.locator('th').filter({ hasText: '错误信息' }).first()).toBeVisible()
+
   await expect(page.getByText(/窄屏已隐藏 \d+ 列/)).toHaveCount(0)
-  for (const label of ['错误信息', '客户端', '密钥', '请求模型', '路由模型']) {
+  for (const label of ['错误信息', '客户端', '密钥', '请求模型', '路由模型', 'Tokens', '成本', '耗时', '状态']) {
     await expect(page.locator('th').filter({ hasText: label }).first()).toBeVisible()
   }
 
-  // 1000px viewport → content column ≈910px, below the 920px step.
+  // 1000px viewport → content column ≈910px, below the 920px step. Only the
+  // secondary columns drop; the default key columns stay so the compact view
+  // still answers "who called / routed where".
   await page.setViewportSize({ width: 1000, height: 900 })
   await expect(page.getByRole('heading', { name: '请求日志', level: 1 })).toBeVisible()
 
   await expect(page.getByText(/窄屏已隐藏 \d+ 列/)).toBeVisible()
-  for (const label of ['错误信息', '客户端', '密钥', '请求模型', '路由模型']) {
+  for (const label of ['错误信息', '密钥', '请求模型', 'Tokens']) {
     await expect(page.locator('th').filter({ hasText: label }).first()).toHaveCount(0)
   }
-  for (const label of ['Tokens', '成本', '耗时', '状态']) {
+  for (const label of ['客户端', '路由模型', '成本', '耗时', '状态']) {
     await expect(page.locator('th').filter({ hasText: label }).first()).toBeVisible()
   }
 
@@ -303,10 +470,10 @@ test('logs table auto-hides low-priority columns as the content area narrows', a
   expect(firstRowCells).toBe(headerCells)
 
   // Just above the md breakpoint the sidebar is collapsed and the desktop
-  // table is still rendered (~770px container). It must keep hiding columns
-  // instead of treating that container width as "mobile".
+  // table is still rendered (~770px container). It must keep hiding the
+  // secondary columns instead of treating that container width as "mobile".
   await page.setViewportSize({ width: 860, height: 900 })
-  await expect(page.getByText(/窄屏已隐藏 5 列/)).toBeVisible()
+  await expect(page.getByText(/窄屏已隐藏 4 列/)).toBeVisible()
 
   // Widening restores the full set (canonical 1440 desktop) and the table fits
   // the content column without horizontal scrolling.
@@ -323,9 +490,9 @@ test('logs table auto-hides low-priority columns as the content area narrows', a
   expect(zhWidths!.scroll).toBeLessThanOrEqual(zhWidths!.client + 1)
 
   // English headers/values are wider than Chinese. A direct en load at 1440
-  // must still fit all 13 columns (the loading skeleton must not have hidden
-  // any), then 1400 falls into the first hide step: exactly one column drops
-  // and the singular plural form is used.
+  // must still fit all 11 enabled columns (the loading skeleton must not have
+  // hidden any), then 1400 falls into the first hide step: exactly one column
+  // drops and the singular plural form is used.
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.evaluate(() => window.localStorage.setItem('cc-gw-language', 'en'))
   await page.reload()

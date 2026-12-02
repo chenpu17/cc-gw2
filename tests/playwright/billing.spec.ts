@@ -170,6 +170,9 @@ test('billing override prices flow into logs, stats and dashboard', async ({ pag
   await expect(usageRow.getByTestId('dashboard-usage-cost')).not.toContainText('*')
 
   const trendMode = page.getByRole('group', { name: '趋势模式' })
+  // Tokens is the default trend now; traffic and cost stay switchable.
+  await expect(trendMode.getByRole('button', { name: 'Tokens' })).toHaveAttribute('aria-pressed', 'true')
+  await trendMode.getByRole('button', { name: '流量' }).click()
   await expect(trendMode.getByRole('button', { name: '流量' })).toHaveAttribute('aria-pressed', 'true')
   await trendMode.getByRole('button', { name: '成本' }).click()
   await expect(trendMode.getByRole('button', { name: '成本' })).toHaveAttribute('aria-pressed', 'true')

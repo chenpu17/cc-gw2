@@ -72,7 +72,15 @@ export interface ProviderConfig {
   rpmMaxWaitSeconds?: number
   models?: ProviderModelConfig[]
   extraHeaders?: Record<string, string>
-  type?: 'openai' | 'deepseek' | 'kimi' | 'anthropic' | 'huawei' | 'custom' | 'aggregate'
+  type?:
+    | 'openai'
+    | 'openai-responses'
+    | 'deepseek'
+    | 'kimi'
+    | 'anthropic'
+    | 'huawei'
+    | 'custom'
+    | 'aggregate'
   /** Additional protocol surfaces sharing the provider's key set. */
   endpoints?: ProviderEndpointConfig[]
   /** Named keys; the active one overrides `apiKey` at request time. */
@@ -85,7 +93,7 @@ export interface ProviderPreset {
   id: string
   label: string
   description: string
-  type: 'anthropic' | 'openai'
+  type: 'anthropic' | 'openai' | 'openai-responses'
   baseUrl: string
   /** Extra protocol surfaces the vendor also serves; land in the created
    * provider's `endpoints[]` so it speaks both protocols natively. */

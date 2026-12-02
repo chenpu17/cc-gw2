@@ -20,7 +20,8 @@ import {
   LIVE_REFRESH_MS,
   TREND_REFRESH_MS,
   type DailyMetric,
-  type ModelUsageMetric
+  type ModelUsageMetric,
+  type TrendMode
 } from './types'
 
 export const SETUP_TOTAL_STEPS = 4
@@ -206,9 +207,11 @@ export function useDashboardPageState() {
   const bootstrapError = summaryQuery.data ? null : summaryQuery.error?.message ?? null
   const refreshError = summaryQuery.data ? summaryQuery.error?.message ?? null : null
 
-  const [trendMode, setTrendMode] = usePersistentState<'traffic' | 'cost'>(
+  // 默认落在 tokens 模式：首屏更关心近 14 天输入/输出规模，流量与成本作为
+  // 次要模式切换。旧存储值（traffic/cost）依然有效。
+  const [trendMode, setTrendMode] = usePersistentState<TrendMode>(
     storageKeys.dashboard.trendMode,
-    'traffic'
+    'tokens'
   )
   const trafficTrendOption = useMemo<EChartOption>(() => {
     const requestLabel = t('dashboard.charts.barRequests')
@@ -320,7 +323,69 @@ export function useDashboardPageState() {
     }
   }, [daily, chart, t])
 
-  const trendOption = trendMode === 'cost' ? costTrendOption : trafficTrendOption
+  // Tokens 模式：输入/输出两条折线共用 Tokens 单位，直接复用 daily 聚合。
+  const tokensTrendOption = useMemo<EChartOption>(() => {
+    const inputLabel = t('dashboard.charts.lineInput')
+    const outputLabel = t('dashboard.charts.lineOutput')
+    const tokensLabel = t('dashboard.charts.axisTokens')
+
+    return {
+      ...chart.base,
+      color: chart.palette,
+      tooltip: { trigger: 'axis', ...chart.base.tooltip },
+      legend: { data: [inputLabel, outputLabel], ...chart.base.legend },
+      grid: chart.base.grid,
+      xAxis: {
+        type: 'category',
+        data: daily.map((item) => item.date.slice(5)),
+        axisLabel: { color: chart.axis },
+        axisLine: { lineStyle: { color: chart.splitLine } }
+      },
+      yAxis: {
+        type: 'value',
+        name: tokensLabel,
+        nameTextStyle: { color: chart.axis },
+        axisLabel: { color: chart.axis },
+        splitLine: { lineStyle: { color: chart.splitLine } }
+      },
+      series: [
+        {
+          name: inputLabel,
+          type: 'line',
+          smooth: true,
+          // A single day has no segment to draw; keep its symbol so the
+          // default tokens view never looks empty on a fresh install.
+          showSymbol: daily.length <= 1,
+          data: daily.map((item) => item.inputTokens),
+          itemStyle: { color: chart.palette[1] },
+          lineStyle: { width: 2 }
+        },
+        {
+          name: outputLabel,
+          type: 'line',
+          smooth: true,
+          showSymbol: daily.length <= 1,
+          data: daily.map((item) => item.outputTokens),
+          itemStyle: { color: chart.palette[2] },
+          lineStyle: { width: 2 }
+        }
+      ]
+    }
+  }, [daily, chart, t])
+
+  const trendOption = trendMode === 'cost'
+    ? costTrendOption
+    : trendMode === 'tokens'
+      ? tokensTrendOption
+      : trafficTrendOption
+
+  const trendTokensTotal = useMemo(
+    () => ({
+      input: daily.reduce((sum, item) => sum + item.inputTokens, 0),
+      output: daily.reduce((sum, item) => sum + item.outputTokens, 0)
+    }),
+    [daily]
+  )
 
   const buildModelBarOption = useCallback(
     (
@@ -462,6 +527,7 @@ export function useDashboardPageState() {
     trendMode,
     setTrendMode,
     trendOption,
+    trendTokensTotal,
     ttftOption,
     tpotOption,
     usageDimension,

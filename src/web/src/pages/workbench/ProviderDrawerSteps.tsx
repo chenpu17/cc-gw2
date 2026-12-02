@@ -240,6 +240,9 @@ export const PROVIDER_TYPE_PRESETS: Record<Exclude<ProviderConfig['type'], undef
   openai: {
     baseUrl: 'https://api.openai.com/v1'
   },
+  'openai-responses': {
+    baseUrl: 'https://api.openai.com/v1'
+  },
   deepseek: {
     baseUrl: 'https://api.deepseek.com/v1'
   },
@@ -267,6 +270,7 @@ export const PROVIDER_ENDPOINT_PROTOCOL_OPTIONS: Array<{
 
 export const PROVIDER_TYPE_OPTIONS: Array<{ value: ProviderConfig['type']; label: string }> = [
   { value: 'openai', label: 'OpenAI' },
+  { value: 'openai-responses', label: 'OpenAI (Responses)' },
   { value: 'deepseek', label: 'DeepSeek' },
   { value: 'huawei', label: 'Huawei Cloud' },
   { value: 'kimi', label: 'Kimi' },
@@ -280,6 +284,10 @@ export const PROVIDER_TYPE_OPTIONS: Array<{ value: ProviderConfig['type']; label
  * an extra active chip so it stays visible and preserved. */
 const TYPE_CHIP_OPTIONS: Array<{ value: NonNullable<ProviderConfig['type']>; labelKey: string }> = [
   { value: 'openai', labelKey: 'providers.presets.manualOpenAiCompatible' },
+  {
+    value: 'openai-responses',
+    labelKey: 'providers.presets.manualOpenAiResponsesCompatible'
+  },
   { value: 'anthropic', labelKey: 'providers.presets.manualAnthropicCompatible' },
   { value: 'aggregate', labelKey: 'providers.aggregate.typeLabel' }
 ]

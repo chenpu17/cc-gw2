@@ -173,6 +173,11 @@ test('api key web ui covers create, reveal, restrict, toggle, analytics, and del
 
   await page.goto(`${baseUrl}/ui/logs`)
   await expect(page.getByRole('heading', { name: '请求日志', level: 1 })).toBeVisible()
+  // 密钥列不在关键列默认值中，打开后才能看到历史日志里的密钥名
+  await page.getByRole('button', { name: '列设置' }).click()
+  await page.getByRole('dialog').filter({ hasText: '列设置' }).first()
+    .getByRole('checkbox', { name: '密钥' }).click()
+  await page.keyboard.press('Escape')
   await expect(page.getByText('Playwright Test Key')).toBeVisible()
 })
 

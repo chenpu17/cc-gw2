@@ -1,12 +1,18 @@
 export default {
   title: 'Request Logs',
-  description: 'Inspect recent traffic with provider/model/status filters and date range.',
+  description: 'Search and filter recent traffic by provider, model, session, status, and date.',
   filtersTitle: 'Filters',
   filtersDescription: 'Combine conditions to zero in on the requests you care about.',
   summary: {
     total: 'Total records: {{value}}'
   },
   filters: {
+    search: 'Search',
+    searchPlaceholder: 'Search provider / model / session / error',
+    clearSearch: 'Clear search',
+    more: 'More filters',
+    less: 'Fewer filters',
+    timePreset: 'Time range',
     provider: 'Provider',
     providerAll: 'All providers',
     endpoint: 'Endpoint',
@@ -45,6 +51,13 @@ export default {
     today: 'Today',
     anthropic: 'Anthropic',
     openai: 'OpenAI'
+  },
+  timePresets: {
+    all: 'All time',
+    today: 'Today',
+    last24h: 'Last 24 hours',
+    last7d: 'Last 7 days',
+    custom: 'Custom'
   },
   table: {
     loading: 'Loading logs...',

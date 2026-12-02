@@ -37,7 +37,8 @@ import {
   type ModelUsageMetric,
   type OverviewStats,
   type RecentThroughput,
-  type ServiceStatus
+  type ServiceStatus,
+  type TrendMode
 } from './types'
 
 export function DashboardLoading() {
@@ -96,7 +97,7 @@ export function StatusBand({
         </span>
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
         <MetricCard
           size="md"
           label={t('dashboard.labels.activeRequests')}
@@ -130,12 +131,7 @@ export function StatusBand({
           label={t('dashboard.labels.uniqueClientAddressesLastHour')}
           value={(status?.uniqueClientAddressesLastHour ?? 0).toLocaleString()}
           rawValue={status?.uniqueClientAddressesLastHour ?? 0}
-        />
-        <MetricCard
-          size="md"
-          label={t('dashboard.labels.cpu')}
-          value={<span data-visual-volatile="true">{formatPercent(status?.cpuUsagePercent)}</span>}
-          valueTestId="dashboard-spotlight-value-cpu"
+          valueTestId="dashboard-spotlight-value-unique-clients"
         />
       </div>
     </div>
@@ -165,7 +161,8 @@ function logsLink(endpointFilter?: string, status?: 'error'): string {
   return query ? `/logs?${query}` : '/logs'
 }
 
-/** Layer 1b — today's consumption + health: requests, tokens, cache hit, cost, error rate */
+/** Today band — cost-first order: cost, success rate, input/output tokens,
+ *  cache hit ratio, requests (context only). */
 export function TodaySummaryBand({
   overview,
   endpointFilter
@@ -193,6 +190,10 @@ export function TodaySummaryBand({
     yesterday && (yesterday.requests ?? 0) > 0
       ? (yesterday.errorCount / yesterday.requests) * 100
       : undefined
+  // 成功率 = 100 - 错误率；无流量时没有可展示的分母，显示破折号而不是误导性的 0%。
+  const successRate = requests > 0 ? 100 - errorRate : undefined
+  const yesterdaySuccessRate =
+    yesterdayErrorRate !== undefined ? 100 - yesterdayErrorRate : undefined
   const hitBase = cacheRead + inputTokens
   const hitRate = hitBase > 0 ? (cacheRead / hitBase) * 100 : 0
 
@@ -208,24 +209,61 @@ export function TodaySummaryBand({
     value !== undefined && Math.abs(value) >= 0.05
       ? { value, invertColor: invert, format: formatDeltaPct }
       : undefined
-  // Error rate is undefined when there's no traffic today (0/0), so a -100% chip
-  // would imply "errors eliminated" rather than "no requests" — suppress it.
-  const errorRateDelta = requests > 0 ? relDelta(errorRate, yesterdayErrorRate) : undefined
+  // Success rate is undefined when there's no traffic today, so a delta vs a
+  // missing baseline would be noise — suppress it.
+  const successRateDelta =
+    requests > 0 ? relDelta(successRate, yesterdaySuccessRate) : undefined
+  // `cost === null` means unpriced, not free: comparing it as 0 against a
+  // priced yesterday would render a misleading -100% "cost dropped" chip next
+  // to the em-dash value. Only compare when both sides have a price.
+  const costDelta =
+    today?.cost != null && yesterday?.cost != null
+      ? relDelta(today.cost, yesterday.cost)
+      : undefined
 
   return (
     <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-6" data-testid="dashboard-today-grid">
       <MetricCard
         size="md"
-        label={t('dashboard.cards.todayRequests')}
-        value={requests.toLocaleString()}
-        rawValue={requests}
-        delta={deltaChip(relDelta(requests, yesterday?.requests))}
+        label={t('dashboard.cards.todayCost')}
+        value={formatCost(today?.cost, costCurrency)}
+        delta={deltaChip(costDelta)}
         hint={
-          yesterday && yesterday.requests > 0
-            ? t('dashboard.cards.yesterdayHint', { value: yesterday.requests.toLocaleString() })
+          unpriced > 0
+            ? t('dashboard.cards.unpricedHint', { count: unpriced })
             : undefined
         }
-        valueTestId="dashboard-today-value-requests"
+        valueTestId="dashboard-today-value-cost"
+      />
+      <MetricCard
+        size="md"
+        label={t('dashboard.cards.todaySuccessRate')}
+        value={
+          successRate === undefined ? (
+            '—'
+          ) : errorRate > 0 ? (
+            <span className="text-destructive">{successRate.toFixed(1)}%</span>
+          ) : (
+            `${successRate.toFixed(1)}%`
+          )
+        }
+        // 成功率上升是好事：默认配色（正值绿、负值红）即可，无需 invertColor。
+        delta={deltaChip(successRateDelta)}
+        hint={
+          errorCount > 0 ? (
+            <span className="inline-flex flex-wrap items-center gap-1">
+              {t('dashboard.cards.errorCountHint', { value: errorCount })}
+              <Link
+                to={logsLink(endpointFilter, 'error')}
+                className="font-medium text-foreground underline decoration-muted-foreground/40 underline-offset-2 hover:decoration-foreground"
+              >
+                {t('dashboard.cards.viewErrors')}
+              </Link>
+            </span>
+          ) : undefined
+        }
+        // 沿用 error-rate 的 testid：外部 E2E 用它定位这张健康度卡。
+        valueTestId="dashboard-today-value-error-rate"
       />
       <MetricCard
         size="md"
@@ -247,50 +285,24 @@ export function TodaySummaryBand({
       />
       <MetricCard
         size="md"
-        label={t('dashboard.cards.todayCacheRead')}
-        value={cacheRead.toLocaleString()}
-        rawValue={cacheRead}
-        suffix={t('common.units.token')}
-        hint={hitBase > 0 ? t('dashboard.cards.cacheHitHint', { value: hitRate.toFixed(1) }) : undefined}
+        label={t('dashboard.cards.todayCacheHit')}
+        // 主值是命中率而非 token 数：无样本（hitBase = 0）时按未知口径显示破折号。
+        value={hitBase > 0 ? `${hitRate.toFixed(1)}%` : '—'}
+        hint={hitBase > 0 ? t('dashboard.cards.cacheReadHint', { value: cacheRead.toLocaleString() }) : undefined}
         valueTestId="dashboard-today-value-cache-read"
       />
       <MetricCard
         size="md"
-        label={t('dashboard.cards.todayCost')}
-        value={formatCost(today?.cost, costCurrency)}
-        delta={deltaChip(relDelta(today?.cost ?? undefined, yesterday?.cost ?? undefined))}
+        label={t('dashboard.cards.todayRequests')}
+        value={requests.toLocaleString()}
+        rawValue={requests}
+        delta={deltaChip(relDelta(requests, yesterday?.requests))}
         hint={
-          unpriced > 0
-            ? t('dashboard.cards.unpricedHint', { count: unpriced })
+          yesterday && yesterday.requests > 0
+            ? t('dashboard.cards.yesterdayHint', { value: yesterday.requests.toLocaleString() })
             : undefined
         }
-        valueTestId="dashboard-today-value-cost"
-      />
-      <MetricCard
-        size="md"
-        label={t('dashboard.cards.todayErrorRate')}
-        value={
-          errorRate > 0 ? (
-            <span className="text-destructive">{errorRate.toFixed(1)}%</span>
-          ) : (
-            `${errorRate.toFixed(1)}%`
-          )
-        }
-        delta={deltaChip(errorRateDelta, true)}
-        hint={
-          errorCount > 0 ? (
-            <span className="inline-flex flex-wrap items-center gap-1">
-              {t('dashboard.cards.errorCountHint', { value: errorCount })}
-              <Link
-                to={logsLink(endpointFilter, 'error')}
-                className="font-medium text-foreground underline decoration-muted-foreground/40 underline-offset-2 hover:decoration-foreground"
-              >
-                {t('dashboard.cards.viewErrors')}
-              </Link>
-            </span>
-          ) : undefined
-        }
-        valueTestId="dashboard-today-value-error-rate"
+        valueTestId="dashboard-today-value-requests"
       />
     </div>
   )
@@ -476,30 +488,149 @@ export function AttentionAllClear({ connected, failed }: { connected: boolean; f
   )
 }
 
-/** Layer 3a — aggregated 14-day trend (traffic: requests + latency; cost:
- *  cost line + faded request bars), switchable via segmented control. */
+type ObservationTone = 'success' | 'warning' | 'failure' | 'unknown'
+
+/** Classify one observed request status. This is a request observation, never a
+ *  provider health verdict — anything that is not 2xx/429 counts as a failure. */
+function classifyObservation(status: number | null | undefined): ObservationTone {
+  if (status === null || status === undefined) return 'unknown'
+  if (status >= 200 && status < 300) return 'success'
+  if (status === 429) return 'warning'
+  return 'failure'
+}
+
+const observationToneClass: Record<ObservationTone, string> = {
+  success: 'bg-success-bg text-success',
+  warning: 'bg-warning-bg text-warning',
+  failure: 'bg-error-bg text-error',
+  unknown: 'bg-secondary text-muted-foreground'
+}
+
+/**
+ * First-screen observation strip: the latest few request logs grouped by
+ * upstream provider. Deliberately says "observations, not health probes" — it
+ * only reflects the recent request window (at most 5 records from the summary
+ * payload), so an idle provider shows fewer samples rather than "unhealthy".
+ */
+export function ProviderObservations({ records }: { records: LogRecord[] }) {
+  const { t } = useTranslation()
+
+  if (records.length === 0) return null
+
+  const order: string[] = []
+  const groups = new Map<string, LogRecord[]>()
+  for (const record of records) {
+    const key = record.provider || t('dashboard.providerObserved.unknownProvider')
+    const bucket = groups.get(key)
+    if (bucket) {
+      bucket.push(record)
+    } else {
+      groups.set(key, [record])
+      order.push(key)
+    }
+  }
+
+  return (
+    <PageSection
+      title={t('dashboard.providerObserved.title')}
+      description={`${t('dashboard.providerObserved.subtitle')} · ${t('dashboard.providerObserved.window', { count: records.length })}`}
+    >
+      <div data-testid="dashboard-provider-observed" className="divide-y divide-border">
+        {order.map((provider) => {
+          const items = groups.get(provider) ?? []
+          const latest = items[0]
+          const counts: Record<ObservationTone, number> = {
+            success: 0,
+            warning: 0,
+            failure: 0,
+            unknown: 0
+          }
+          for (const item of items) {
+            counts[classifyObservation(item.status_code)] += 1
+          }
+          const latestTone = classifyObservation(latest?.status_code)
+
+          return (
+            <div
+              key={provider}
+              data-testid="dashboard-provider-observed-row"
+              className="flex flex-wrap items-center gap-x-4 gap-y-2 py-2.5 first:pt-0 last:pb-0"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm font-medium text-foreground">{provider}</div>
+                <div className="text-[11px] text-muted-foreground">
+                  {t('dashboard.providerObserved.lastSeen')}
+                  {' '}
+                  <span data-visual-volatile="true">{formatTimestamp(latest.timestamp)}</span>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] text-muted-foreground">
+                  {t('dashboard.providerObserved.latestStatus')}
+                </span>
+                <span
+                  className={`inline-flex min-w-10 items-center justify-center rounded-md px-1.5 py-0.5 text-[11px] font-medium tabular-nums ${observationToneClass[latestTone]}`}
+                >
+                  {latest.status_code ?? '—'}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
+                <span className={`rounded-md px-1.5 py-0.5 font-medium ${observationToneClass.success}`}>
+                  {t('dashboard.providerObserved.success')} {counts.success}
+                </span>
+                <span className={`rounded-md px-1.5 py-0.5 font-medium ${observationToneClass.warning}`}>
+                  {t('dashboard.providerObserved.rateLimited')} {counts.warning}
+                </span>
+                <span className={`rounded-md px-1.5 py-0.5 font-medium ${observationToneClass.failure}`}>
+                  {t('dashboard.providerObserved.failed')} {counts.failure}
+                </span>
+                <span className={`rounded-md px-1.5 py-0.5 font-medium ${observationToneClass.unknown}`}>
+                  {t('dashboard.providerObserved.unknown')} {counts.unknown}
+                </span>
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    </PageSection>
+  )
+}
+
+/** Layer 2 — aggregated 14-day trend (traffic: requests + latency; cost:
+ *  cost line + faded request bars; tokens: input/output token lines),
+ *  switchable via segmented control. */
 export function TrendChart({
   empty,
   loading,
   option,
   mode,
-  onModeChange
+  onModeChange,
+  tokensTotal
 }: {
   empty: boolean
   loading?: boolean
   option: EChartOption
-  mode: 'traffic' | 'cost'
-  onModeChange: (mode: 'traffic' | 'cost') => void
+  mode: TrendMode
+  onModeChange: (mode: TrendMode) => void
+  tokensTotal?: { input: number; output: number }
 }) {
   const { t } = useTranslation()
+  const tokensTotalText = tokensTotal
+    ? t('dashboard.charts.trendTokensTotal', {
+        input: tokensTotal.input.toLocaleString(),
+        output: tokensTotal.output.toLocaleString()
+      })
+    : undefined
+  const description =
+    mode === 'cost'
+      ? t('dashboard.charts.trendCostDesc')
+      : mode === 'tokens'
+        ? [t('dashboard.charts.trendTokensDesc'), tokensTotalText].filter(Boolean).join(' · ')
+        : t('dashboard.charts.trendDesc')
   return (
     <ChartCard
       title={t('dashboard.charts.trendTitle')}
-      description={
-        mode === 'cost'
-          ? t('dashboard.charts.trendCostDesc')
-          : t('dashboard.charts.trendDesc')
-      }
+      description={description}
       loading={loading}
       option={option}
       empty={empty}
@@ -517,6 +648,10 @@ export function TrendChart({
             {
               value: 'cost' as const,
               label: <span data-testid="dashboard-trend-mode-cost">{t('dashboard.charts.trendModeCost')}</span>
+            },
+            {
+              value: 'tokens' as const,
+              label: <span data-testid="dashboard-trend-mode-tokens">{t('dashboard.charts.trendModeTokens')}</span>
             }
           ]}
         />
@@ -793,7 +928,8 @@ export function PerformanceDisclosure({
   )
 }
 
-/** Layer 3c — infrastructure details, collapsed by default; hosts DB size + memory readouts */
+/** Layer 3c — infrastructure details, collapsed by default; hosts CPU, network,
+ *  DB size and memory readouts */
 export function InfraDisclosure({
   dbInfo,
   dbSizeDisplay,
@@ -824,7 +960,13 @@ export function InfraDisclosure({
         </span>
       }
     >
-      <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+        <MetricCard
+          size="sm"
+          label={t('dashboard.labels.cpu')}
+          value={<span data-visual-volatile="true">{formatPercent(status?.cpuUsagePercent)}</span>}
+          valueTestId="dashboard-spotlight-value-cpu"
+        />
         <MetricCard
           size="sm"
           label={t('dashboard.labels.networkIngress')}
@@ -879,10 +1021,13 @@ export function SetupProgressStrip({ doneCount, total }: { doneCount: number; to
 
 export function DashboardGettingStarted({
   endpointCount,
-  providerCount
+  providerCount,
+  embedded
 }: {
   endpointCount: number
   providerCount: number
+  /** Render the guide body without its own Card shell (used inside a Disclosure). */
+  embedded?: boolean
 }) {
   const { t } = useTranslation()
   const steps = [
@@ -910,36 +1055,42 @@ export function DashboardGettingStarted({
     },
   ]
 
+  const content = (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="space-y-1.5">
+          <h3 className="text-base font-semibold text-foreground">{t('dashboard.guide.title')}</h3>
+          <p className="text-sm leading-6 text-muted-foreground">
+            {t('dashboard.guide.subtitle')}
+          </p>
+        </div>
+        <Button asChild size="sm">
+          <Link to="/setup">{t('dashboard.guide.startWizard')}</Link>
+        </Button>
+      </div>
+
+      <ol className="grid gap-3 lg:grid-cols-3">
+        {steps.map((step, index) => (
+          <li key={step.title} className="rounded-lg border border-border p-4">
+            <span className="metric-number text-xs font-semibold text-muted-foreground">
+              {String(index + 1).padStart(2, '0')}
+            </span>
+            <h4 className="mt-2 text-sm font-semibold text-foreground">{step.title}</h4>
+            <p className="mt-1.5 text-xs leading-6 text-muted-foreground">{step.description}</p>
+            <Button asChild variant="ghost" size="sm" className="mt-2 h-8 px-0 text-foreground underline decoration-muted-foreground/40 underline-offset-2 hover:bg-transparent hover:decoration-foreground">
+              <Link to={step.href}>{step.cta}</Link>
+            </Button>
+          </li>
+        ))}
+      </ol>
+    </div>
+  )
+
+  if (embedded) return content
+
   return (
     <Card className="relative overflow-hidden">
-      <CardContent className="space-y-5 pt-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="space-y-1.5">
-            <h3 className="text-base font-semibold text-foreground">{t('dashboard.guide.title')}</h3>
-            <p className="text-sm leading-6 text-muted-foreground">
-              {t('dashboard.guide.subtitle')}
-            </p>
-          </div>
-          <Button asChild size="sm">
-            <Link to="/setup">{t('dashboard.guide.startWizard')}</Link>
-          </Button>
-        </div>
-
-        <ol className="grid gap-3 lg:grid-cols-3">
-          {steps.map((step, index) => (
-            <li key={step.title} className="rounded-lg border border-border p-4">
-              <span className="metric-number text-xs font-semibold text-muted-foreground">
-                {String(index + 1).padStart(2, '0')}
-              </span>
-              <h4 className="mt-2 text-sm font-semibold text-foreground">{step.title}</h4>
-              <p className="mt-1.5 text-xs leading-6 text-muted-foreground">{step.description}</p>
-              <Button asChild variant="ghost" size="sm" className="mt-2 h-8 px-0 text-foreground underline decoration-muted-foreground/40 underline-offset-2 hover:bg-transparent hover:decoration-foreground">
-                <Link to={step.href}>{step.cta}</Link>
-              </Button>
-            </li>
-          ))}
-        </ol>
-      </CardContent>
+      <CardContent className="pt-5">{content}</CardContent>
     </Card>
   )
 }

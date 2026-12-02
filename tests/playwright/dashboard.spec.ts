@@ -98,12 +98,28 @@ test('dashboard supports refresh, endpoint filters, compaction, and recent reque
   await expect(page.getByTestId('dashboard-all-clear')).toContainText('最近无异常事件')
   // 'stub' 也会出现在折叠的「性能详情」模型表里（隐藏），过滤可见元素
   await expect(page.getByText('stub').filter({ visible: true }).first()).toBeVisible()
-  await expect(page.getByTestId('dashboard-runtime-strip')).toHaveCount(0)
   await expect(page.getByTestId('dashboard-overview-panel')).toBeVisible()
   await expect(page.getByTestId('dashboard-runtime-address')).toContainText('127.0.0.1:')
   await expect(page.getByTestId('dashboard-spotlight-grid')).toBeVisible()
-  // 状态带 5 个指标（含输入/输出 TPM 两卡） + 基础设施 Disclosure 内 4 个指标（折叠但仍挂载）
-  await expect(page.locator('[data-testid^="dashboard-spotlight-value-"]')).toHaveCount(9)
+  // 状态带 5 个指标（CPU 已下沉到基础设施） + 基础设施 Disclosure 内 5 个指标
+  // （CPU/入口/出口/数据库/内存，折叠但仍挂载）
+  await expect(page.locator('[data-testid^="dashboard-spotlight-value-"]')).toHaveCount(10)
+  // CPU 属于折叠的「系统与基础设施」：默认不可见，展开后才出现
+  await expect(page.getByTestId('dashboard-spotlight-value-cpu')).toBeHidden()
+  await page.getByText('系统与基础设施').click()
+  await expect(page.getByTestId('dashboard-spotlight-value-cpu')).toBeVisible()
+
+  // 上游近期观测：来自真实请求样本，最近一次 stub 请求为 200
+  await expect(page.getByText(/最近请求观测，非健康探测/)).toBeVisible()
+  await expect(page.getByTestId('dashboard-provider-observed')).toBeVisible()
+  const observedRows = page.getByTestId('dashboard-provider-observed-row')
+  await expect(observedRows).toHaveCount(1)
+  await expect(observedRows.first()).toContainText('stub')
+  await expect(observedRows.first()).toContainText('200')
+
+  // 已有真实流量但引导未完成（缺路由规则）时，引导折叠成一条进度条，不再占满首屏
+  await expect(page.getByText('完成初始化引导')).toBeVisible()
+  await expect(page.getByText('先走通这三步')).toBeHidden()
 
   // 趋势期洞察 4 卡：有数据时常驻；最高频模型 = stub-model（两条请求都打到它）
   const insights = page.getByTestId('dashboard-insights-grid')
@@ -162,6 +178,32 @@ test('dashboard supports refresh, endpoint filters, compaction, and recent reque
   })
   await page.getByRole('button', { name: '刷新' }).click()
   await refreshResponse
+})
+
+test('dashboard trend defaults to tokens mode and supports switching', async ({ page }) => {
+  const baseUrl = harness.baseUrl()
+
+  await page.goto(`${baseUrl}/ui/`)
+  await expect(page.getByRole('heading', { name: '仪表盘', level: 1 })).toBeVisible()
+
+  const trendMode = page.getByRole('group', { name: '趋势模式' })
+  // Tokens is the default mode; traffic / cost stay switchable.
+  const tokensMode = trendMode.getByRole('button', { name: 'Tokens' })
+  await expect(tokensMode).toBeVisible()
+  await expect(tokensMode).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByTestId('dashboard-trend-mode-tokens')).toBeVisible()
+  // The chart subtitle is mode-specific metadata, not just the segmented
+  // control — assert it so a mode change that fails to re-render is caught.
+  await expect(page.getByText('最近 14 天输入与输出 Tokens 走势')).toBeVisible()
+
+  const trafficMode = trendMode.getByRole('button', { name: '流量' })
+  await expect(trafficMode).toBeVisible()
+  await expect(trendMode.getByRole('button', { name: '成本' })).toBeVisible()
+  await trafficMode.click()
+  await expect(trafficMode).toHaveAttribute('aria-pressed', 'true')
+  await expect(tokensMode).toHaveAttribute('aria-pressed', 'false')
+  await expect(page.getByText('最近 14 天请求量与平均延迟走势')).toBeVisible()
+  await expect(page.getByText('最近 14 天输入与输出 Tokens 走势')).toHaveCount(0)
 })
 
 function overviewSection(
@@ -236,8 +278,53 @@ test('dashboard today cards render delta pills vs yesterday', async ({ page }) =
   await expect(todayGrid).toContainText('昨日同期 100')
 })
 
-test('dashboard usage distribution surfaces query failure with retry', async ({ page }) => {
+test('dashboard cost card hides its delta chip when today is unpriced', async ({ page }) => {
   const baseUrl = harness.baseUrl()
+  // Today's traffic exists but has no matching price (cost = null) while
+  // yesterday was priced. null means unknown, not free: comparing it as 0
+  // would render a misleading green -100% "cost dropped" chip.
+  await mockOverview(page, {
+    today: { ...overviewSection(10, 20, 10, 0), cost: null, unpricedRequests: 10 },
+    yesterday: { ...overviewSection(10, 20, 10, 0), cost: 100 }
+  })
+
+  await page.goto(`${baseUrl}/ui/`)
+  await expect(page.getByRole('heading', { name: '仪表盘', level: 1 })).toBeVisible()
+
+  const todayGrid = page.getByTestId('dashboard-today-grid')
+  await expect(page.getByTestId('dashboard-today-value-cost')).toHaveText('—')
+  await expect(todayGrid).toContainText('条请求未计价')
+  await expect(todayGrid).not.toContainText('-100.0%')
+})
+
+test('dashboard today cards render em dashes for an idle day', async ({ page }) => {
+  const baseUrl = harness.baseUrl()
+  // Zero requests means the success rate and cache-hit ratio have no
+  // denominator: both must read as unknown (em dash), never as a real 0%.
+  await mockOverview(page, {
+    today: overviewSection(0, 0, 0, 0),
+    yesterday: null
+  })
+
+  await page.goto(`${baseUrl}/ui/`)
+  await expect(page.getByRole('heading', { name: '仪表盘', level: 1 })).toBeVisible()
+
+  await expect(page.getByTestId('dashboard-today-value-requests')).toHaveText('0')
+  await expect(page.getByTestId('dashboard-today-value-error-rate')).toHaveText('—')
+  await expect(page.getByTestId('dashboard-today-value-cache-read')).toHaveText('—')
+  await expect(page.getByTestId('dashboard-today-value-cost')).toHaveText('—')
+})
+
+test('dashboard usage distribution surfaces query failure with retry', async ({ page, request }) => {
+  const baseUrl = harness.baseUrl()
+  // Seed one real request so recovery has a row to prove it rendered live data
+  // rather than an empty (but successful) dimension response.
+  const seeded = await request.post(`${baseUrl}/v1/messages`, {
+    data: anthropicPayload,
+    headers: { 'content-type': 'application/json' }
+  })
+  expect(seeded.status()).toBe(200)
+
   // Force the dimension-stats endpoints to fail — the section must show a
   // failure state (not the "no data" empty state) and offer a retry entry.
   await page.route('**/api/stats/**', async (route) => {
@@ -249,20 +336,29 @@ test('dashboard usage distribution surfaces query failure with retry', async ({ 
   await expect(page.getByTestId('dashboard-usage-row')).toHaveCount(0)
 
   // Retry while still failing: the request re-fires and the failure stays visible.
-  let retried = page.waitForRequest((request) =>
+  const retried = page.waitForRequest((request) =>
     new URL(request.url()).pathname.endsWith('/api/stats/providers'))
   await page.getByRole('button', { name: '重试' }).click()
   await retried
   await expect(page.getByText('用量统计获取失败')).toBeVisible()
 
-  // Recover: unmock, retry again — real stats load and rows render.
+  // Recover: unmock and refresh from the toolbar. The error-state retry
+  // button is not a stable trigger here — React Query keeps retrying the
+  // failed query on its own, so the first unmocked attempt can already clear
+  // the error and unmount the button. The toolbar refresh always exists.
   await page.unroute('**/api/stats/**')
-  retried = page.waitForRequest((request) =>
-    new URL(request.url()).pathname.endsWith('/api/stats/providers'))
-  await page.getByRole('button', { name: '重试' }).click()
-  await retried
-  await expect(page.getByTestId('dashboard-usage-row').filter({ hasText: 'stub' })).toHaveCount(1)
+  const recovered = page.waitForResponse((response) =>
+    response.request().method() === 'GET'
+    && new URL(response.url()).pathname.endsWith('/api/stats/providers')
+    && response.status() === 200)
+  await page.getByRole('button', { name: '刷新' }).click()
+  await recovered
   await expect(page.getByText('用量统计获取失败')).toHaveCount(0)
+  // The seeded request belongs to the `stub` provider, so exactly one provider
+  // row must come back from live data.
+  const rows = page.getByTestId('dashboard-usage-row')
+  await expect(rows).toHaveCount(1)
+  await expect(rows.first()).toContainText('stub')
 })
 
 test('dashboard today cards hide delta pills when there is no yesterday baseline', async ({ page }) => {

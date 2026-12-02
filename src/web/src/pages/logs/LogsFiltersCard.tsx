@@ -1,4 +1,5 @@
-import { ChevronDown, ChevronUp, X } from 'lucide-react'
+import { useRef } from 'react'
+import { ChevronDown, ChevronUp, Search, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { ApiKeySummary } from '@/types/apiKeys'
 import type { CustomEndpointsResponse } from '@/types/endpoints'
@@ -11,8 +12,8 @@ import { Label } from '@/components/ui/label'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { ApiKeyFilter } from './ApiKeyFilter'
-import { QUICK_VIEWS, CLIENT_KIND_OPTIONS } from './shared'
-import type { DateInput, QuickView, StatusFilter } from './shared'
+import { QUICK_VIEWS, CLIENT_KIND_OPTIONS, TIME_PRESET_OPTIONS } from './shared'
+import type { DateInput, QuickView, StatusFilter, TimePreset } from './shared'
 
 interface LogsFiltersCardProps {
   activeFilters: Array<{ key: string; label: string; onRemove: () => void }>
@@ -29,6 +30,10 @@ interface LogsFiltersCardProps {
   setSelectedApiKeys: (value: number[]) => void
   modelFilter: string
   setModelFilter: (value: string) => void
+  searchFilter: string
+  setSearchFilter: (value: string) => void
+  timePreset: TimePreset
+  applyTimePreset: (preset: TimePreset) => void
   clientKindFilter: string
   setClientKindFilter: (value: string) => void
   sessionFilter: string
@@ -62,6 +67,10 @@ export function LogsFiltersCard(props: LogsFiltersCardProps) {
     setSelectedApiKeys,
     modelFilter,
     setModelFilter,
+    searchFilter,
+    setSearchFilter,
+    timePreset,
+    applyTimePreset,
     clientKindFilter,
     setClientKindFilter,
     sessionFilter,
@@ -77,6 +86,22 @@ export function LogsFiltersCard(props: LogsFiltersCardProps) {
     apiKeysLoading,
     customEndpoints
   } = props
+
+  // `custom` opens the advanced date inputs instead of writing a scope of its
+  // own. The select hands focus back to its trigger when it closes, so defer
+  // the date-input focus to that close callback instead of racing it.
+  const focusFromDateOnCloseRef = useRef(false)
+  const handleTimePresetChange = (value: TimePreset) => {
+    applyTimePreset(value)
+    if (value === 'custom') {
+      focusFromDateOnCloseRef.current = true
+      setFiltersExpanded(true)
+    }
+  }
+
+  // Relative presets can store a full local date-time; a native date input
+  // only understands the date part.
+  const toDateInputValue = (value: DateInput) => (value.includes('T') ? value.slice(0, 10) : value)
 
   return (
     <Card
@@ -108,19 +133,95 @@ export function LogsFiltersCard(props: LogsFiltersCardProps) {
                 size="sm"
                 onClick={() => setFiltersExpanded((prev) => !prev)}
                 className="h-8 px-3 text-xs"
+                data-testid="logs-filters-toggle"
+                aria-expanded={filtersExpanded}
               >
                 {filtersExpanded ? (
                   <>
-                    {t('common.filters.collapse')}
+                    {t('logs.filters.less')}
                     <ChevronUp className="ml-1 h-4 w-4" />
                   </>
                 ) : (
                   <>
-                    {t('common.filters.expand')}
+                    {t('logs.filters.more')}
                     <ChevronDown className="ml-1 h-4 w-4" />
                   </>
                 )}
               </Button>
+            </div>
+          </div>
+
+          {/* Always-visible compact bar: free-text search plus the four
+              decisions people make most often (when / did it fail / which
+              client). Everything else lives behind the advanced toggle. */}
+          <div className="flex flex-col gap-2 lg:flex-row lg:items-center">
+            <div className="relative min-w-0 flex-1 lg:max-w-md">
+              <Search
+                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+                aria-hidden="true"
+              />
+              <Input
+                value={searchFilter}
+                onChange={(e) => setSearchFilter(e.target.value)}
+                placeholder={t('logs.filters.searchPlaceholder')}
+                aria-label={t('logs.filters.search')}
+                data-testid="logs-search-input"
+                className="pl-9 pr-9"
+              />
+              {searchFilter ? (
+                <button
+                  type="button"
+                  onClick={() => setSearchFilter('')}
+                  aria-label={t('logs.filters.clearSearch')}
+                  className="absolute right-2 top-1/2 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              ) : null}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Select value={timePreset} onValueChange={(v) => handleTimePresetChange(v as TimePreset)}>
+                <SelectTrigger className="w-[136px]" aria-label={t('logs.filters.timePreset')}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent
+                  onCloseAutoFocus={(event) => {
+                    if (!focusFromDateOnCloseRef.current) return
+                    focusFromDateOnCloseRef.current = false
+                    event.preventDefault()
+                    document.getElementById('logs-from-date-filter')?.focus()
+                  }}
+                >
+                  {TIME_PRESET_OPTIONS.map((preset) => (
+                    <SelectItem key={preset} value={preset}>
+                      {t(`logs.timePresets.${preset}` as const)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v as StatusFilter)}>
+                <SelectTrigger className="w-[132px]" aria-label={t('logs.filters.status')}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">{t('logs.filters.statusAll')}</SelectItem>
+                  <SelectItem value="success">{t('logs.filters.statusSuccess')}</SelectItem>
+                  <SelectItem value="error">{t('logs.filters.statusError')}</SelectItem>
+                </SelectContent>
+              </Select>
+              <Select value={clientKindFilter} onValueChange={setClientKindFilter}>
+                <SelectTrigger className="w-[168px]" aria-label={t('logs.filters.clientKind')}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">{t('logs.filters.clientKindAll')}</SelectItem>
+                  {CLIENT_KIND_OPTIONS.map((kind) => (
+                    <SelectItem key={kind} value={kind}>
+                      {t(`dashboard.usage.clientKinds.${kind}`, { defaultValue: kind })}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
           </div>
 
@@ -214,44 +315,23 @@ export function LogsFiltersCard(props: LogsFiltersCardProps) {
             </div>
 
             <div className="space-y-2">
-              <Label>{t('logs.filters.clientKind')}</Label>
-              <Select value={clientKindFilter} onValueChange={setClientKindFilter}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">{t('logs.filters.clientKindAll')}</SelectItem>
-                  {CLIENT_KIND_OPTIONS.map((kind) => (
-                    <SelectItem key={kind} value={kind}>
-                      {t(`dashboard.usage.clientKinds.${kind}`, { defaultValue: kind })}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <Label htmlFor="logs-from-date-filter">{t('logs.filters.startDate')}</Label>
+              <Input
+                id="logs-from-date-filter"
+                type="date"
+                value={toDateInputValue(fromDate)}
+                onChange={(e) => setFromDate(e.target.value)}
+              />
             </div>
 
             <div className="space-y-2">
-              <Label>{t('logs.filters.status')}</Label>
-              <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v as StatusFilter)}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">{t('logs.filters.statusAll')}</SelectItem>
-                  <SelectItem value="success">{t('logs.filters.statusSuccess')}</SelectItem>
-                  <SelectItem value="error">{t('logs.filters.statusError')}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-2">
-              <Label>{t('logs.filters.startDate')}</Label>
-              <Input type="date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} />
-            </div>
-
-            <div className="space-y-2">
-              <Label>{t('logs.filters.endDate')}</Label>
-              <Input type="date" value={toDate} onChange={(e) => setToDate(e.target.value)} />
+              <Label htmlFor="logs-to-date-filter">{t('logs.filters.endDate')}</Label>
+              <Input
+                id="logs-to-date-filter"
+                type="date"
+                value={toDateInputValue(toDate)}
+                onChange={(e) => setToDate(e.target.value)}
+              />
             </div>
 
             {/* Sessions tie one client conversation's turns together; the id

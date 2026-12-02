@@ -19,12 +19,16 @@ import { useLogsTablePreferences } from './useLogsTablePreferences'
 import {
   LOG_COLUMN_ORDER,
   PAGE_SIZE_OPTIONS,
+  dateStringDaysAgo,
+  deriveTimePreset,
   loadStoredPageSize,
+  localDateTimeString,
   toTimestamp,
   isSameDateFilter,
   type DateInput,
   type QuickView,
-  type StatusFilter
+  type StatusFilter,
+  type TimePreset
 } from './shared'
 
 const AUTO_REFRESH_INTERVAL_MS = 3_000
@@ -69,6 +73,9 @@ export function useLogsPageState() {
     ''
   )
   const [page, setPage] = useState(1)
+  // Free-text search is a transient "what am I looking at right now" input,
+  // not a long-lived scope like the persisted filters: it resets on reload.
+  const [searchFilter, setSearchFilter] = useState('')
   const [autoRefresh, setAutoRefresh] = usePersistentState<boolean>(
     storageKeys.logs.autoRefresh,
     true
@@ -122,12 +129,9 @@ export function useLogsPageState() {
       }
     }
   )
-  // Advanced filters default to expanded; the toggle is session-only (not persisted).
-  // Narrow screens start with the filter grid collapsed so the first screen
-  // shows the request list, not eight controls.
-  const [filtersExpanded, setFiltersExpanded] = useState(
-    () => typeof window === 'undefined' || window.matchMedia('(min-width: 768px)').matches
-  )
+  // Advanced filters start collapsed on every screen: the compact bar (search,
+  // status, client) answers most questions. The toggle is session-only.
+  const [filtersExpanded, setFiltersExpanded] = useState(false)
   const {
     resetVisibleColumns,
     rowDensity,
@@ -150,7 +154,7 @@ export function useLogsPageState() {
   const urlFiltersAppliedRef = useRef(false)
   useEffect(() => {
     if (urlFiltersAppliedRef.current) return
-    const keys = ['status', 'endpoint', 'provider', 'model', 'clientKind', 'session', 'from', 'to'] as const
+    const keys = ['status', 'endpoint', 'provider', 'model', 'clientKind', 'session', 'from', 'to', 'q'] as const
     if (!keys.some((key) => searchParams.has(key))) return
     urlFiltersAppliedRef.current = true
 
@@ -166,6 +170,7 @@ export function useLogsPageState() {
     setFromDate('')
     setToDate('')
     setSelectedApiKeys([])
+    setSearchFilter('')
 
     const status = searchParams.get('status')
     if (status === 'success' || status === 'error') {
@@ -185,6 +190,8 @@ export function useLogsPageState() {
     if (from) setFromDate(from)
     const to = searchParams.get('to')
     if (to) setToDate(to)
+    const q = searchParams.get('q')
+    if (q) setSearchFilter(q)
 
     const next = new URLSearchParams(searchParams)
     for (const key of keys) next.delete(key)
@@ -207,11 +214,13 @@ export function useLogsPageState() {
   const appliedModelFilter = modelFilter === '' ? '' : deferredModelFilter
   const deferredSessionFilter = useDeferredValue(sessionFilter)
   const appliedSessionFilter = sessionFilter === '' ? '' : deferredSessionFilter
+  const deferredSearchFilter = useDeferredValue(searchFilter)
+  const appliedSearchFilter = searchFilter === '' ? '' : deferredSearchFilter
 
   useEffect(() => {
     setPage(1)
     setExpandedLogId(null)
-  }, [providerFilter, endpointFilter, appliedModelFilter, clientKindFilter, appliedSessionFilter, statusFilter, fromDate, toDate, pageSize, selectedApiKeys])
+  }, [providerFilter, endpointFilter, appliedModelFilter, clientKindFilter, appliedSessionFilter, appliedSearchFilter, statusFilter, fromDate, toDate, pageSize, selectedApiKeys])
 
   const queryParams = useMemo(() => {
     const params: Record<string, unknown> = {
@@ -237,6 +246,9 @@ export function useLogsPageState() {
     if (statusFilter !== 'all') {
       params.status = statusFilter
     }
+    if (appliedSearchFilter.trim().length > 0) {
+      params.q = appliedSearchFilter.trim()
+    }
 
     const fromTs = toTimestamp(fromDate)
     const toTs = toTimestamp(toDate, true)
@@ -251,7 +263,7 @@ export function useLogsPageState() {
     }
 
     return params
-  }, [appliedModelFilter, appliedSessionFilter, clientKindFilter, endpointFilter, fromDate, page, pageSize, providerFilter, selectedApiKeys, statusFilter, toDate])
+  }, [appliedModelFilter, appliedSearchFilter, appliedSessionFilter, clientKindFilter, endpointFilter, fromDate, page, pageSize, providerFilter, selectedApiKeys, statusFilter, toDate])
 
   const logsQuery = useApiQuery<LogListResponse, ApiError>(
     queryKeys.logs.list(queryParams),
@@ -346,6 +358,17 @@ export function useLogsPageState() {
 
   const activeFilters = useMemo(() => {
     const filters: Array<{ key: string; label: string; onRemove: () => void }> = []
+    // Timestamp-form values come from the hour-granularity presets; show them
+    // as "date time" instead of a raw ISO string.
+    const formatDateFilter = (value: string) =>
+      value.includes('T') ? value.slice(0, 16).replace('T', ' ') : value
+    if (appliedSearchFilter.trim()) {
+      filters.push({
+        key: 'search',
+        label: `${t('logs.filters.search')}: ${appliedSearchFilter.trim()}`,
+        onRemove: () => setSearchFilter('')
+      })
+    }
     if (providerFilter !== 'all') {
       const providerLabel = providerLabelMap.get(providerFilter) ?? providerFilter
       filters.push({
@@ -396,14 +419,14 @@ export function useLogsPageState() {
     if (fromDate) {
       filters.push({
         key: 'from',
-        label: `${t('logs.filters.startDate')}: ${fromDate}`,
+        label: `${t('logs.filters.startDate')}: ${formatDateFilter(fromDate)}`,
         onRemove: () => setFromDate('')
       })
     }
     if (toDate) {
       filters.push({
         key: 'to',
-        label: `${t('logs.filters.endDate')}: ${toDate}`,
+        label: `${t('logs.filters.endDate')}: ${formatDateFilter(toDate)}`,
         onRemove: () => setToDate('')
       })
     }
@@ -415,7 +438,7 @@ export function useLogsPageState() {
       })
     }
     return filters
-  }, [appliedModelFilter, appliedSessionFilter, clientKindFilter, endpointFilter, endpointLabelMap, fromDate, providerFilter, providerLabelMap, selectedApiKeys.length, statusFilter, t, toDate])
+  }, [appliedModelFilter, appliedSearchFilter, appliedSessionFilter, clientKindFilter, endpointFilter, endpointLabelMap, fromDate, providerFilter, providerLabelMap, selectedApiKeys.length, statusFilter, t, toDate])
 
   const apiKeys = apiKeysQuery.data ?? []
   const apiKeyMap = useMemo(() => {
@@ -441,10 +464,63 @@ export function useLogsPageState() {
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
   }, [])
 
+  // The compact time selector is a view over fromDate/toDate: presets write
+  // that scope, and an explicit "custom" click only reveals the date inputs.
+  const [timePreset, setTimePreset] = useState<TimePreset>(() =>
+    deriveTimePreset(fromDate, toDate, todayString)
+  )
+  useEffect(() => {
+    setTimePreset(deriveTimePreset(fromDate, toDate, todayString))
+  }, [fromDate, toDate, todayString])
+
+  // "Last 24 hours" is stored as an absolute timestamp (the date scope is what
+  // deep links, exports and the advanced date inputs share). Roll the anchor
+  // forward so an open tab or a next-day reload does not keep a stale window
+  // while the selector still claims "last 24 hours".
+  useEffect(() => {
+    if (timePreset !== 'last24h') return
+    const rollWindow = () => {
+      setFromDate(localDateTimeString(new Date(Date.now() - 24 * 60 * 60 * 1000)))
+    }
+    // Re-anchor on mount/selection too: a reload starts from a persisted
+    // timestamp that may be hours old.
+    rollWindow()
+    const timer = window.setInterval(rollWindow, 60_000)
+    return () => window.clearInterval(timer)
+  }, [timePreset, setFromDate])
+
+  const applyTimePreset = useCallback((preset: TimePreset) => {
+    setTimePreset(preset)
+    if (preset === 'all') {
+      setFromDate('')
+      setToDate('')
+      return
+    }
+    if (preset === 'today') {
+      setFromDate(todayString)
+      setToDate(todayString)
+      return
+    }
+    if (preset === 'last24h') {
+      setFromDate(localDateTimeString(new Date(Date.now() - 24 * 60 * 60 * 1000)))
+      setToDate('')
+      return
+    }
+    if (preset === 'last7d') {
+      setFromDate(dateStringDaysAgo(todayString, 6))
+      setToDate(todayString)
+    }
+    // `custom`: leave the existing scope untouched; the card expands and
+    // focuses the advanced date inputs.
+  }, [setFromDate, setToDate, todayString])
+
   const activeQuickView = useMemo<QuickView | null>(() => {
-    // Client-kind and session filters are orthogonal to every preset; while
-    // either is set no quick view can claim the current state.
-    const hasExtras = clientKindFilter !== 'all' || appliedSessionFilter.trim() !== ''
+    // Client-kind, session and free-text search filters are orthogonal to
+    // every preset; while any is set no quick view can claim the current state.
+    const hasExtras =
+      clientKindFilter !== 'all' ||
+      appliedSessionFilter.trim() !== '' ||
+      appliedSearchFilter.trim() !== ''
     if (hasExtras) {
       return null
     }
@@ -503,7 +579,7 @@ export function useLogsPageState() {
       return 'openai'
     }
     return null
-  }, [appliedModelFilter, appliedSessionFilter, clientKindFilter, endpointFilter, fromDate, providerFilter, selectedApiKeys.length, statusFilter, toDate, todayString])
+  }, [appliedModelFilter, appliedSearchFilter, appliedSessionFilter, clientKindFilter, endpointFilter, fromDate, providerFilter, selectedApiKeys.length, statusFilter, toDate, todayString])
 
   const handleResetFilters = useCallback(() => {
     setProviderFilter('all')
@@ -515,6 +591,10 @@ export function useLogsPageState() {
     setFromDate('')
     setToDate('')
     setSelectedApiKeys([])
+    setSearchFilter('')
+    // The derive effect only fires when the dates change; resetting an already
+    // empty "custom" scope must still put the selector back on 全部时间.
+    setTimePreset('all')
   }, [])
 
   const applyQuickView = useCallback((view: QuickView) => {
@@ -577,6 +657,7 @@ export function useLogsPageState() {
     apiKeysQuery,
     applyQuickView,
     autoRefresh,
+    applyTimePreset,
     clientKindFilter,
     columnOptions,
     customEndpoints: customEndpointsQuery.data?.endpoints,
@@ -602,6 +683,7 @@ export function useLogsPageState() {
     providerOptions,
     rowDensity,
     resetVisibleColumns,
+    searchFilter,
     selectedApiKeys,
     selectedLogId,
     sessionFilter,
@@ -615,6 +697,7 @@ export function useLogsPageState() {
     setPageSize,
     setProviderFilter,
     setRowDensity,
+    setSearchFilter,
     setSelectedApiKeys,
     setSessionFilter,
     setStatusFilter,
@@ -622,6 +705,7 @@ export function useLogsPageState() {
     showScrollHint,
     statusFilter,
     tableScrollRef,
+    timePreset,
     toDate,
     toggleColumn,
     total,

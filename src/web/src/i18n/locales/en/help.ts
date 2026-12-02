@@ -48,6 +48,7 @@ export default {
       items: [
         'Set environment variables (recommended):\n```bash\nexport ANTHROPIC_BASE_URL=http://127.0.0.1:4100/anthropic\nexport ANTHROPIC_API_KEY=sk-ant-oat01-8HEmUDacamV1...\n```\nAdd them to `~/.bashrc` or `~/.zshrc` and run `source ~/.bashrc` / `source ~/.zshrc`. Claude Code reads these variables on startup and routes through cc-gw.',
         'Which API key to use: If you have enabled API key restrictions in cc-gw, use a key created on the "API Keys" page. If not (the default wildcard key is still enabled), any non-empty placeholder string works.',
+        'Using an OpenAI official API key: create a provider from the "OpenAI official" preset (`openai-responses`, `https://api.openai.com/v1`) and fill in a regular API key — no Codex OAuth is required. Then add a route mapping on the "Routing" page, e.g. map the Claude Code model `claude-sonnet-4-5` to `openai:gpt-5.2`. Claude Code keeps using the `/anthropic` endpoint and gateway key above; the gateway converts the request to the Responses API and carries reasoning state across tool-call turns.',
         'Quick verification:\n```bash\nclaude "Hello, please respond briefly"\n```\nA successful reply means the gateway is wired up — check "Request Logs" to see the request.'
       ]
     },

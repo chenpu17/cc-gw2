@@ -1,12 +1,18 @@
 export default {
   title: '请求日志',
-  description: '查看近期请求，支持筛选提供商、模型、成功状态及时间范围。',
+  description: '搜索并筛选近期请求，快速定位提供商、模型、会话与失败记录。',
   filtersTitle: '筛选条件',
   filtersDescription: '组合多种条件精准定位请求记录。',
   summary: {
     total: '记录总数：{{value}}'
   },
   filters: {
+    search: '搜索',
+    searchPlaceholder: '搜索提供商 / 模型 / 会话 / 错误',
+    clearSearch: '清除搜索',
+    more: '更多筛选',
+    less: '收起筛选',
+    timePreset: '时间范围',
     provider: '提供商',
     providerAll: '全部提供商',
     endpoint: '请求端点',
@@ -45,6 +51,13 @@ export default {
     today: '今天',
     anthropic: 'Anthropic',
     openai: 'OpenAI'
+  },
+  timePresets: {
+    all: '全部时间',
+    today: '今天',
+    last24h: '近 24 小时',
+    last7d: '近 7 天',
+    custom: '自定义'
   },
   table: {
     loading: '正在加载日志...',

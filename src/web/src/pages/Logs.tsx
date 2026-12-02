@@ -46,6 +46,10 @@ export default function LogsPage() {
         setSelectedApiKeys={state.setSelectedApiKeys}
         modelFilter={state.modelFilter}
         setModelFilter={state.setModelFilter}
+        searchFilter={state.searchFilter}
+        setSearchFilter={state.setSearchFilter}
+        timePreset={state.timePreset}
+        applyTimePreset={state.applyTimePreset}
         clientKindFilter={state.clientKindFilter}
         setClientKindFilter={state.setClientKindFilter}
         sessionFilter={state.sessionFilter}

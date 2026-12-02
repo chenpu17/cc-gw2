@@ -92,6 +92,9 @@ export interface DatabaseInfo {
   memoryExternalBytes?: number
 }
 
+/** 14-day trend chart modes: traffic / cost / token volume. */
+export type TrendMode = 'traffic' | 'cost' | 'tokens'
+
 export const LIVE_REFRESH_MS = 15_000
 export const TREND_REFRESH_MS = 60_000
 

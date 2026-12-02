@@ -51,6 +51,9 @@ export default {
     todayOutput: 'Output Tokens Today',
     todayCached: 'Cached Tokens Today',
     todayErrorRate: 'Error Rate Today',
+    todaySuccessRate: 'Success Rate Today',
+    todayCacheHit: 'Cache Read Rate Today',
+    cacheReadHint: 'Read {{value}} tokens',
     todayCost: 'Cost Today',
     unpricedHint_one: '{{count}} request unpriced',
     unpricedHint_other: '{{count}} requests unpriced',
@@ -59,15 +62,18 @@ export default {
     viewErrors: 'View failed requests',
     yesterdayHint: 'Same time yesterday: {{value}}',
     avgLatency: 'Average Latency',
-    systemResources: 'System Resources'
+    systemResources: 'System & infrastructure'
   },
   charts: {
-    trendTitle: 'Request trend',
+    trendTitle: 'Last 14 days',
     trendDesc: 'Requests and average latency over the last 14 days',
     trendCostDesc: 'Estimated cost over the last 14 days (unpriced days break the line)',
+    trendTokensDesc: 'Input and output tokens over the last 14 days',
+    trendTokensTotal: '14-day total: {{input}} input · {{output}} output',
     trendModeLabel: 'Trend mode',
     trendModeTraffic: 'Traffic',
     trendModeCost: 'Cost',
+    trendModeTokens: 'Tokens',
     costLabel: 'Cost',
     latencyLabel: 'Avg latency (ms)',
     requestsTitle: 'Request Trends',
@@ -176,7 +182,22 @@ export default {
     allClear: 'No recent anomalies',
     viewAll: 'View all events'
   },
+  providerObserved: {
+    title: 'Upstream recent observations',
+    subtitle: 'Recent request observations, not health probes',
+    window_one: 'Last {{count}} request in the window',
+    window_other: 'Last {{count}} requests in the window',
+    lastSeen: 'Last observed',
+    latestStatus: 'Last status',
+    success: '2xx',
+    rateLimited: '429',
+    failed: 'other failures',
+    unknown: 'no sample',
+    unknownProvider: 'unknown provider'
+  },
   sections: {
+    today: 'Today',
+    todayDesc: "Today's cost, success rate and usage",
     performance: 'Performance details'
   },
   setupProgress: {
@@ -186,6 +207,7 @@ export default {
   guide: {
     title: 'Get started in three steps',
     subtitle: 'Connect a provider, confirm routing, create an API key, then send your first request — the dashboard will come alive.',
+    collapsedSummary: 'Finish setup guide',
     startWizard: 'Start guided setup',
     step1Title: 'Connect a provider',
     step1Desc: 'Add at least one upstream model service on the Providers page.',

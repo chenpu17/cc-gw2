@@ -51,6 +51,9 @@ export default {
     todayOutput: '今日输出 Tokens',
     todayCached: '今日缓存 Tokens',
     todayErrorRate: '今日错误率',
+    todaySuccessRate: '今日成功率',
+    todayCacheHit: '今日缓存读取比例',
+    cacheReadHint: '读取 {{value}} tokens',
     todayCost: '今日成本',
     unpricedHint: '{{count}} 条请求未计价',
     cacheHitHint: '命中率 {{value}}%',
@@ -58,15 +61,18 @@ export default {
     viewErrors: '查看失败请求',
     yesterdayHint: '昨日同期 {{value}}',
     avgLatency: '平均响应耗时',
-    systemResources: '系统资源'
+    systemResources: '系统与基础设施'
   },
   charts: {
-    trendTitle: '请求趋势',
+    trendTitle: '近 14 天趋势',
     trendDesc: '最近 14 天请求量与平均延迟走势',
     trendCostDesc: '最近 14 天成本走势（估算，未计价日断线）',
+    trendTokensDesc: '最近 14 天输入与输出 Tokens 走势',
+    trendTokensTotal: '14 天合计 输入 {{input}} · 输出 {{output}}',
     trendModeLabel: '趋势模式',
     trendModeTraffic: '流量',
     trendModeCost: '成本',
+    trendModeTokens: 'Tokens',
     costLabel: '成本',
     latencyLabel: '平均延迟 (ms)',
     requestsTitle: '请求趋势',
@@ -174,7 +180,21 @@ export default {
     allClear: '最近无异常事件',
     viewAll: '查看全部事件'
   },
+  providerObserved: {
+    title: '上游近期观测',
+    subtitle: '最近请求观测，非健康探测',
+    window: '窗口内最近 {{count}} 条请求',
+    lastSeen: '最近观测',
+    latestStatus: '最近状态码',
+    success: '2xx',
+    rateLimited: '429',
+    failed: '其他失败',
+    unknown: '无样本',
+    unknownProvider: '未知提供商'
+  },
   sections: {
+    today: '今日',
+    todayDesc: '今天的成本、成功率与用量',
     performance: '性能详情'
   },
   setupProgress: {
@@ -184,6 +204,7 @@ export default {
   guide: {
     title: '先走通这三步',
     subtitle: '把提供商、路由和 API Key 配好后发起一条请求，仪表盘就会开始有数据。',
+    collapsedSummary: '完成初始化引导',
     startWizard: '开始引导设置',
     step1Title: '先配置提供商',
     step1Desc: '先在「提供商」页接入至少 1 个上游模型服务。',
