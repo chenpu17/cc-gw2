@@ -171,9 +171,13 @@ Dashboard 与事件流接口补充说明：
   `output_config.effort: "none"` 会原样下发（GPT-6.1 Terra / GPT-6 Luna），
   以便在 Chat Completions 上关闭推理后使用函数工具（这些模型的上游不支持
   推理与函数工具同时启用；GPT-6.2 Astra/Sol 无 `none`，需改走 Responses）。
-  未请求 thinking 时不注入 effort，沿用上游默认；若路由到已知非推理模型
-  （`gpt-4*` / `gpt-3.5*` / `chatgpt-4*`），转换出的 reasoning 参数会被丢弃，
-  避免上游以“不支持该参数”拒绝整个请求。
+  未请求 thinking 时不注入 effort，沿用上游默认。跨协议转换自行生成的推理
+  参数只发送给有确认能力阶梯的模型：若目标 Chat 模型没有已识别阶梯（第三方
+  命名、fine-tune、Azure 部署别名等），`reasoning_effort` / `reasoning`
+  会被丢弃，同时把转换时改写的 `max_completion_tokens` 还原为客户端原本的
+  `max_tokens`，避免上游因未知字段或字段名拒绝整个请求；已知非推理家族
+  （`gpt-4*` / `gpt-3.5*` / `chatgpt-4*`）同样丢弃推理参数。第三方 Provider
+  的原生同协议透传不重写。
 - `count_tokens` 使用本地启发式估算（不调用上游 tokenizer）：图片按固定
   估算、Base64 文档按解码体积缩放、其余结构按字段与文本长度估算；结果偏
   保守，用于驱动客户端 `/compact` 时机，不承诺与官方计数逐 token 一致。
@@ -255,6 +259,12 @@ Rust 后端支持配置自定义端点，并按路径动态代理。
   `type`/`name`/`parameters` 并显式 `strict: false`（Anthropic `input_schema`
   是任意 JSON Schema，不能冒充 strict schema）；`tool_choice` 的对象形式同理。
   两种格式不得互相复用，否则官方 Responses API 会拒绝整个请求。
+- OpenAI Responses 流式函数调用的 `id`（`fc_*`）与 `call_id`（`call_*`）可能
+  不同且事件混用：转成 Anthropic `tool_use` 时统一以 `call_id` 作为块 id。
+  若参数 delta 先于 `output_item.added` 到达、真实 id/name 尚未知，网关会先
+  缓存参数，待 `added` / `done` / 终态事件解析出规范 id 与工具名后再单次开块；
+  离线物化（日志、非流式回放）也按别名合并同一调用。截断流最多降级为一次
+  最佳努力的工具调用，不会重复，也不会冻结 `fc_*` 或 `"tool"` 占位。
 - Anthropic 服务端工具（`web_search_*`、`web_fetch_*`、`code_execution_*` 等）
   没有 OpenAI 函数工具等价物：跨协议转发时会丢弃；引用它们的 `tool_choice`
   会一并移除（仍有普通工具时降级为 `auto`）。同协议透传不受影响。否则严格

@@ -1247,6 +1247,48 @@ fn build_request_body_for_target(
 
     let same_protocol = request_protocol == target_protocol;
 
+    // Applies to converted and same-protocol OpenAI traffic alike: normalize
+    // metadata to the string map the API accepts, and drop fixed sampling when
+    // an OpenAI reasoning model is asked to reason. Third-party native
+    // passthrough is not rewritten — its capabilities are unknown and the
+    // gateway did not author its reasoning parameter.
+    //
+    // Runs before the compatibility downgrades so their deliberate rewrites
+    // (e.g. `max_completion_tokens` back to `max_tokens`) win instead of being
+    // undone here.
+    let target_policy = openai_target_policy(&provider_base_url, request_protocol, target_protocol);
+    // Cross-protocol conversion authors the reasoning parameter. If the target
+    // model has no confirmed ladder (third-party names, fine-tunes, Azure
+    // deployment aliases), forwarding it would guess at an unsupported field;
+    // drop it and keep the client's sampling parameters intact.
+    if !same_protocol
+        && target_protocol == ProviderProtocol::OpenAiChatCompletions
+        && target_policy != OpenAiTargetPolicy::NativePassthrough
+        && !cc_gw_core::convert::openai_model_supports_reasoning_effort(
+            target_model,
+            target_protocol,
+        )
+    {
+        remove_top_level_key(&mut converted, "reasoning_effort");
+        remove_top_level_key(&mut converted, "reasoning");
+        // The converter also renames `max_tokens` to
+        // `max_completion_tokens` for anything carrying `thinking`. Without a
+        // confirmed reasoning model that rename is a guess too, and most
+        // OpenAI-compatible endpoints only accept `max_tokens`; restore what
+        // the client sent.
+        if let Some(object) = converted.as_object_mut()
+            && let Some(value) = object.remove("max_completion_tokens")
+        {
+            object.entry("max_tokens".to_string()).or_insert(value);
+        }
+    }
+    normalize_openai_request_for_target(
+        &mut converted,
+        target_model,
+        target_protocol,
+        target_policy,
+    );
+
     if compatibility_enabled && !same_protocol && !provider_supports_metadata(provider_type) {
         remove_top_level_key(&mut converted, "metadata");
     }
@@ -1281,19 +1323,6 @@ fn build_request_body_for_target(
             );
         }
     }
-
-    // Applies to converted and same-protocol OpenAI traffic alike: normalize
-    // metadata to the string map the API accepts, and drop fixed sampling when
-    // an OpenAI reasoning model is asked to reason. Third-party native
-    // passthrough is not rewritten — its capabilities are unknown and the
-    // gateway did not author its reasoning parameter.
-    let target_policy = openai_target_policy(&provider_base_url, request_protocol, target_protocol);
-    normalize_openai_request_for_target(
-        &mut converted,
-        target_model,
-        target_protocol,
-        target_policy,
-    );
 
     converted
 }
@@ -4927,6 +4956,100 @@ mod tests {
             None,
         );
         assert_eq!(converted_terra["reasoning_effort"], json!("none"));
+    }
+
+    #[test]
+    fn build_request_body_drops_gateway_authored_effort_for_unknown_chat_model() {
+        // The gateway authored `reasoning_effort` during conversion, but a
+        // third-party/fine-tuned model has no confirmed ladder. Forwarding a
+        // guessed effort would make the upstream reject the request, so the
+        // parameter is dropped and the client's sampling stays intact.
+        let body = json!({
+            "model": "claude-x",
+            "max_tokens": 256,
+            "temperature": 0.5,
+            "thinking": { "type": "enabled", "effort": "max" },
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        for target_model in ["qwen3-max", "ft:gpt-4o:acme:custom:123", "my-deployment"] {
+            let converted = build_request_body_for_target(
+                &body,
+                ProviderProtocol::AnthropicMessages,
+                ProviderProtocol::OpenAiChatCompletions,
+                "third-party",
+                "openai",
+                "https://api.example.com/v1",
+                target_model,
+                false,
+                false,
+                None,
+            );
+            assert!(
+                converted.get("reasoning_effort").is_none(),
+                "{target_model} must not receive a guessed reasoning_effort"
+            );
+            assert!(converted.get("reasoning").is_none());
+            assert_eq!(converted["temperature"], json!(0.5));
+            assert_eq!(
+                converted["max_tokens"],
+                json!(256),
+                "{target_model}: {converted}"
+            );
+            assert!(converted.get("max_completion_tokens").is_none());
+        }
+    }
+
+    #[test]
+    fn build_request_body_keeps_gateway_authored_effort_for_known_chat_model() {
+        let body = json!({
+            "model": "claude-x",
+            "max_tokens": 256,
+            "thinking": { "type": "enabled", "effort": "max" },
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let converted = build_request_body_for_target(
+            &body,
+            ProviderProtocol::AnthropicMessages,
+            ProviderProtocol::OpenAiChatCompletions,
+            "third-party",
+            "openai",
+            "https://api.example.com/v1",
+            "gpt-6.1-terra",
+            false,
+            false,
+            None,
+        );
+        assert_eq!(converted["reasoning_effort"], json!("xhigh"));
+        assert_eq!(converted["max_completion_tokens"], json!(256));
+    }
+
+    #[test]
+    fn build_request_body_compatibility_downgrade_wins_over_token_rename() {
+        // Compat downgrades run after normalization: a reasoning model's
+        // `max_tokens` is renamed for the API, then a custom provider that
+        // cannot take `max_completion_tokens` gets `max_tokens` back. The
+        // normalization must not undo that rewrite.
+        let body = json!({
+            "model": "claude-x",
+            "max_tokens": 256,
+            "thinking": { "type": "enabled", "effort": "high" },
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let converted = build_request_body_for_target(
+            &body,
+            ProviderProtocol::AnthropicMessages,
+            ProviderProtocol::OpenAiChatCompletions,
+            "custom-provider",
+            "custom",
+            "https://api.example.com/v1",
+            "gpt-5.2",
+            true,
+            false,
+            None,
+        );
+        assert_eq!(converted["max_tokens"], json!(256));
+        assert!(converted.get("max_completion_tokens").is_none());
+        assert_eq!(converted["reasoning_effort"], json!("high"));
     }
 
     #[test]

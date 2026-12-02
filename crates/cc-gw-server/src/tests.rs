@@ -3038,11 +3038,14 @@ data: [DONE]\n\n",
     assert_eq!(captured.len(), 1);
     assert_eq!(captured[0]["model"].as_str(), Some("glm-stream-only"));
     assert_eq!(captured[0]["stream"].as_bool(), Some(true));
+    // An unknown third-party model gets its original `max_tokens` back:
+    // `max_completion_tokens` is only for confirmed reasoning families.
     assert_eq!(
-        captured[0]["max_completion_tokens"].as_u64(),
+        captured[0]["max_tokens"].as_u64(),
         Some(64),
-        "thinking disabled requests still use the existing Anthropic-to-OpenAI token mapping"
+        "unknown models must not receive a guessed max_completion_tokens rename"
     );
+    assert!(captured[0].get("max_completion_tokens").is_none());
     drop(captured);
 
     let logs: Value = client
@@ -7808,17 +7811,20 @@ async fn anthropic_to_openai_retry_summarizes_tool_roundtrip_and_normalizes_toke
         label: "Compat OpenAI".to_string(),
         base_url: format!("http://{upstream_addr}"),
         provider_type: Some("openai".to_string()),
-        default_model: Some("gpt-test".to_string()),
+        // A confirmed reasoning model: the gateway authoritatively renames
+        // `max_tokens` to `max_completion_tokens`, and the compatibility retry
+        // ladder has to undo it when the upstream rejects the rename.
+        default_model: Some("gpt-5.2".to_string()),
         models: vec![cc_gw_core::config::ProviderModelConfig {
-            id: "gpt-test".to_string(),
-            label: Some("GPT Test".to_string()),
+            id: "gpt-5.2".to_string(),
+            label: Some("GPT 5.2".to_string()),
             ..Default::default()
         }],
         ..cc_gw_core::config::ProviderConfig::default()
     }];
-    config.defaults.completion = Some("compat-openai:gpt-test".to_string());
+    config.defaults.completion = Some("compat-openai:gpt-5.2".to_string());
     if let Some(anthropic) = config.endpoint_routing.get_mut("anthropic") {
-        anthropic.defaults.completion = Some("compat-openai:gpt-test".to_string());
+        anthropic.defaults.completion = Some("compat-openai:gpt-5.2".to_string());
         anthropic.compatibility =
             Some(cc_gw_core::config::EndpointCompatibilityConfig { enabled: true });
     }

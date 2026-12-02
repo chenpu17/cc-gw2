@@ -558,9 +558,11 @@ fn anthropic_reasoning_text(block: &Value) -> Option<String> {
 /// [`normalize_openai_request_for_target`], which resolves the model's
 /// supported ladder from [`reasoning_efforts_for_model`]:
 ///
-/// - GPT-6.2 Astra/Sol reject `none`/`minimal`; `minimal` clamps to `low` and
-///   an unsupported `none` is omitted so the upstream default applies.
-/// - GPT-6.1 Terra / GPT-6 Luna accept the full ladder.
+/// - GPT-6.2 Astra/Sol reject `none`/`minimal` on both protocols and `max` on
+///   Chat Completions; `minimal` clamps to `low` and an unsupported `none` is
+///   omitted so the upstream default applies.
+/// - GPT-6.1 Terra / GPT-6 Luna accept `none` through `xhigh` on Chat
+///   Completions, plus `max` on Responses.
 /// - o-series / GPT-5 (and unrecognized GPT-6 variants) keep the legacy
 ///   heuristic: `minimal` passes through, `xhigh`/`max` clamp to `high`.
 ///
@@ -568,6 +570,25 @@ fn anthropic_reasoning_text(block: &Value) -> Option<String> {
 /// upstream where they would 400.
 fn anthropic_thinking_to_openai_reasoning(body: &Value) -> Option<Value> {
     let thinking = body.get("thinking");
+    // An explicit disable wins over `output_config.effort`: clients that keep
+    // a global effort while toggling thinking off expect reasoning to stay
+    // off. This mirrors `openai_request_to_anthropic_thinking`.
+    let explicitly_disabled = match thinking {
+        Some(Value::Bool(false)) | Some(Value::Null) => true,
+        Some(Value::String(text)) => matches!(
+            text.to_ascii_lowercase().as_str(),
+            "disabled" | "off" | "none"
+        ),
+        Some(Value::Object(map)) => {
+            let kind = map.get("type").and_then(Value::as_str);
+            matches!(kind, Some("disabled") | Some("off"))
+                || map.get("enabled") == Some(&Value::Bool(false))
+        }
+        _ => false,
+    };
+    if explicitly_disabled {
+        return None;
+    }
     let explicit_effort = body
         .get("output_config")
         .and_then(|config| config.get("effort"))
@@ -1150,7 +1171,9 @@ fn is_openai_reasoning_model(model: &str) -> bool {
     name.starts_with("o1")
         || name.starts_with("o3")
         || name.starts_with("o4")
-        || name.starts_with("gpt-5")
+        // `gpt-5-chat-latest` is the non-reasoning Chat variant; it rejects
+        // `reasoning_effort` and must not inherit GPT-5's treatment.
+        || (name.starts_with("gpt-5") && !name.starts_with("gpt-5-chat"))
         || name.starts_with("gpt-6")
 }
 
@@ -1202,6 +1225,13 @@ fn reasoning_efforts_for_model(
     } else {
         None
     }
+}
+
+/// Whether the target model has a confirmed reasoning-effort ladder. Callers
+/// use this before forwarding gateway-authored reasoning parameters: an
+/// unknown model may reject the field outright, and the gateway must not guess.
+pub fn openai_model_supports_reasoning_effort(model: &str, protocol: ProviderProtocol) -> bool {
+    reasoning_efforts_for_model(model, protocol).is_some()
 }
 
 /// Clamp a requested effort onto a model's supported ladder.
@@ -3913,12 +3943,34 @@ mod tests {
         }));
         assert_eq!(explicit["reasoning_effort"].as_str(), Some("none"));
 
+        // An explicit disable wins over a global effort setting.
+        let disabled = anthropic_request_to_openai_chat(&json!({
+            "thinking": { "type": "disabled" },
+            "output_config": { "effort": "high" },
+            "messages": [{ "role": "user", "content": "hi" }]
+        }));
+        assert!(disabled.get("reasoning_effort").is_none());
+
         // No thinking request means no effort field; the upstream default
         // applies rather than the gateway inventing one.
         let absent = anthropic_request_to_openai_chat(&json!({
             "messages": [{ "role": "user", "content": "hi" }]
         }));
         assert!(absent.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn gpt_5_chat_variant_is_not_treated_as_a_reasoning_model() {
+        for protocol in [
+            ProviderProtocol::OpenAiChatCompletions,
+            ProviderProtocol::OpenAiResponses,
+        ] {
+            assert!(!openai_model_supports_reasoning_effort(
+                "gpt-5-chat-latest",
+                protocol
+            ));
+            assert!(openai_model_supports_reasoning_effort("gpt-5.2", protocol));
+        }
     }
 
     #[test]
