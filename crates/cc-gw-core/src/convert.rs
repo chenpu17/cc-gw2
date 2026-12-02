@@ -1154,10 +1154,16 @@ fn is_openai_reasoning_model(model: &str) -> bool {
         || name.starts_with("gpt-6")
 }
 
-/// GPT-6.1 Terra / GPT-6 Luna: the full effort ladder.
-const GPT6_FULL_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
-/// GPT-6.2 Astra / Sol: reject `none` and `minimal`.
-const GPT6_2_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// GPT-6.1 Terra / GPT-6 Luna on Chat Completions: `none` through `xhigh`.
+/// Chat Completions rejects `max` (`xhigh` is the highest accepted level), and
+/// `minimal` is not part of this ladder.
+const GPT6_FULL_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh"];
+/// GPT-6.1 Terra / GPT-6 Luna on Responses: the same ladder plus `max`.
+const GPT6_FULL_EFFORTS_RESPONSES: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+/// GPT-6.2 Astra / Sol on Chat Completions: reject `none`, `minimal` and `max`.
+const GPT6_2_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
+/// GPT-6.2 Astra / Sol on Responses: the same ladder plus `max`.
+const GPT6_2_EFFORTS_RESPONSES: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// Pre-GPT-6 heuristic shared by o-series, GPT-5 and unrecognized GPT-6
 /// variants: `minimal` is accepted, `xhigh`/`max` clamp to `high`.
 const LEGACY_REASONING_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high"];
@@ -1167,17 +1173,30 @@ const LEGACY_REASONING_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", 
 ///
 /// The table is deliberately small: only model families with a confirmed
 /// difference are listed. Unknown GPT-6 variants keep the legacy heuristic
-/// instead of guessing a new ladder.
-fn reasoning_efforts_for_model(model: &str) -> Option<&'static [&'static str]> {
+/// instead of guessing a new ladder. Chat Completions and Responses differ for
+/// GPT-6: both reject `max` on Chat Completions, while Responses accepts it.
+fn reasoning_efforts_for_model(
+    model: &str,
+    protocol: ProviderProtocol,
+) -> Option<&'static [&'static str]> {
     let name = model
         .rsplit('/')
         .next()
         .unwrap_or(model)
         .to_ascii_lowercase();
+    let responses = protocol == ProviderProtocol::OpenAiResponses;
     if name.starts_with("gpt-6.2-astra") || name.starts_with("gpt-6.2-sol") {
-        Some(GPT6_2_EFFORTS)
+        Some(if responses {
+            GPT6_2_EFFORTS_RESPONSES
+        } else {
+            GPT6_2_EFFORTS
+        })
     } else if name.starts_with("gpt-6.1-terra") || name.starts_with("gpt-6-luna") {
-        Some(GPT6_FULL_EFFORTS)
+        Some(if responses {
+            GPT6_FULL_EFFORTS_RESPONSES
+        } else {
+            GPT6_FULL_EFFORTS
+        })
     } else if is_openai_reasoning_model(&name) {
         Some(LEGACY_REASONING_EFFORTS)
     } else {
@@ -1242,8 +1261,12 @@ fn write_reasoning_effort(body: &mut Map<String, Value>, effort: &str) {
 /// Resolve the request's effective effort against the target model's ladder,
 /// rewriting the wire field(s) in place. The returned state decides sampling
 /// compatibility.
-fn normalize_reasoning_effort(body: &mut Map<String, Value>, model: &str) -> ReasoningState {
-    let Some(efforts) = reasoning_efforts_for_model(model) else {
+fn normalize_reasoning_effort(
+    body: &mut Map<String, Value>,
+    model: &str,
+    protocol: ProviderProtocol,
+) -> ReasoningState {
+    let Some(efforts) = reasoning_efforts_for_model(model, protocol) else {
         return ReasoningState::Unsupported;
     };
     let nested_effort = body
@@ -1275,6 +1298,38 @@ fn normalize_reasoning_effort(body: &mut Map<String, Value>, model: &str) -> Rea
     }
 }
 
+/// Reasoning models on Chat Completions only accept `max_completion_tokens`;
+/// forwarding Anthropic's `max_tokens` verbatim (or a client's) makes the
+/// upstream reject the whole request. Applied to bodies the gateway owns —
+/// native third-party passthrough is never rewritten.
+fn rename_max_tokens_for_reasoning_model(body: &mut Map<String, Value>, model: &str) {
+    if body.contains_key("max_completion_tokens") {
+        body.remove("max_tokens");
+        return;
+    }
+    if !is_openai_reasoning_model(model) {
+        return;
+    }
+    if let Some(value) = body.remove("max_tokens") {
+        body.insert("max_completion_tokens".to_string(), value);
+    }
+}
+
+/// Families known to reject any reasoning parameter. Used to drop
+/// gateway-authored effort when an Anthropic `thinking` request is routed to a
+/// non-reasoning Chat model; unknown names are left untouched so future
+/// reasoning models are not silently stripped.
+fn is_known_non_reasoning_openai_model(model: &str) -> bool {
+    let name = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    ["gpt-4", "gpt-3.5", "gpt-35", "chatgpt-4"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 fn remove_openai_logprobs_include(body: &mut Map<String, Value>) {
     if let Some(include) = body.get_mut("include").and_then(Value::as_array_mut) {
         include.retain(|entry| {
@@ -1303,7 +1358,16 @@ fn normalize_openai_reasoning_sampling(
     if policy == OpenAiTargetPolicy::NativePassthrough {
         return;
     }
-    if normalize_reasoning_effort(body, model) != ReasoningState::Active {
+    if normalize_reasoning_effort(body, model, protocol) != ReasoningState::Active {
+        // Non-reasoning targets reject reasoning parameters outright. The
+        // gateway authored them for a converted Anthropic `thinking` request,
+        // so drop them instead of forwarding a field the upstream 400s on.
+        if reasoning_efforts_for_model(model, protocol).is_none()
+            && is_known_non_reasoning_openai_model(model)
+        {
+            body.remove("reasoning");
+            body.remove("reasoning_effort");
+        }
         return;
     }
     // When reasoning is active (explicitly requested, requested by protocol
@@ -1362,6 +1426,11 @@ pub fn normalize_openai_request_for_target(
         return;
     };
     normalize_openai_metadata(map);
+    if policy != OpenAiTargetPolicy::NativePassthrough
+        && protocol == ProviderProtocol::OpenAiChatCompletions
+    {
+        rename_max_tokens_for_reasoning_model(map, model);
+    }
     normalize_openai_reasoning_sampling(map, model, protocol, policy);
 }
 
@@ -1945,6 +2014,17 @@ pub fn anthropic_request_to_openai_chat(body: &Value) -> Value {
         if let Some(value) = body.get(key).cloned() {
             result.insert(key.to_string(), value);
         }
+    }
+    // Chat Completions carries reasoning as a flat `reasoning_effort`, not the
+    // Responses `reasoning` object. Without this mapping an Anthropic client's
+    // `thinking` / `output_config.effort` is silently dropped on a Chat target
+    // and the upstream default effort applies instead. The capability pass
+    // (`normalize_openai_request_for_target`) still clamps the value to the
+    // target model's ladder and drops incompatible sampling parameters.
+    if let Some(effort) = anthropic_thinking_to_openai_reasoning(body)
+        .and_then(|reasoning| reasoning.get("effort").cloned())
+    {
+        result.insert("reasoning_effort".to_string(), effort);
     }
     Value::Object(result)
 }
@@ -3814,6 +3894,31 @@ mod tests {
             converted["messages"][1]["reasoning_content"].as_str(),
             Some("considering options")
         );
+    }
+
+    #[test]
+    fn anthropic_request_to_openai_chat_maps_thinking_to_reasoning_effort() {
+        // `budget_tokens` selects a flat effort for Chat Completions.
+        let budget = anthropic_request_to_openai_chat(&json!({
+            "thinking": { "type": "enabled", "budget_tokens": 2048 },
+            "messages": [{ "role": "user", "content": "hi" }]
+        }));
+        assert_eq!(budget["reasoning_effort"].as_str(), Some("medium"));
+
+        // An explicit `output_config.effort` wins, including `none` so tool
+        // calls can disable reasoning on models where the two are exclusive.
+        let explicit = anthropic_request_to_openai_chat(&json!({
+            "output_config": { "effort": "none" },
+            "messages": [{ "role": "user", "content": "hi" }]
+        }));
+        assert_eq!(explicit["reasoning_effort"].as_str(), Some("none"));
+
+        // No thinking request means no effort field; the upstream default
+        // applies rather than the gateway inventing one.
+        let absent = anthropic_request_to_openai_chat(&json!({
+            "messages": [{ "role": "user", "content": "hi" }]
+        }));
+        assert!(absent.get("reasoning_effort").is_none());
     }
 
     #[test]
@@ -6351,6 +6456,93 @@ mod tests {
             );
             assert_eq!(flat["temperature"], json!(0.2), "{model}");
         }
+    }
+
+    #[test]
+    fn normalize_gpt_6_chat_completions_clamps_max_to_xhigh() {
+        for model in [
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6-luna",
+        ] {
+            let body = normalized_openai_body(
+                json!({ "reasoning_effort": "max" }),
+                model,
+                ProviderProtocol::OpenAiChatCompletions,
+                OpenAiTargetPolicy::Official,
+            );
+            assert_eq!(body["reasoning_effort"], json!("xhigh"), "{model}");
+        }
+        // Responses accepts `max` for the same models.
+        let responses = normalized_openai_body(
+            json!({ "reasoning": { "effort": "max" } }),
+            "gpt-6.2-astra",
+            ProviderProtocol::OpenAiResponses,
+            OpenAiTargetPolicy::Official,
+        );
+        assert_eq!(responses["reasoning"]["effort"], json!("max"));
+    }
+
+    #[test]
+    fn normalize_chat_completions_renames_max_tokens_for_reasoning_models() {
+        let body = normalized_openai_body(
+            json!({ "max_tokens": 256, "reasoning_effort": "low" }),
+            "gpt-6.2-astra",
+            ProviderProtocol::OpenAiChatCompletions,
+            OpenAiTargetPolicy::Official,
+        );
+        assert_eq!(body["max_completion_tokens"], json!(256));
+        assert!(body.get("max_tokens").is_none());
+
+        // Non-reasoning models keep the historical field name.
+        let plain = normalized_openai_body(
+            json!({ "max_tokens": 256 }),
+            "gpt-4.1",
+            ProviderProtocol::OpenAiChatCompletions,
+            OpenAiTargetPolicy::Official,
+        );
+        assert_eq!(plain["max_tokens"], json!(256));
+        assert!(plain.get("max_completion_tokens").is_none());
+
+        // Third-party native bodies are untouched.
+        let passthrough = normalized_openai_body(
+            json!({ "max_tokens": 256 }),
+            "gpt-6.2-astra",
+            ProviderProtocol::OpenAiChatCompletions,
+            OpenAiTargetPolicy::NativePassthrough,
+        );
+        assert_eq!(passthrough["max_tokens"], json!(256));
+        assert!(passthrough.get("max_completion_tokens").is_none());
+    }
+
+    #[test]
+    fn normalize_drops_reasoning_for_known_non_reasoning_models() {
+        let body = normalized_openai_body(
+            json!({ "reasoning_effort": "medium" }),
+            "gpt-4.1",
+            ProviderProtocol::OpenAiChatCompletions,
+            OpenAiTargetPolicy::Official,
+        );
+        assert!(body.get("reasoning_effort").is_none());
+
+        // Reasoning targets keep it.
+        let reasoning = normalized_openai_body(
+            json!({ "reasoning_effort": "medium" }),
+            "gpt-6.2-astra",
+            ProviderProtocol::OpenAiChatCompletions,
+            OpenAiTargetPolicy::Official,
+        );
+        assert_eq!(reasoning["reasoning_effort"], json!("medium"));
+
+        // Third-party native passthrough is never rewritten.
+        let passthrough = normalized_openai_body(
+            json!({ "reasoning_effort": "medium" }),
+            "gpt-4.1",
+            ProviderProtocol::OpenAiChatCompletions,
+            OpenAiTargetPolicy::NativePassthrough,
+        );
+        assert_eq!(passthrough["reasoning_effort"], json!("medium"));
     }
 
     #[test]

@@ -165,6 +165,15 @@ Dashboard 与事件流接口补充说明：
   `redacted_thinking`，流式下通过 `signature_delta` 与
   `redacted_thinking` 块下发。无签名的客户端 `thinking` 文本不会被伪造为
   reasoning item，避免把普通文本冒充上游加密推理状态。
+- OpenAI Chat Completions 目标的推理参数是扁平 `reasoning_effort`：Anthropic
+  请求的 `thinking.budget_tokens`（≤1024 → `low`，≤8192 → `medium`，其余
+  `high`）或 `output_config.effort` 会映射为该字段，再按目标模型阶梯收敛；
+  `output_config.effort: "none"` 会原样下发（GPT-6.1 Terra / GPT-6 Luna），
+  以便在 Chat Completions 上关闭推理后使用函数工具（这些模型的上游不支持
+  推理与函数工具同时启用；GPT-6.2 Astra/Sol 无 `none`，需改走 Responses）。
+  未请求 thinking 时不注入 effort，沿用上游默认；若路由到已知非推理模型
+  （`gpt-4*` / `gpt-3.5*` / `chatgpt-4*`），转换出的 reasoning 参数会被丢弃，
+  避免上游以“不支持该参数”拒绝整个请求。
 - `count_tokens` 使用本地启发式估算（不调用上游 tokenizer）：图片按固定
   估算、Base64 文档按解码体积缩放、其余结构按字段与文本长度估算；结果偏
   保守，用于驱动客户端 `/compact` 时机，不承诺与官方计数逐 token 一致。
@@ -261,12 +270,14 @@ Rust 后端支持配置自定义端点，并按路径动态代理。
   `none` 时，会移除 `temperature` / `top_p` / `logprobs` / `top_logprobs` /
   `presence_penalty` / `frequency_penalty` / `logit_bias`，并从 Responses
   `include` 数组中移除 logprobs 项；`effort: "none"` 或非推理模型保持原样。
-  effort 会按目标模型能力收敛：官方 GPT-6.2 Astra/Sol 支持
-  low/medium/high/xhigh/max（`minimal` 收敛为 `low`，不支持 `none` 时省略该
-  配置而非发送非法值），GPT-6.1 Terra / GPT-6 Luna 支持
-  none/low/medium/high/xhigh/max，
+  effort 会按目标模型与协议能力收敛：GPT-6.2 Astra/Sol 在 Chat
+  Completions 支持 low/medium/high/xhigh，Responses 额外支持 `max`
+  （`minimal` 收敛为 `low`，不支持 `none` 时省略配置而非发送非法值）；
+  GPT-6.1 Terra / GPT-6 Luna 在 Chat Completions 支持
+  none/low/medium/high/xhigh，Responses 额外支持 `max`；
   o 系列 / GPT-5（以及未单独识别的 GPT-6 变体）沿用 `xhigh`/`max` → `high`
-  的旧行为。能力收敛只对官方 `api.openai.com` 目标、以及网关通过协议转换
+  的旧行为。推理模型在 Chat Completions 上会把 `max_tokens` 改写为
+  `max_completion_tokens`（官方接口拒绝前者）。能力收敛只对官方 `api.openai.com` 目标、以及网关通过协议转换
   自行生成 reasoning 参数的请求生效；第三方 OpenAI 兼容 Provider 的原生
   同协议透传不重写。OpenAI `metadata` 会规范化为字符串键值（最多 16 项、
   键 ≤64 字符、值 ≤512 字符），非法项直接丢弃而不是让上游 400。

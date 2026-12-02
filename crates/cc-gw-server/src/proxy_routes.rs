@@ -4826,8 +4826,9 @@ mod tests {
             false,
             None,
         );
-        // GPT-6.2 keeps `max`; sampling is incompatible with active reasoning.
-        assert_eq!(converted["reasoning_effort"], json!("max"));
+        // GPT-6.2 on Chat Completions tops out at `xhigh`; sampling is
+        // incompatible with active reasoning.
+        assert_eq!(converted["reasoning_effort"], json!("xhigh"));
         assert!(converted.get("temperature").is_none());
 
         let legacy = json!({
@@ -4875,6 +4876,57 @@ mod tests {
         );
         assert_eq!(converted["reasoning"]["effort"], json!("max"));
         assert!(converted.get("temperature").is_none());
+    }
+
+    #[test]
+    fn build_request_body_maps_anthropic_thinking_to_chat_reasoning_effort() {
+        let astra = json!({
+            "model": "claude-x",
+            "max_tokens": 256,
+            "temperature": 0.5,
+            "thinking": { "type": "enabled", "effort": "max" },
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let converted = build_request_body_for_target(
+            &astra,
+            ProviderProtocol::AnthropicMessages,
+            ProviderProtocol::OpenAiChatCompletions,
+            "third-party",
+            "openai",
+            "https://api.example.com/v1",
+            "gpt-6.2-astra",
+            false,
+            false,
+            None,
+        );
+        // Chat Completions takes the flat effort and GPT-6.2 tops out at xhigh.
+        assert_eq!(converted["reasoning_effort"], json!("xhigh"));
+        assert!(converted.get("reasoning").is_none());
+        assert!(converted.get("temperature").is_none());
+        // Reasoning models on Chat require `max_completion_tokens`.
+        assert_eq!(converted["max_completion_tokens"], json!(256));
+        assert!(converted.get("max_tokens").is_none());
+
+        // `none` survives so callers can pair tools with a model that rejects
+        // reasoning + function tools on Chat Completions.
+        let terra = json!({
+            "model": "claude-x",
+            "output_config": { "effort": "none" },
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let converted_terra = build_request_body_for_target(
+            &terra,
+            ProviderProtocol::AnthropicMessages,
+            ProviderProtocol::OpenAiChatCompletions,
+            "third-party",
+            "openai",
+            "https://api.example.com/v1",
+            "gpt-6.1-terra",
+            false,
+            false,
+            None,
+        );
+        assert_eq!(converted_terra["reasoning_effort"], json!("none"));
     }
 
     #[test]
