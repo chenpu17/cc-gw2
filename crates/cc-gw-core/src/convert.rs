@@ -1234,6 +1234,36 @@ pub fn openai_model_supports_reasoning_effort(model: &str, protocol: ProviderPro
     reasoning_efforts_for_model(model, protocol).is_some()
 }
 
+/// Whether the target model belongs to a family whose Responses API bills
+/// top-level `instructions` as uncached input and expects reusable
+/// instructions to sit inside `input` as a `developer` message (GPT-6.2+).
+///
+/// Only confirmed official OpenAI models qualify. Older families and
+/// third-party compatible endpoints keep the legacy `instructions` shape.
+pub fn openai_model_uses_cached_developer_instructions(model: &str) -> bool {
+    let name = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    let Some(version) = name.strip_prefix("gpt-") else {
+        return false;
+    };
+    // Take the numeric family before any variant suffix: `6.2-sol`,
+    // `6.2-astra-2026-05`, `6-luna`, `7`.
+    let family = version.split('-').next().unwrap_or(version);
+    let mut parts = family.split('.');
+    let Some(Ok(major)) = parts.next().map(str::parse::<u32>) else {
+        return false;
+    };
+    let minor = parts.next().map(str::parse::<u32>);
+    match (major, minor) {
+        (6, Some(Ok(minor))) => minor >= 2,
+        (6, _) => false,
+        (major, _) => major > 6,
+    }
+}
+
 /// Clamp a requested effort onto a model's supported ladder.
 ///
 /// `None` means "omit the reasoning config": the only case is `none` on a
@@ -2473,6 +2503,14 @@ pub struct OpenAiResponsesRequestOptions {
     pub reasoning_context: Option<ReasoningSignatureContext>,
     pub include_encrypted_reasoning: bool,
     pub store: Option<bool>,
+    /// Place the Anthropic `system` prompt at the start of `input` as a
+    /// `developer` message instead of top-level `instructions`.
+    ///
+    /// GPT-6.2+ charges top-level `instructions` as uncached input even when
+    /// the rest of the prefix hits the cache; instructions inside `input` keep
+    /// the prompt-cache prefix intact. Only callers that confirmed official
+    /// OpenAI targets with this behavior should enable it.
+    pub system_as_developer_message: bool,
 }
 
 pub fn anthropic_request_to_openai_response(body: &Value) -> Value {
@@ -2644,13 +2682,27 @@ pub fn anthropic_request_to_openai_response_with_options(
     }
 
     let mut result = Map::new();
-    result.insert("input".to_string(), Value::Array(input));
     if let Some(system) = body.get("system") {
         let text = extract_text(system);
         if !text.trim().is_empty() {
-            result.insert("instructions".to_string(), Value::String(text));
+            if options.system_as_developer_message {
+                // Keep the system prompt as the very first input item so it
+                // stays inside the cacheable prefix. Never duplicate it into
+                // top-level `instructions`.
+                input.insert(
+                    0,
+                    json!({
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{ "type": "input_text", "text": text }]
+                    }),
+                );
+            } else {
+                result.insert("instructions".to_string(), Value::String(text));
+            }
         }
     }
+    result.insert("input".to_string(), Value::Array(input));
     if let Some(max_tokens) = body.get("max_tokens").cloned() {
         result.insert("max_output_tokens".to_string(), max_tokens);
     }
@@ -3971,6 +4023,80 @@ mod tests {
             ));
             assert!(openai_model_supports_reasoning_effort("gpt-5.2", protocol));
         }
+    }
+
+    #[test]
+    fn cached_developer_instructions_apply_only_to_gpt_6_2_and_later() {
+        for model in [
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol-2026-01",
+            "openai/gpt-6.2-astra-2026-05",
+            "gpt-6.3",
+            "gpt-7",
+        ] {
+            assert!(
+                openai_model_uses_cached_developer_instructions(model),
+                "{model} should use cached developer instructions"
+            );
+        }
+        for model in [
+            "gpt-6.1-terra",
+            "gpt-6-luna",
+            "gpt-6",
+            "gpt-5.2",
+            "gpt-5.6",
+            "o3",
+            "qwen3-max",
+        ] {
+            assert!(
+                !openai_model_uses_cached_developer_instructions(model),
+                "{model} must keep the legacy instructions shape"
+            );
+        }
+    }
+
+    #[test]
+    fn system_prompt_becomes_leading_developer_message_when_requested() {
+        let converted = anthropic_request_to_openai_response_with_options(
+            &json!({
+                "system": "You are helpful.",
+                "messages": [{ "role": "user", "content": "hello" }]
+            }),
+            &OpenAiResponsesRequestOptions {
+                system_as_developer_message: true,
+                ..Default::default()
+            },
+        );
+
+        assert!(converted.get("instructions").is_none());
+        assert_eq!(
+            converted["input"][0],
+            json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "You are helpful." }]
+            })
+        );
+        assert_eq!(converted["input"][1]["role"], json!("user"));
+    }
+
+    #[test]
+    fn empty_system_prompt_does_not_create_a_developer_message() {
+        let converted = anthropic_request_to_openai_response_with_options(
+            &json!({
+                "system": [{ "type": "text", "text": "   " }],
+                "messages": [{ "role": "user", "content": "hello" }]
+            }),
+            &OpenAiResponsesRequestOptions {
+                system_as_developer_message: true,
+                ..Default::default()
+            },
+        );
+
+        assert!(converted.get("instructions").is_none());
+        assert_eq!(converted["input"].as_array().unwrap().len(), 1);
+        assert_eq!(converted["input"][0]["role"], json!("user"));
     }
 
     #[test]

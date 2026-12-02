@@ -706,89 +706,16 @@ pub(super) async fn anthropic_count_tokens(
     };
     record_network_ingress(&state, "anthropic", body_len);
 
-    fn estimate_count_tokens(value: &Value) -> usize {
-        fn text_tokens(text: &str) -> usize {
-            text.len().div_ceil(3).max(1)
-        }
-
-        // Image/document blocks carry a base64 `source` blob that is not
-        // prompt text. Counting it as text (len/3) turns one screenshot into
-        // hundreds of thousands of tokens and makes clients such as Claude
-        // Code compact long before the real context is full. Use a per-
-        // attachment estimate instead — mirrors the `source` skip in
-        // `cc_gw_core::routing::estimate_token_budget`.
-        const IMAGE_TOKENS: usize = 1_600;
-        // Base64 documents (PDFs) scale with page count, so a flat estimate
-        // badly under-reports long files and lets clients skip compaction.
-        // Derive from the decoded payload size (~50 bytes per output token)
-        // with a small-document floor; URL/file-id documents keep the floor
-        // because their size is unknown, and the cap keeps a pathological
-        // payload from producing an absurd number.
-        const DOCUMENT_TOKENS_MIN: usize = 2_000;
-        const DOCUMENT_TOKENS_MAX: usize = 1_000_000;
-        fn document_tokens(source: Option<&Value>) -> usize {
-            let bytes = source
-                .and_then(|value| value.get("data"))
-                .and_then(Value::as_str)
-                .map(|data| data.len().saturating_mul(3) / 4)
-                .unwrap_or(0);
-            bytes
-                .div_ceil(50)
-                .clamp(DOCUMENT_TOKENS_MIN, DOCUMENT_TOKENS_MAX)
-        }
-
-        match value {
-            Value::Null => 0,
-            Value::Bool(_) => 1,
-            Value::Number(_) => 2,
-            Value::String(text) => text_tokens(text),
-            Value::Array(values) => {
-                values.iter().map(estimate_count_tokens).sum::<usize>() + values.len() + 2
-            }
-            Value::Object(map) => {
-                let block_type = map.get("type").and_then(Value::as_str);
-                if matches!(block_type, Some("image") | Some("document")) {
-                    let source = map.get("source");
-                    let source_is_text = block_type == Some("document")
-                        && source
-                            .and_then(|value| value.get("type"))
-                            .and_then(Value::as_str)
-                            == Some("text");
-                    let attachment_tokens = if block_type == Some("image") {
-                        IMAGE_TOKENS
-                    } else if source_is_text {
-                        // A text document keeps its body in `source.data`, not
-                        // in a base64 blob — count it as text instead of
-                        // charging the document estimate.
-                        source
-                            .and_then(|value| value.get("data"))
-                            .and_then(Value::as_str)
-                            .map(text_tokens)
-                            .unwrap_or(DOCUMENT_TOKENS_MIN)
-                    } else {
-                        document_tokens(source)
-                    };
-                    return attachment_tokens
-                        + map
-                            .iter()
-                            .filter(|(key, _)| *key != "source")
-                            .map(|(key, value)| text_tokens(key) + estimate_count_tokens(value) + 2)
-                            .sum::<usize>()
-                        + 2;
-                }
-                map.iter()
-                    .map(|(key, value)| text_tokens(key) + estimate_count_tokens(value) + 2)
-                    .sum::<usize>()
-                    + 2
-            }
-        }
-    }
+    let input_tokens = cc_gw_core::tokens::estimate_request_tokens(
+        &body,
+        cc_gw_core::tokens::TokenEstimateOptions::count_tokens(),
+    );
 
     json_response_with_network(
         &state,
         "anthropic",
         StatusCode::OK,
-        &json!({ "input_tokens": estimate_count_tokens(&body) }),
+        &json!({ "input_tokens": input_tokens }),
     )
 }
 
@@ -941,6 +868,19 @@ fn is_official_openai_base_url(base_url: &str) -> bool {
     };
     host.eq_ignore_ascii_case("api.openai.com")
         || host.to_ascii_lowercase().ends_with(".api.openai.com")
+}
+
+/// Rollback switch for the GPT-6.2+ system-prompt placement change. Enabled by
+/// default; set `CC_GW_RESPONSES_DEVELOPER_INSTRUCTIONS=0` to fall back to
+/// top-level `instructions` without rebuilding.
+fn responses_developer_instructions_enabled() -> bool {
+    match std::env::var("CC_GW_RESPONSES_DEVELOPER_INSTRUCTIONS") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
 }
 
 /// Classify an OpenAI-protocol target for capability normalization. The
@@ -1207,6 +1147,7 @@ fn build_request_body_for_target(
     reasoning_context: Option<&ReasoningSignatureContext>,
 ) -> Value {
     let native_responses = provider_type == "openai-responses";
+    let target_policy = openai_target_policy(&provider_base_url, request_protocol, target_protocol);
     let mut converted = match (request_protocol, target_protocol) {
         (ProviderProtocol::AnthropicMessages, ProviderProtocol::OpenAiChatCompletions) => {
             anthropic_request_to_openai_chat(original_body)
@@ -1224,6 +1165,14 @@ fn build_request_body_for_target(
                     reasoning_context: reasoning_context.cloned(),
                     include_encrypted_reasoning: native_responses,
                     store: native_responses.then_some(false),
+                    // GPT-6.2+ bills top-level `instructions` as uncached
+                    // input; keep reusable system prompts in the cacheable
+                    // prefix. Limited to confirmed official targets.
+                    system_as_developer_message: target_policy == OpenAiTargetPolicy::Official
+                        && cc_gw_core::convert::openai_model_uses_cached_developer_instructions(
+                            target_model,
+                        )
+                        && responses_developer_instructions_enabled(),
                 },
             )
         }
@@ -1256,7 +1205,6 @@ fn build_request_body_for_target(
     // Runs before the compatibility downgrades so their deliberate rewrites
     // (e.g. `max_completion_tokens` back to `max_tokens`) win instead of being
     // undone here.
-    let target_policy = openai_target_policy(&provider_base_url, request_protocol, target_protocol);
     // Cross-protocol conversion authors the reasoning parameter. If the target
     // model has no confirmed ladder (third-party names, fine-tunes, Azure
     // deployment aliases), forwarding it would guess at an unsupported field;
@@ -4684,6 +4632,67 @@ mod tests {
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}]
         }));
         assert!(usage.is_none());
+    }
+
+    #[test]
+    fn gpt_6_2_official_responses_puts_system_in_cached_input_prefix() {
+        let body = json!({
+            "system": "Stable instructions",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let converted = build_request_body_for_target(
+            &body,
+            ProviderProtocol::AnthropicMessages,
+            ProviderProtocol::OpenAiResponses,
+            "openai",
+            "openai",
+            "https://api.openai.com/v1",
+            "gpt-6.2-sol",
+            false,
+            false,
+            None,
+        );
+        assert!(converted.get("instructions").is_none());
+        assert_eq!(converted["input"][0]["role"], json!("developer"));
+        assert_eq!(
+            converted["input"][0]["content"][0]["text"],
+            json!("Stable instructions")
+        );
+        assert_eq!(converted["input"][1]["role"], json!("user"));
+    }
+
+    #[test]
+    fn older_or_third_party_responses_targets_keep_instructions() {
+        for (base_url, model) in [
+            ("https://api.openai.com/v1", "gpt-5.6"),
+            ("https://api.openai.com/v1", "gpt-6.1-terra"),
+            ("https://relay.example.com/v1", "gpt-6.2-sol"),
+        ] {
+            let body = json!({
+                "system": "Stable instructions",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            let converted = build_request_body_for_target(
+                &body,
+                ProviderProtocol::AnthropicMessages,
+                ProviderProtocol::OpenAiResponses,
+                "test-provider",
+                "openai",
+                base_url,
+                model,
+                false,
+                false,
+                None,
+            );
+            assert_eq!(
+                converted.get("instructions"),
+                Some(&json!("Stable instructions")),
+                "{model} at {base_url} must keep legacy instructions"
+            );
+            assert_ne!(converted["input"][0]["role"], json!("developer"));
+        }
     }
 
     #[test]

@@ -277,32 +277,13 @@ pub fn endpoint_routing<'a>(
 }
 
 fn estimate_token_budget(request_body: &serde_json::Value) -> usize {
-    fn walk(value: &serde_json::Value) -> usize {
-        match value {
-            serde_json::Value::Null => 0,
-            serde_json::Value::Bool(_) => 1,
-            serde_json::Value::Number(_) => 2,
-            serde_json::Value::String(text) => text.len() / 4 + 1,
-            serde_json::Value::Array(values) => values.iter().map(walk).sum(),
-            serde_json::Value::Object(map) => {
-                // base64 image/document payloads massively inflate the estimate
-                // and can silently reroute model-less requests to the long-context
-                // default. Skip the `source` blob of such blocks (it carries the
-                // base64 data, not prompt text).
-                let block_type = map.get("type").and_then(serde_json::Value::as_str);
-                if matches!(block_type, Some("image") | Some("document")) {
-                    map.iter()
-                        .filter(|(k, _)| *k != "source")
-                        .map(|(_, v)| walk(v))
-                        .sum()
-                } else {
-                    map.values().map(walk).sum()
-                }
-            }
-        }
-    }
-
-    walk(request_body)
+    // Shared traversal with the `count_tokens` endpoint so media, tool history,
+    // and opaque reasoning envelopes are classified the same way. Routing uses
+    // a coarser divisor and no structural overhead; see `crate::tokens`.
+    crate::tokens::estimate_request_tokens(
+        request_body,
+        crate::tokens::TokenEstimateOptions::routing(),
+    )
 }
 
 pub fn resolve_route(
@@ -608,7 +589,23 @@ mod tests {
         AggregateMemberConfig, CustomEndpointConfig, DefaultsConfig, EndpointPathConfig,
         ProviderModelConfig,
     };
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use serde_json::json;
+
+    fn reasoning_envelope(encrypted_len: usize) -> String {
+        let payload = json!({
+            "v": 1,
+            "item": {
+                "type": "reasoning",
+                "encrypted_content": "A".repeat(encrypted_len),
+                "summary": []
+            }
+        });
+        format!(
+            "ccgw-r1.{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap())
+        )
+    }
 
     fn provider(id: &str, model: &str) -> ProviderConfig {
         ProviderConfig {
@@ -1213,6 +1210,54 @@ mod tests {
             }
             other => panic!("expected LongContextDefault, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn opaque_reasoning_envelopes_do_not_trigger_long_context_default() {
+        let mut config = GatewayConfig::default();
+        config.providers = vec![
+            provider("background", "bg-model"),
+            provider("completion", "cmp-model"),
+        ];
+        let anthropic = config.endpoint_routing.get_mut("anthropic").unwrap();
+        anthropic.defaults.background = Some("background:bg-model".to_string());
+        anthropic.defaults.completion = Some("completion:cmp-model".to_string());
+        // Default threshold (60K): 30 × 7 KiB envelopes would clear it if the
+        // outer Base64/HMAC bytes were counted as prompt text.
+        assert_eq!(anthropic.defaults.long_context_threshold, 60_000);
+
+        let messages: Vec<serde_json::Value> = (0..30)
+            .map(|_| {
+                json!({
+                    "role": "assistant",
+                    "content": [{
+                        "type": "thinking",
+                        "thinking": "",
+                        "signature": reasoning_envelope(7_000)
+                    }]
+                })
+            })
+            .collect();
+        let body = json!({
+            "messages": messages,
+            "system": "stable instructions"
+        });
+
+        let (target, reason) = resolve_route_with_reason(
+            &config,
+            GatewayEndpoint::Anthropic,
+            ProviderProtocol::AnthropicMessages,
+            &body,
+            None,
+            false,
+        )
+        .expect("resolve completion default");
+
+        assert_eq!(target.provider_id, "completion");
+        assert!(
+            matches!(reason, RouteMatchReason::CompletionDefault),
+            "opaque envelopes alone must not reroute to background: {reason:?}"
+        );
     }
 
     #[test]

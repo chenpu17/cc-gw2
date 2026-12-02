@@ -165,6 +165,14 @@ Dashboard 与事件流接口补充说明：
   `redacted_thinking`，流式下通过 `signature_delta` 与
   `redacted_thinking` 块下发。无签名的客户端 `thinking` 文本不会被伪造为
   reasoning item，避免把普通文本冒充上游加密推理状态。
+- 对已确认的官方 OpenAI GPT-6.2+ 目标（如 `gpt-6.2-sol` /
+  `gpt-6.2-astra`），Anthropic→Responses 转换把 `system` 放到 `input`
+  首项的 `developer` message，而不是顶层 `instructions`：GPT-6.2 起顶层
+  instructions 位于 input 之后、按未缓存输入计费，放进 input 才能留在
+  可缓存前缀中。指令内容、顺序与角色语义保持不变，不会同时写入
+  `instructions`；空 system 不生成消息。旧模型、第三方兼容端点与原生
+  Responses 请求保持原行为。可用
+  `CC_GW_RESPONSES_DEVELOPER_INSTRUCTIONS=0` 回滚到顶层 instructions。
 - OpenAI Chat Completions 目标的推理参数是扁平 `reasoning_effort`：Anthropic
   请求的 `thinking.budget_tokens`（≤1024 → `low`，≤8192 → `medium`，其余
   `high`）或 `output_config.effort` 会映射为该字段，再按目标模型阶梯收敛；
@@ -181,6 +189,13 @@ Dashboard 与事件流接口补充说明：
 - `count_tokens` 使用本地启发式估算（不调用上游 tokenizer）：图片按固定
   估算、Base64 文档按解码体积缩放、其余结构按字段与文本长度估算；结果偏
   保守，用于驱动客户端 `/compact` 时机，不承诺与官方计数逐 token 一致。
+  该估算与路由的 long-context 阈值共用同一套遍历：仅在合法的
+  `thinking.signature` / `redacted_thinking.data`（以及原生 Responses
+  `reasoning.encrypted_content`）位置识别结构完整的 `ccgw-r1.` /
+  `ccgw-r2.` 信封，按其可见 summary 加有界密文估算计费，不再把外层
+  Base64/HMAC 字节当普通文本。估算不做认证（转换路径仍校验 HMAC 与
+  scope）；畸形、超限、外部或普通文本中的同前缀字符串仍按文本保守计数，
+  不能借前缀获得折扣或绕过请求体限制。
 
 ## 7. OpenAI 风格数据平面接口
 
