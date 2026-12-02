@@ -9760,12 +9760,18 @@ async fn provider_rpm_limit_returns_429_with_retry_after_and_records_event() {
         .await
         .expect("send second request");
     assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        rejected
-            .headers()
-            .get(header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok()),
-        Some("60")
+    // Retry-After is the remaining RPM window: 60s minus however much of it
+    // the first request already consumed. Assert a sane range rather than an
+    // exact second, which races on serialized/slow CI runners.
+    let retry_after = rejected
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .expect("retry-after header present");
+    let retry_after: u64 = retry_after.parse().expect("retry-after is an integer");
+    assert!(
+        (1..=60).contains(&retry_after),
+        "retry-after out of range: {retry_after}"
     );
 
     let rejected_body: Value = rejected.json().await.expect("decode rejected response");

@@ -10,9 +10,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
+        # `ubuntu-latest` now resolves to Ubuntu 26.04, which this Playwright
+        # release does not support for Chromium, so pin the Linux runner
+        # explicitly. `linux` gates the Playwright/E2E steps without relying on
+        # the runner label string.
+        include:
+          - os: ubuntu-24.04
+            linux: true
+          - os: macos-latest
+            linux: false
 
     steps:
       - name: Checkout
@@ -45,15 +51,15 @@ jobs:
         run: pnpm build
 
       - name: Install Playwright Chromium
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.linux
         run: pnpm exec playwright install --with-deps chromium
 
       - name: Run Web UI E2E Core
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.linux
         run: pnpm test:e2e:web:core
 
       - name: Run Web UI E2E Hardening
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.linux
         run: pnpm test:e2e:web:hardening
 
       - name: Smoke test CLI
