@@ -86,6 +86,37 @@ CC_GW_REAL_REASONING_BUDGET_USD=0.15 pnpm smoke:real-api --reasoning-probe --jso
 
 发送一次 `thinking.budget_tokens=12000`（映射为 `high` effort）的困难推理请求，断言网关日志出现非零 `reasoning` tokens，且响应文本非空。简单任务即使开启推理也可能返回 0，因此必须用真正需要推理的 prompt。默认预算 `CC_GW_REAL_REASONING_BUDGET_USD=0.15`。
 
+### 2.4 表面矩阵（全入口 / 全转换方向 / 路由与故障）
+
+```bash
+CC_GW_REAL_API_OPT_IN=1 OPENAI_API_KEY='...' OPENAI_BASE_URL='...' \
+CC_GW_REAL_MODEL='gpt-6.2-sol' CC_GW_REAL_SURFACE_BUDGET_USD=0.3 \
+pnpm smoke:real-api --surface-probe --json
+```
+
+在同一个隔离网关里配置 Responses、Chat、聚合三类 provider，并用端点级 `modelRoutes` 绑定别名，单次运行覆盖：
+
+| # | 检查 |
+| --- | --- |
+| 1–2 | 原生 Responses：非流式 / 流式（`response.completed`） |
+| 3–4 | 原生 Chat Completions：非流式 / 流式 |
+| 5 | Anthropic 入口 → Chat 上游：请求与 SSE 双向转换 |
+| 6 | Chat 入口命中 `openai-responses` 类型的 provider（网关按设计保持 Chat 线协议） |
+| 7 | Claude 模型精确别名与 `claude-*` 通配别名 |
+| 8 | Responses 原生函数工具：`function_call` 返回 + `function_call_output` 回放 |
+| 8b | Anthropic 入口 → Responses 上游工具调用与 `tool_result` 回放（Claude Code 路径） |
+| 9 | Chat 表面 `reasoning_effort=high` 的非零 reasoning tokens |
+| 10 | 上游错误透传（未知模型 → 404 与错误信息保留） |
+| 11 | 聚合 provider 首成员失败 → 次成员接管、后端健康计数、`provider_failover` 事件 |
+| 12 | 下游 Key 作用域的 `prompt_cache_key`：A 写/读、B 冷启动、A 再次命中 |
+| 13 | 请求日志覆盖两类入口并复算估算费用 |
+
+已知上游约束（`gpt-6.2-sol`）：
+
+- 开启推理时 `/v1/chat/completions` 不接受函数工具，且该模型不接受 `reasoning_effort=none`，因此 Chat 入口无法承载工具调用；工具矩阵走 Responses 与 Anthropic→Responses 两条路径。
+- `infer_target_protocol` 有意把 OpenAI 客户端保持在自身线协议内，Chat↔Responses 之间不会做协议转换；检查 6 只验证“Chat 入口可达 Responses 类型 provider”，不代表跨协议转换。
+- 若中转不校验 bearer（任意 Key 均可），上游 401 无法真实构造；探针改用未知模型 404 验证错误透传（状态码与 message 保留，OpenAI `code` 会被 Anthropic 错误信封替换）。
+
 ## 3. L2：真实 Claude Code 会话
 
 1. 用隔离目录启动网关，避免污染日常数据：

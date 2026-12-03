@@ -12,7 +12,7 @@
 - Provider：cc-gw2 OpenAI 原生透传中转（转发官方 GPT-6.2，请求接近原样；host 不入库）
 - effective reasoning effort：上游默认（响应显示 `medium`）
 - streaming：L1 首轮 stream，次轮 non-stream；Claude Code 全部 stream
-- 预算上限：L1 $0.05、缓存探针 $0.2、Claude Code $0.15、推理探针 $0.15、`/compact` $0.8、Subagent $0.4、失败重试 $0.3
+- 预算上限：L1 $0.05、缓存探针 $0.2、Claude Code $0.15、推理探针 $0.15、`/compact` $0.8、Subagent $0.4、失败重试 $0.3、表面矩阵 $0.3
 
 ## 执行层级
 
@@ -24,6 +24,7 @@
 - [x] L3 长上下文 240K（256K 档）
 - [x] 非零 reasoning tokens 路径
 - [x] `/compact`、Subagent、失败重试专项
+- [x] 表面矩阵（全入口 / 转换方向 / 路由与故障）
 
 ## L1 结果
 
@@ -171,6 +172,37 @@
 - 该场景覆盖客户端对失败工具结果的重试闭环，不是网关上游故障切换。
 
 
+## 表面矩阵结果
+
+同一隔离网关 + 同一中转 + `gpt-6.2-sol`，一次运行 19 次请求，估算费用 $0.099848（上限 $0.3）。
+
+| 检查 | 结果 |
+| --- | --- |
+| Responses 非流式 / 流式 | 文本与 `response.completed` 正常；usage 可读 |
+| Chat 非流式 / 流式 | 文本与 `[DONE]` 正常 |
+| Anthropic → Chat 流式 | `stop_reason=end_turn`，跨协议 SSE 文本正常 |
+| Chat 入口命中 `openai-responses` provider | 200；网关按设计保持 Chat 线协议 |
+| Claude 精确 / 通配别名 | 均命中并返回预期文本 |
+| Responses 原生工具 | `get_time` `function_call` + `function_call_output` 回放通过 |
+| Anthropic → Responses 工具 | `tool_use` 返回，`tool_result` 回放通过（Claude Code 路径） |
+| Chat reasoning | `reasoning_tokens=512`（非零） |
+| 上游错误透传 | 未知模型返回 404，message 保留；OpenAI `code` 被替换为 Anthropic 错误信封 |
+| 聚合降级 | 首成员 404 → 次成员接管，`backendFailures=1`，`provider_failover` 事件 1 条 |
+| 请求日志 | 覆盖 `anthropic` 与 `openai` 两类入口，共 19 条 |
+
+`prompt_cache_key` 下游 Key 作用域（同一 ~5K 前缀）：
+
+| 请求 | Key | input | cache read | cache write |
+| --- | --- | ---: | ---: | ---: |
+| A1 | A | 5034 | 0 | 5031 |
+| A2 | A | 5034 | 5031 | 0 |
+| B1 | B | 5034 | 0 | 5031 |
+| A3 | A | 5034 | 5031 | 0 |
+
+A 键写后读命中；B 键独立冷启动；切回 A 再次命中，说明派生键按下游 Key 正确隔离。
+
+已知上游约束：`gpt-6.2-sol` 在开启推理时拒绝 `/v1/chat/completions` 的函数工具，也不接受 `reasoning_effort=none`，因此工具调用只能走 Responses 或 Anthropic→Responses；网关的 `infer_target_protocol` 有意不在 Chat 与 Responses 之间做协议转换。另外该中转不校验 bearer（任意 Key 均被接受），无法构造真实 401，错误透传改用未知模型 404 验证。
+
 ## 推理 token 探针结果
 
 单次困难推理请求（`thinking.budget_tokens=12000` → `high`）：
@@ -185,11 +217,11 @@
 ## 未验证 / 风险
 
 - 未直连官方 `api.openai.com`；中转为 cc-gw2 OpenAI 透传，请求接近原样，但仍多一跳，官方端点复测仍需执行。
-- 240K、`/compact`、Subagent 与失败重试已通过；网关侧上游故障切换（cooldown/重试链）未在真实上游演练，仍由 Rust/Playwright 覆盖。
+- 240K、`/compact`、Subagent 与失败重试已通过；网关侧上游故障切换（聚合 provider + cooldown/健康计数/`provider_failover` 事件）已在真实上游演练，通过未知模型 404 触发首成员失败。真实 401 无法在该中转构造（不校验 bearer），由 Rust/Playwright 覆盖。
 - 费用为估算；未与官方账单/额度对账。
 - 第三方中转的 `developer` 支持需按 provider 确认，默认仍保持顶层 instructions。
 - `prompt_cache_key` 的网关实现已验证，但只在当前中转 + `gpt-6.2-sol` 上复测；其他上游是否接受仍由 provider 开关控制。
 
 ## 结论
 
-L1、L2（程序化 Claude Code）与 L3 的 32K/128K/240K 长上下文缓存通过；缓存写/读与 TTL 分项在真实 usage 下被网关正确记录；Phase A 的缓存收益在中转 A/B 上可见；Phase B 已实现 opt-in、按作用域派生且跨重启稳定的 `prompt_cache_key`，并在真实中转上完成冷/热复验；非零 reasoning tokens、`/compact`（压缩后保留关键信息并显著缩小上下文）、Subagent（父→子→父、`Agent` 工具）与失败工具结果重试均已通过。仍待执行：直连官方端点复测、官方账单/额度对账；#8 在这些项完成前保持开启。
+L1、L2（程序化 Claude Code）与 L3 的 32K/128K/240K 长上下文缓存通过；缓存写/读与 TTL 分项在真实 usage 下被网关正确记录；Phase A 的缓存收益在中转 A/B 上可见；Phase B 已实现 opt-in、按作用域派生且跨重启稳定的 `prompt_cache_key`，并在真实中转上完成冷/热复验；非零 reasoning tokens、`/compact`（压缩后保留关键信息并显著缩小上下文）、Subagent（父→子→父、`Agent` 工具）与失败工具结果重试均已通过。表面矩阵进一步覆盖两类入口的原生/流式、Anthropic→Chat 与 Anthropic→Responses 转换、精确/通配路由、Responses 与 Anthropic 工具回放、Chat reasoning、上游错误透传、聚合降级（健康计数与事件）以及下游 Key 作用域缓存隔离。仍待执行：直连官方端点复测、官方账单/额度对账；#8 在这些项完成前保持开启。
