@@ -25,6 +25,18 @@ export type OverviewStatsSection = {
   reasoningTokens?: number
   avgLatencyMs: number
   errorCount: number
+  /** Observed 2xx / 429 / terminal-failure counts over the window (v0.18+). */
+  okRequests?: number
+  rateLimitedRequests?: number
+  failedRequests?: number
+  /** No status and no error yet: in flight, excluded from successRate. */
+  pendingRequests?: number
+  /** Backend-defined completed success rate (0..1); null when no determinate
+   * request. Optional for backward compatibility with older gateways. */
+  successRate?: number | null
+  /** Backend-defined cache read / canonical total input (0..1); null when
+   * input usage is unknown. Optional for older gateways. */
+  cacheReadRatio?: number | null
 } & OverviewCostFields
 
 export interface DailyMetric {

@@ -185,17 +185,17 @@ export function TodaySummaryBand({
   const costCurrency = overview?.costCurrency
   const unpriced = today?.unpricedRequests ?? 0
 
-  const errorRate = requests > 0 ? (errorCount / requests) * 100 : 0
-  const yesterdayErrorRate =
-    yesterday && (yesterday.requests ?? 0) > 0
-      ? (yesterday.errorCount / yesterday.requests) * 100
-      : undefined
-  // 成功率 = 100 - 错误率；无流量时没有可展示的分母，显示破折号而不是误导性的 0%。
-  const successRate = requests > 0 ? 100 - errorRate : undefined
+  // 成功率与缓存比例由后端统一口径计算（见 cc-gw-core observability.rs）：
+  // - successRate = 2xx / (2xx + 429 + 终态失败)，pending 不计入分母；
+  // - cacheReadRatio = cache_read / 规范总输入（inputTokens 已含缓存，不再相加）。
+  // 无有效计量/无终态请求时后端返回 null，卡片显示破折号而不是臆造的 0%。
+  const successRate =
+    today?.successRate != null ? today.successRate * 100 : undefined
   const yesterdaySuccessRate =
-    yesterdayErrorRate !== undefined ? 100 - yesterdayErrorRate : undefined
-  const hitBase = cacheRead + inputTokens
-  const hitRate = hitBase > 0 ? (cacheRead / hitBase) * 100 : 0
+    yesterday?.successRate != null ? yesterday.successRate * 100 : undefined
+  const cacheReadRatio =
+    today?.cacheReadRatio != null ? today.cacheReadRatio * 100 : undefined
+  const failureRate = successRate !== undefined ? 100 - successRate : 0
 
   // Relative % change vs yesterday. Returns undefined when yesterday is missing
   // or zero — MetricCard hides the delta chip entirely when delta is undefined,
@@ -209,10 +209,10 @@ export function TodaySummaryBand({
     value !== undefined && Math.abs(value) >= 0.05
       ? { value, invertColor: invert, format: formatDeltaPct }
       : undefined
-  // Success rate is undefined when there's no traffic today, so a delta vs a
-  // missing baseline would be noise — suppress it.
+  // Success rate is undefined when there's no determinate request today, so a
+  // delta vs a missing baseline would be noise — suppress it.
   const successRateDelta =
-    requests > 0 ? relDelta(successRate, yesterdaySuccessRate) : undefined
+    successRate !== undefined ? relDelta(successRate, yesterdaySuccessRate) : undefined
   // `cost === null` means unpriced, not free: comparing it as 0 against a
   // priced yesterday would render a misleading -100% "cost dropped" chip next
   // to the em-dash value. Only compare when both sides have a price.
@@ -241,9 +241,9 @@ export function TodaySummaryBand({
         value={
           successRate === undefined ? (
             '—'
-          ) : errorRate >= 1 ? (
+          ) : failureRate >= 1 ? (
             // A single failure in a large sample shouldn't paint 99.9% red:
-            // only flag the metric once the error share reaches 1%.
+            // only flag the metric once the failure share reaches 1%.
             <span className="text-destructive">{successRate.toFixed(1)}%</span>
           ) : (
             `${successRate.toFixed(1)}%`
@@ -288,9 +288,13 @@ export function TodaySummaryBand({
       <MetricCard
         size="md"
         label={t('dashboard.cards.todayCacheHit')}
-        // 主值是命中率而非 token 数：无样本（hitBase = 0）时按未知口径显示破折号。
-        value={hitBase > 0 ? `${hitRate.toFixed(1)}%` : '—'}
-        hint={hitBase > 0 ? t('dashboard.cards.cacheReadHint', { value: cacheRead.toLocaleString() }) : undefined}
+        // 主值是后端算好的命中率；无有效计量（ratio 为 null）时按未知口径显示破折号。
+        value={cacheReadRatio !== undefined ? `${cacheReadRatio.toFixed(1)}%` : '—'}
+        hint={
+          cacheReadRatio !== undefined
+            ? t('dashboard.cards.cacheReadHint', { value: cacheRead.toLocaleString() })
+            : undefined
+        }
         valueTestId="dashboard-today-value-cache-read"
       />
       <MetricCard

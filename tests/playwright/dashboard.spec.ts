@@ -242,6 +242,11 @@ function overviewSection(
   outputTokens: number,
   errorCount: number
 ) {
+  // Mirror the backend contract for the derived metrics: successRate is
+  // 2xx / (2xx + 429 + failed) with pending excluded (none in these fixtures),
+  // and cacheReadRatio is null until input usage is metered.
+  const okRequests = Math.max(requests - errorCount, 0)
+  const completedRequests = requests
   return {
     requests,
     inputTokens,
@@ -250,7 +255,13 @@ function overviewSection(
     cachedTokens: 0,
     cacheReadTokens: 0,
     cacheCreationTokens: 0,
-    avgLatencyMs: 0
+    avgLatencyMs: 0,
+    okRequests,
+    rateLimitedRequests: 0,
+    failedRequests: errorCount,
+    pendingRequests: 0,
+    successRate: completedRequests > 0 ? okRequests / completedRequests : null,
+    cacheReadRatio: inputTokens > 0 ? 0 : null
   }
 }
 

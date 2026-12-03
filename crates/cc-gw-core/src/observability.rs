@@ -168,7 +168,24 @@ pub struct MetricsOverviewSection {
     pub cache_write_12h_tokens: i64,
     pub reasoning_tokens: i64,
     pub avg_latency_ms: i64,
+    /// 任意错误信号（error 非空或 status_code >= 400）的请求数，保留给日志入口。
     pub error_count: i64,
+    /// 已观测到的 2xx 成功请求数（与模型工作台 `okRequests` 同口径）。
+    pub ok_requests: i64,
+    /// 已观测到的 429 限流请求数（与模型工作台 `rateLimitedRequests` 同口径）。
+    pub rate_limited_requests: i64,
+    /// 终态失败：4xx/5xx 非 429，或无状态码但有 error（与模型工作台同口径）。
+    pub failed_requests: i64,
+    /// 无状态码且无 error 的请求：仍在进行中或未回写，不计入成功率分母。
+    pub pending_requests: i64,
+    /// 完成态成功率 = ok / (ok + rate_limited + failed)，取值 0.0–1.0。
+    /// pending 被排除；没有任何可判定终态的请求时为 null（而不是 100%）。
+    pub success_rate: Option<f64>,
+    /// 缓存读取比例 = cache_read_tokens / input_tokens，取值 0.0–1.0。
+    /// `input_tokens` 是已包含 cache read/write 的规范总输入，因此不再把
+    /// cache read 加回分母；总输入为 0（无 usage 或空窗口）时为 null。
+    /// 不做 clamp：异常数据（read > input）保留 > 1.0 暴露问题，而不是掩盖。
+    pub cache_read_ratio: Option<f64>,
     /// 范围内已计价请求的成本和（展示货币）；无任何已计价请求时为 null。
     pub cost: Option<f64>,
     /// 范围内未计价（无价模型 / input 未知）的请求数。
@@ -1134,7 +1151,12 @@ fn request_log_metrics_section(
        COALESCE(SUM(COALESCE(reasoning_tokens, 0)), 0),
        COALESCE(SUM(COALESCE(latency_ms, 0)), 0),
        COUNT(latency_ms),
-       COALESCE(SUM(CASE WHEN (error IS NOT NULL OR status_code >= 400) THEN 1 ELSE 0 END), 0)
+       COALESCE(SUM(CASE WHEN (error IS NOT NULL OR status_code >= 400) THEN 1 ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN (status_code >= 400 AND status_code != 429)
+                          OR (status_code IS NULL AND error IS NOT NULL)
+                    THEN 1 ELSE 0 END), 0)
      FROM request_logs";
     let map_row = |row: &rusqlite::Row<'_>| {
         Ok((
@@ -1150,6 +1172,9 @@ fn request_log_metrics_section(
             row.get::<_, i64>(9)?,
             row.get::<_, i64>(10)?,
             row.get::<_, i64>(11)?,
+            row.get::<_, i64>(12)?,
+            row.get::<_, i64>(13)?,
+            row.get::<_, i64>(14)?,
         ))
     };
     let row = match (range, endpoint) {
@@ -1172,8 +1197,22 @@ fn request_log_metrics_section(
     };
     let (cost, unpriced_requests) =
         request_log_metrics_section_cost(conn, range, endpoint, pricing)?;
+    let requests = row.0;
+    let ok_requests = row.12;
+    let rate_limited_requests = row.13;
+    let failed_requests = row.14;
+    // Three buckets are mutually exclusive (2xx / 429 / terminal failure);
+    // whatever remains has neither status nor error and is still pending.
+    let pending_requests =
+        (requests - ok_requests - rate_limited_requests - failed_requests).max(0);
+    let completed_requests = ok_requests + rate_limited_requests + failed_requests;
+    let success_rate =
+        (completed_requests > 0).then(|| ok_requests as f64 / completed_requests as f64);
+    // input_tokens is canonical total input (already includes cache read/write);
+    // adding cache_read_tokens back would count cached tokens twice.
+    let cache_read_ratio = (row.1 > 0).then(|| row.4 as f64 / row.1 as f64);
     Ok(MetricsOverviewSection {
-        requests: row.0,
+        requests,
         input_tokens: row.1,
         output_tokens: row.2,
         cached_tokens: row.3,
@@ -1184,6 +1223,12 @@ fn request_log_metrics_section(
         reasoning_tokens: row.8,
         avg_latency_ms: if row.10 > 0 { row.9 / row.10 } else { 0 },
         error_count: row.11,
+        ok_requests,
+        rate_limited_requests,
+        failed_requests,
+        pending_requests,
+        success_rate,
+        cache_read_ratio,
         cost,
         unpriced_requests,
     })
@@ -3315,6 +3360,206 @@ mod tests {
         // only the finalized failure counts; success and pending do not
         assert_eq!(overview.totals.error_count, 1);
         assert_eq!(overview.today.error_count, 1);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Insert one request row without finalizing it (no status, no error):
+    /// the "still pending" shape the success-rate denominator must exclude.
+    fn insert_pending_log(db_path: &std::path::Path) {
+        insert_request_log(
+            db_path,
+            &RequestLogInput {
+                timestamp: chrono::Utc::now().timestamp_millis(),
+                session_id: None,
+                source_ip: None,
+                client_kind: None,
+                user_agent: None,
+                endpoint: "anthropic".to_string(),
+                provider: "mock".to_string(),
+                model: "mock-model".to_string(),
+                client_model: None,
+                stream: false,
+                api_key_id: None,
+                api_key_name: None,
+                api_key_value: None,
+            },
+        )
+        .expect("insert pending request log");
+    }
+
+    /// Insert a finalized request row with the status/error/usage fields the
+    /// dashboard formulas depend on.
+    fn insert_finalized_log(
+        db_path: &std::path::Path,
+        status_code: Option<i64>,
+        error: Option<&str>,
+        input_tokens: Option<i64>,
+        cache_read_tokens: Option<i64>,
+        cache_creation_tokens: Option<i64>,
+    ) {
+        let id = insert_request_log(
+            db_path,
+            &RequestLogInput {
+                timestamp: chrono::Utc::now().timestamp_millis(),
+                session_id: None,
+                source_ip: None,
+                client_kind: None,
+                user_agent: None,
+                endpoint: "anthropic".to_string(),
+                provider: "mock".to_string(),
+                model: "mock-model".to_string(),
+                client_model: None,
+                stream: false,
+                api_key_id: None,
+                api_key_name: None,
+                api_key_value: None,
+            },
+        )
+        .expect("insert request log");
+        finalize_request_log(
+            db_path,
+            id,
+            &RequestLogUpdate {
+                latency_ms: Some(10),
+                status_code,
+                input_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+                error: error.map(ToString::to_string),
+                ..RequestLogUpdate::default()
+            },
+        )
+        .expect("finalize request log");
+    }
+
+    #[test]
+    fn metrics_overview_cache_read_ratio_uses_canonical_input_once() {
+        let root = std::env::temp_dir().join(format!(
+            "cc-gw2-observability-cache-ratio-tests-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let ratio_for = |name: &str,
+                         input_tokens: Option<i64>,
+                         cache_read: Option<i64>,
+                         cache_write: Option<i64>| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).expect("create scenario dir");
+            let db_path = dir.join("gateway.db");
+            initialize_database(&db_path).expect("init database");
+            insert_finalized_log(
+                &db_path,
+                Some(200),
+                None,
+                input_tokens,
+                cache_read,
+                cache_write,
+            );
+            get_metrics_overview(&db_path, None, &test_pricing())
+                .expect("query overview")
+                .today
+                .cache_read_ratio
+        };
+
+        // 100k canonical input = 90k cache read + 5k cache write + 5k uncached.
+        // Numerator: cache read (90k). Denominator: canonical input (100k),
+        // which already contains the cached tokens — reading 90.0%.
+        let mixed =
+            ratio_for("mixed", Some(100_000), Some(90_000), Some(5_000)).expect("metered ratio");
+        assert!(
+            (mixed - 0.9).abs() < 1e-9,
+            "expected 0.9 from 90k/100k, got {mixed}"
+        );
+        // The old buggy denominator did `read + input` = 190k → 47.4%.
+        assert!((mixed - 90_000.0 / 190_000.0).abs() > 1e-6);
+
+        // 100% and genuine 0% are both reported as metered values.
+        assert_eq!(
+            ratio_for("full-hit", Some(10_000), Some(10_000), Some(0)),
+            Some(1.0)
+        );
+        assert_eq!(
+            ratio_for("no-hit", Some(10_000), Some(0), Some(0)),
+            Some(0.0)
+        );
+
+        // No usage at all → unknown, not a made-up 0%.
+        assert_eq!(ratio_for("unmetered", None, None, None), None);
+
+        // Anomalous read > input is surfaced (>100%), never clamped away.
+        let anomalous =
+            ratio_for("anomalous", Some(10_000), Some(12_000), Some(0)).expect("anomalous ratio");
+        assert!(
+            (anomalous - 1.2).abs() < 1e-9,
+            "expected the anomalous 1.2 ratio, got {anomalous}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn metrics_overview_success_rate_counts_only_completed_requests() {
+        let root = std::env::temp_dir().join(format!(
+            "cc-gw2-observability-success-rate-tests-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let db_path = root.join("gateway.db");
+        initialize_database(&db_path).expect("init database");
+
+        // Only in-flight requests → no determinate outcome, so the rate is
+        // unknown rather than a misleading 100%.
+        insert_pending_log(&db_path);
+        let overview =
+            get_metrics_overview(&db_path, None, &test_pricing()).expect("query overview");
+        assert_eq!(overview.today.requests, 1);
+        assert_eq!(overview.today.pending_requests, 1);
+        assert_eq!(overview.today.success_rate, None);
+
+        // Add 2xx, 429, 5xx, cancelled (499) and one more pending row.
+        insert_finalized_log(&db_path, Some(200), None, Some(10), None, None);
+        insert_finalized_log(
+            &db_path,
+            Some(429),
+            Some("rate limited"),
+            Some(10),
+            None,
+            None,
+        );
+        insert_finalized_log(
+            &db_path,
+            Some(500),
+            Some("upstream failed"),
+            Some(10),
+            None,
+            None,
+        );
+        insert_finalized_log(
+            &db_path,
+            Some(499),
+            Some("request cancelled before completion"),
+            Some(10),
+            None,
+            None,
+        );
+        insert_pending_log(&db_path);
+
+        let overview =
+            get_metrics_overview(&db_path, None, &test_pricing()).expect("query overview");
+        assert_eq!(overview.today.requests, 6);
+        assert_eq!(overview.today.ok_requests, 1);
+        assert_eq!(overview.today.rate_limited_requests, 1);
+        // 5xx and 499 are completed but unsuccessful.
+        assert_eq!(overview.today.failed_requests, 2);
+        // The two in-flight rows stay out of the numerator and denominator.
+        assert_eq!(overview.today.pending_requests, 2);
+        let success_rate = overview.today.success_rate.expect("completed success rate");
+        // numerator = 1 ok; denominator = 1 ok + 1 rate-limited + 2 failed = 4
+        assert!(
+            (success_rate - 0.25).abs() < 1e-9,
+            "expected 1/4, got {success_rate}"
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }

@@ -76,6 +76,8 @@
 
 `/api/stats/model` 的每行（以及 Dashboard `modelStats` 中的同一个数组）additive 新增四个窗口观测计数字段：`okRequests`（2xx）、`rateLimitedRequests`（429）、`failedRequests`（除 429 外的 4xx/5xx，或无状态码但有 error）、`pendingRequests`（无状态码且无 error，视为仍在进行/未回写，由 `requests` 减去前三者推导）。这四个字段基于查询窗口内 `request_logs` 的 `status_code` / `error` 统计，属于真实流量的观测结果而非主动健康探测；429 单独计数，且不与失败重复计数。
 
+`/api/stats/overview` 三段（`totals` / `today` / `yesterday`，Dashboard `overview` 复用）additive 新增同口径的四个观测计数字段，以及两个派生比例：`successRate`（`okRequests / (okRequests + rateLimitedRequests + failedRequests)`，pending 不计入分母；无任何可判定终态请求时为 `null`）和 `cacheReadRatio`（`cacheReadTokens / inputTokens`，`inputTokens` 已是包含 cache read/write 的规范总输入，不再叠加 `cacheReadTokens`；总输入为 0 或缺失 usage 时为 `null`，异常 read > input 不做 clamp）。
+
 日志接口补充说明：
 
 - 日志项（列表与详情一致）additive 新增三个字段：`client_kind`（识别出的 agent 客户端类型，协议兜底为 `anthropic-compatible` / `openai-compatible`）、`user_agent`（截断后的原始 UA）、`error_detail`（失败请求的扩展错误上下文 JSON：失败阶段 / 完整错误链 / 上游状态码 / 截断的上游响应体 / aggregate failover 尝试链；成功请求为 null）。字段形状详见 `docs/database-schema.md`
