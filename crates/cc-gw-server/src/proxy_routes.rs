@@ -1912,14 +1912,20 @@ pub(super) async fn proxy_standard_request(
             request_log_finalizer = request_log_id.map(|log_id| {
                 RequestLogFinalizer::new(state.paths.db_path.clone(), log_id, started_instant)
             });
-            if let (Some(log_id), true) = (request_log_id, request_payload_storage) {
-                let _ = upsert_request_payload(
+            if let (Some(log_id), true) = (request_log_id, request_payload_storage)
+                && let Err(error) = upsert_request_payload(
                     &state.paths.db_path,
                     log_id,
                     &LogPayloadUpdate {
                         client_request: client_request_payload.as_deref(),
                         ..LogPayloadUpdate::default()
                     },
+                )
+            {
+                tracing::warn!(
+                    error = %error,
+                    log_id,
+                    "failed to store client request payload"
                 );
             }
         }
@@ -2022,14 +2028,20 @@ pub(super) async fn proxy_standard_request(
         } else {
             None
         };
-        if let (Some(log_id), true) = (request_log_id, request_payload_storage) {
-            let _ = upsert_request_payload(
+        if let (Some(log_id), true) = (request_log_id, request_payload_storage)
+            && let Err(error) = upsert_request_payload(
                 &state.paths.db_path,
                 log_id,
                 &LogPayloadUpdate {
                     upstream_request: upstream_request_payload.as_deref(),
                     ..LogPayloadUpdate::default()
                 },
+            )
+        {
+            tracing::warn!(
+                error = %error,
+                log_id,
+                "failed to store upstream request payload"
             );
         }
 
@@ -2174,14 +2186,20 @@ pub(super) async fn proxy_standard_request(
                             } else {
                                 None
                             };
-                        if let (Some(log_id), true) = (request_log_id, request_payload_storage) {
-                            let _ = upsert_request_payload(
+                        if let (Some(log_id), true) = (request_log_id, request_payload_storage)
+                            && let Err(error) = upsert_request_payload(
                                 &state.paths.db_path,
                                 log_id,
                                 &LogPayloadUpdate {
                                     upstream_request: retry_payload.as_deref(),
                                     ..LogPayloadUpdate::default()
                                 },
+                            )
+                        {
+                            tracing::warn!(
+                                error = %error,
+                                log_id,
+                                "failed to store retried upstream request payload"
                             );
                         }
                         break;
@@ -2315,7 +2333,7 @@ pub(super) async fn proxy_standard_request(
                 );
                 let latency_ms = elapsed_millis_since(started_instant, std::time::Instant::now());
                 if let Some(finalizer) = request_log_finalizer.as_mut() {
-                    finalizer.fail(&RequestLogUpdate {
+                    let update = RequestLogUpdate {
                         latency_ms: Some(latency_ms),
                         status_code: Some(502),
                         error: Some(failure.error.to_string()),
@@ -2330,12 +2348,14 @@ pub(super) async fn proxy_standard_request(
                         provider: Some(failure.provider_id.clone()),
                         model: Some(failure.model_id.clone()),
                         ..RequestLogUpdate::default()
-                    });
-                    let _ = increment_daily_metrics(
-                        &state.paths.db_path,
+                    };
+                    // Transport failures were never attributed to an API key.
+                    finalizer.finish_bundle(
                         &endpoint_id,
                         latency_ms,
                         &UsageStats::default(),
+                        None,
+                        &update,
                     );
                 }
                 if total_candidates > 1 {
@@ -2498,21 +2518,19 @@ pub(super) async fn proxy_standard_request(
                     model: Some(candidate.model_id.clone()),
                     ..RequestLogUpdate::default()
                 };
-                if let Some(finalizer) = request_log_finalizer.as_mut() {
-                    finalizer.finish(&update);
-                }
                 let usage_totals = usage.clone().unwrap_or_default();
-                let _ = increment_daily_metrics(
-                    &state.paths.db_path,
-                    &endpoint_id,
-                    latency_ms,
-                    &usage_totals,
-                );
-                let _ =
-                    record_api_key_usage(&state.paths.db_path, api_key_context.id, &usage_totals);
+                if let Some(finalizer) = request_log_finalizer.as_mut() {
+                    finalizer.finish_bundle(
+                        &endpoint_id,
+                        latency_ms,
+                        &usage_totals,
+                        Some(api_key_context.id),
+                        &update,
+                    );
+                }
                 let store_response_payload = response_payload_storage_enabled(&config);
-                if store_response_payload {
-                    let _ = upsert_request_payload(
+                if store_response_payload
+                    && let Err(error) = upsert_request_payload(
                         &state.paths.db_path,
                         log_id,
                         &LogPayloadUpdate {
@@ -2522,6 +2540,12 @@ pub(super) async fn proxy_standard_request(
                             client_response: client_response_payload.as_deref(),
                             ..LogPayloadUpdate::default()
                         },
+                    )
+                {
+                    tracing::warn!(
+                        error = %error,
+                        log_id,
+                        "failed to store request response payload"
                     );
                 }
             }
@@ -2598,21 +2622,19 @@ pub(super) async fn proxy_standard_request(
                     model: Some(candidate.model_id.clone()),
                     ..RequestLogUpdate::default()
                 };
-                if let Some(finalizer) = request_log_finalizer.as_mut() {
-                    finalizer.finish(&update);
-                }
                 let usage_totals = usage.clone().unwrap_or_default();
-                let _ = increment_daily_metrics(
-                    &state.paths.db_path,
-                    &endpoint_id,
-                    latency_ms,
-                    &usage_totals,
-                );
-                let _ =
-                    record_api_key_usage(&state.paths.db_path, api_key_context.id, &usage_totals);
+                if let Some(finalizer) = request_log_finalizer.as_mut() {
+                    finalizer.finish_bundle(
+                        &endpoint_id,
+                        latency_ms,
+                        &usage_totals,
+                        Some(api_key_context.id),
+                        &update,
+                    );
+                }
                 let store_response_payload = response_payload_storage_enabled(&config);
-                if store_response_payload {
-                    let _ = upsert_request_payload(
+                if store_response_payload
+                    && let Err(error) = upsert_request_payload(
                         &state.paths.db_path,
                         log_id,
                         &LogPayloadUpdate {
@@ -2622,6 +2644,12 @@ pub(super) async fn proxy_standard_request(
                             client_response: client_response_payload.as_deref(),
                             ..LogPayloadUpdate::default()
                         },
+                    )
+                {
+                    tracing::warn!(
+                        error = %error,
+                        log_id,
+                        "failed to store request response payload"
                     );
                 }
             }
@@ -2663,27 +2691,31 @@ pub(super) async fn proxy_standard_request(
                     model: Some(candidate.model_id.clone()),
                     ..RequestLogUpdate::default()
                 };
-                if let Some(finalizer) = request_log_finalizer.as_mut() {
-                    finalizer.finish(&update);
-                }
                 let usage_totals = usage.clone().unwrap_or_default();
-                let _ = increment_daily_metrics(
-                    &state.paths.db_path,
-                    &endpoint_id,
-                    latency_ms,
-                    &usage_totals,
-                );
-                let _ =
-                    record_api_key_usage(&state.paths.db_path, api_key_context.id, &usage_totals);
+                if let Some(finalizer) = request_log_finalizer.as_mut() {
+                    finalizer.finish_bundle(
+                        &endpoint_id,
+                        latency_ms,
+                        &usage_totals,
+                        Some(api_key_context.id),
+                        &update,
+                    );
+                }
                 let store_response_payload = response_payload_storage_enabled(&config);
-                if store_response_payload {
-                    let _ = upsert_request_payload(
+                if store_response_payload
+                    && let Err(error) = upsert_request_payload(
                         &state.paths.db_path,
                         log_id,
                         &LogPayloadUpdate {
                             client_response: response_payload.as_deref(),
                             ..LogPayloadUpdate::default()
                         },
+                    )
+                {
+                    tracing::warn!(
+                        error = %error,
+                        log_id,
+                        "failed to store request response payload"
                     );
                 }
             }
@@ -3973,11 +4005,8 @@ impl RequestLogFinalizer {
         }
     }
 
+    #[cfg(test)]
     fn finish(&mut self, update: &RequestLogUpdate) {
-        self.complete_with(update);
-    }
-
-    fn fail(&mut self, update: &RequestLogUpdate) {
         self.complete_with(update);
     }
 
@@ -3987,9 +4016,45 @@ impl RequestLogFinalizer {
         self.completed = true;
     }
 
+    #[cfg(test)]
     fn complete_with(&mut self, update: &RequestLogUpdate) {
         self.completed = true;
-        let _ = finalize_request_log(&self.db_path, self.log_id, update);
+        if let Err(error) = finalize_request_log(&self.db_path, self.log_id, update) {
+            tracing::warn!(
+                error = %error,
+                log_id = self.log_id,
+                "failed to finalize request log"
+            );
+        }
+    }
+
+    /// Finalize the request log, daily metrics, and API-key usage in one
+    /// transaction. Telemetry failures stay warnings: they must never change
+    /// the client-visible response for a request the upstream already served.
+    fn finish_bundle(
+        &mut self,
+        endpoint: &str,
+        latency_ms: i64,
+        usage: &UsageStats,
+        api_key_id: Option<i64>,
+        update: &RequestLogUpdate,
+    ) {
+        self.completed = true;
+        let bundle = RequestLogFinalizeBundle {
+            id: self.log_id,
+            update,
+            endpoint,
+            latency_ms,
+            usage,
+            api_key_id,
+        };
+        if let Err(error) = finalize_request_log_bundle(&self.db_path, &bundle) {
+            tracing::warn!(
+                error = %error,
+                log_id = self.log_id,
+                "failed to finalize request log bundle"
+            );
+        }
     }
 }
 
@@ -4008,7 +4073,13 @@ impl Drop for RequestLogFinalizer {
             error_source: Some(ERROR_SOURCE_CLIENT.to_string()),
             ..RequestLogUpdate::default()
         };
-        let _ = finalize_request_log(&self.db_path, self.log_id, &update);
+        if let Err(error) = finalize_request_log(&self.db_path, self.log_id, &update) {
+            tracing::warn!(
+                error = %error,
+                log_id = self.log_id,
+                "failed to record cancelled request"
+            );
+        }
     }
 }
 
@@ -4228,17 +4299,24 @@ fn finalize_stream_logging(
         model: context.backend_model.clone(),
         ..RequestLogUpdate::default()
     };
-    let _ = finalize_request_log(&context.db_path, context.log_id, &update);
     // Aggregate counters keep their historical semantics: a request whose
     // upstream reported no usage contributes zeros, exactly like before.
     let usage_totals = usage.clone().unwrap_or_default();
-    let _ = increment_daily_metrics(
-        &context.db_path,
-        &context.endpoint_id,
+    let bundle = RequestLogFinalizeBundle {
+        id: context.log_id,
+        update: &update,
+        endpoint: &context.endpoint_id,
         latency_ms,
-        &usage_totals,
-    );
-    let _ = record_api_key_usage(&context.db_path, context.api_key_id, &usage_totals);
+        usage: &usage_totals,
+        api_key_id: Some(context.api_key_id),
+    };
+    if let Err(error) = finalize_request_log_bundle(&context.db_path, &bundle) {
+        tracing::warn!(
+            error = %error,
+            log_id = context.log_id,
+            "failed to finalize streamed request log bundle"
+        );
+    }
 
     if context.store_response_payload {
         let client_response_payload = client_response_payload.map(|payload| {
@@ -4250,7 +4328,7 @@ fn finalize_stream_logging(
                 materialize_stream_response(protocol, &payload).unwrap_or(payload)
             })
             .filter(|payload| Some(payload.as_str()) != client_response_payload.as_deref());
-        let _ = upsert_request_payload(
+        if let Err(error) = upsert_request_payload(
             &context.db_path,
             context.log_id,
             &LogPayloadUpdate {
@@ -4258,7 +4336,13 @@ fn finalize_stream_logging(
                 client_response: client_response_payload.as_deref(),
                 ..LogPayloadUpdate::default()
             },
-        );
+        ) {
+            tracing::warn!(
+                error = %error,
+                log_id = context.log_id,
+                "failed to store streamed request response payload"
+            );
+        }
     }
 }
 

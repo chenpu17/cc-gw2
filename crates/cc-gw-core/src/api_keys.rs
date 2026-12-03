@@ -133,14 +133,9 @@ pub struct ApiKeyUsageMetric {
 }
 
 fn open_db(db_path: &Path) -> Result<Connection> {
-    let conn = Connection::open(db_path)
-        .with_context(|| format!("failed to open db {}", db_path.display()))?;
-    // Raise rusqlite's default 5s busy_timeout so concurrent proxy writes aren't
-    // SQLITE_BUSY'd (and then silently dropped) while an admin VACUUM / log
-    // cleanup holds the write lock for tens of seconds.
-    conn.busy_timeout(std::time::Duration::from_secs(30))
-        .with_context(|| format!("failed to set busy_timeout for db {}", db_path.display()))?;
-    Ok(conn)
+    // Shared helper: enables `foreign_keys` on every connection plus the busy
+    // timeout and WAL-friendly synchronous mode.
+    crate::storage::open_connection(db_path)
 }
 
 fn to_iso_or_null(value: Option<i64>) -> Option<String> {
@@ -1108,8 +1103,13 @@ pub fn resolve_api_key(
     })
 }
 
-pub fn record_api_key_usage(db_path: &Path, id: i64, usage: &UsageStats) -> Result<()> {
-    let conn = open_db(db_path)?;
+/// Apply API-key usage counters on an existing connection/transaction so the
+/// caller can commit them together with the request log and daily metrics.
+pub(crate) fn record_api_key_usage_on(
+    conn: &Connection,
+    id: i64,
+    usage: &UsageStats,
+) -> Result<()> {
     let now = chrono::Utc::now().timestamp_millis();
     conn.execute(
         "UPDATE api_keys
@@ -1122,6 +1122,11 @@ pub fn record_api_key_usage(db_path: &Path, id: i64, usage: &UsageStats) -> Resu
         params![now, usage.input_tokens, usage.output_tokens, id],
     )?;
     Ok(())
+}
+
+pub fn record_api_key_usage(db_path: &Path, id: i64, usage: &UsageStats) -> Result<()> {
+    let conn = open_db(db_path)?;
+    record_api_key_usage_on(&conn, id, usage)
 }
 
 pub fn get_api_key_overview_metrics(

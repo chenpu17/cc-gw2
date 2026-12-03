@@ -22,8 +22,8 @@ use cc_gw_core::{
     api_keys::{
         ApiKeyError, AuthFailureCode, create_api_key, decrypt_log_api_key_value, delete_api_key,
         encrypt_secret, get_api_key_overview_metrics, get_api_key_usage_metrics, list_api_keys,
-        mask_revealed_key, normalize_allowed_endpoints, record_api_key_usage, resolve_api_key,
-        reveal_api_key, update_api_key_settings,
+        mask_revealed_key, normalize_allowed_endpoints, resolve_api_key, reveal_api_key,
+        update_api_key_settings,
     },
     balance::{BalanceSnapshot, fetch_balance},
     config::{
@@ -44,14 +44,14 @@ use cc_gw_core::{
     health::{BackendHealthRegistry, FailoverPolicy},
     models::{build_models_response, build_models_response_for_endpoint},
     observability::{
-        LogPayloadUpdate, LogQuery, RequestLogInput, RequestLogUpdate, RuntimeMetricsSampler,
-        UsageDimension, UsageStats, cleanup_logs_before, clear_all_logs, compact_database,
-        export_logs, finalize_request_log, finalize_stale_request_logs, get_daily_metrics,
-        get_database_info, get_dimension_usage_metrics, get_log_detail, get_metrics_overview,
-        get_model_usage_metrics, get_recent_client_activity, get_recent_client_kind_metrics,
-        get_recent_throughput_metrics, get_recent_token_throughput_totals, has_any_request_log,
-        increment_daily_metrics, insert_request_log, mask_log_record_api_key, query_logs,
-        upsert_request_payload,
+        LogPayloadUpdate, LogQuery, RequestLogFinalizeBundle, RequestLogInput, RequestLogUpdate,
+        RuntimeMetricsSampler, UsageDimension, UsageStats, cleanup_logs_before, clear_all_logs,
+        compact_database, export_logs, finalize_request_log, finalize_request_log_bundle,
+        finalize_stale_request_logs, get_daily_metrics, get_database_info,
+        get_dimension_usage_metrics, get_log_detail, get_metrics_overview, get_model_usage_metrics,
+        get_recent_client_activity, get_recent_client_kind_metrics, get_recent_throughput_metrics,
+        get_recent_token_throughput_totals, has_any_request_log, insert_request_log,
+        mask_log_record_api_key, query_logs, upsert_request_payload,
     },
     provider::{
         ProviderModelsError, ProviderProtocol, ProxyRequest, fetch_provider_models,

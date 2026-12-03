@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use brotli::{CompressorWriter, Decompressor};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -432,14 +432,10 @@ fn decompress_payload(value: Option<Vec<u8>>) -> Option<String> {
 }
 
 fn open_db(db_path: &Path) -> Result<Connection> {
-    let conn = Connection::open(db_path)
-        .with_context(|| format!("failed to open db {}", db_path.display()))?;
-    // Raise rusqlite's default 5s busy_timeout so concurrent proxy writes aren't
-    // SQLITE_BUSY'd (and then silently dropped) while an admin VACUUM / log
-    // cleanup holds the write lock for tens of seconds.
-    conn.busy_timeout(std::time::Duration::from_secs(30))
-        .with_context(|| format!("failed to set busy_timeout for db {}", db_path.display()))?;
-    Ok(conn)
+    // Every connection must enable `foreign_keys` (it is per-connection), which
+    // the shared helper guarantees; this is also where the busy timeout and
+    // WAL-friendly `synchronous=NORMAL` are applied.
+    crate::storage::open_connection(db_path)
 }
 
 fn current_process_memory_rss_bytes() -> Option<i64> {
@@ -518,8 +514,7 @@ pub fn insert_request_log(db_path: &Path, input: &RequestLogInput) -> Result<i64
     Ok(conn.last_insert_rowid())
 }
 
-pub fn finalize_request_log(db_path: &Path, id: i64, update: &RequestLogUpdate) -> Result<()> {
-    let conn = open_db(db_path)?;
+fn update_request_log_row(conn: &Connection, id: i64, update: &RequestLogUpdate) -> Result<()> {
     conn.execute(
         "UPDATE request_logs
          SET latency_ms = ?2,
@@ -562,6 +557,11 @@ pub fn finalize_request_log(db_path: &Path, id: i64, update: &RequestLogUpdate) 
         ],
     )?;
     Ok(())
+}
+
+pub fn finalize_request_log(db_path: &Path, id: i64, update: &RequestLogUpdate) -> Result<()> {
+    let conn = open_db(db_path)?;
+    update_request_log_row(&conn, id, update)
 }
 
 /// Finalize request logs left "in progress" by a previous process that exited
@@ -716,13 +716,12 @@ pub fn upsert_request_payload(
     Ok(())
 }
 
-pub fn increment_daily_metrics(
-    db_path: &Path,
+fn upsert_daily_metrics_row(
+    conn: &Connection,
     endpoint: &str,
     latency_ms: i64,
     usage: &UsageStats,
 ) -> Result<()> {
-    let conn = open_db(db_path)?;
     let date = today_key();
     conn.execute(
         "INSERT INTO daily_metrics (
@@ -756,6 +755,47 @@ pub fn increment_daily_metrics(
             latency_ms
         ],
     )?;
+    Ok(())
+}
+
+pub fn increment_daily_metrics(
+    db_path: &Path,
+    endpoint: &str,
+    latency_ms: i64,
+    usage: &UsageStats,
+) -> Result<()> {
+    let conn = open_db(db_path)?;
+    upsert_daily_metrics_row(&conn, endpoint, latency_ms, usage)
+}
+
+/// One request's terminal telemetry write, applied atomically.
+#[derive(Debug, Clone, Copy)]
+pub struct RequestLogFinalizeBundle<'a> {
+    pub id: i64,
+    pub update: &'a RequestLogUpdate,
+    pub endpoint: &'a str,
+    pub latency_ms: i64,
+    pub usage: &'a UsageStats,
+    /// `None` keeps the historical behavior for terminal paths that never
+    /// attributed usage to an API key (e.g. transport failures).
+    pub api_key_id: Option<i64>,
+}
+
+/// Finalize a request and roll up its usage in a single transaction so the
+/// request log, daily metrics, and API-key counters cannot disagree after a
+/// partial failure. A mid-transaction error rolls back all three writes.
+pub fn finalize_request_log_bundle(
+    db_path: &Path,
+    bundle: &RequestLogFinalizeBundle<'_>,
+) -> Result<()> {
+    let mut conn = open_db(db_path)?;
+    let tx = conn.transaction()?;
+    update_request_log_row(&tx, bundle.id, bundle.update)?;
+    upsert_daily_metrics_row(&tx, bundle.endpoint, bundle.latency_ms, bundle.usage)?;
+    if let Some(api_key_id) = bundle.api_key_id {
+        crate::api_keys::record_api_key_usage_on(&tx, api_key_id, bundle.usage)?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -1980,19 +2020,51 @@ pub fn compact_database(db_path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn cleanup_logs_before(db_path: &Path, timestamp: i64) -> Result<i64> {
-    let conn = open_db(db_path)?;
+/// Delete payload rows whose request log no longer exists. Returns the number
+/// of deleted rows. Idempotent: running it again deletes nothing.
+pub(crate) fn cleanup_orphan_request_payloads_on(conn: &Connection) -> Result<usize> {
     let deleted = conn.execute(
+        "DELETE FROM request_payloads
+         WHERE NOT EXISTS (
+           SELECT 1 FROM request_logs WHERE request_logs.id = request_payloads.request_id
+         )",
+        [],
+    )?;
+    Ok(deleted)
+}
+
+pub fn cleanup_orphan_request_payloads(db_path: &Path) -> Result<usize> {
+    let conn = open_db(db_path)?;
+    cleanup_orphan_request_payloads_on(&conn)
+}
+
+pub fn cleanup_logs_before(db_path: &Path, timestamp: i64) -> Result<i64> {
+    let mut conn = open_db(db_path)?;
+    let tx = conn.transaction()?;
+    // Delete children explicitly as well as relying on the FK cascade: legacy
+    // databases predate the FK constraint and would otherwise leave orphans.
+    tx.execute(
+        "DELETE FROM request_payloads
+         WHERE request_id IN (SELECT id FROM request_logs WHERE timestamp < ?1)",
+        params![timestamp],
+    )?;
+    let deleted = tx.execute(
         "DELETE FROM request_logs WHERE timestamp < ?1",
         params![timestamp],
     )?;
+    tx.commit()?;
     Ok(deleted as i64)
 }
 
 pub fn clear_all_logs(db_path: &Path) -> Result<(i64, i64)> {
-    let conn = open_db(db_path)?;
-    let deleted_logs = conn.execute("DELETE FROM request_logs", [])?;
-    let deleted_metrics = conn.execute("DELETE FROM daily_metrics", [])?;
+    let mut conn = open_db(db_path)?;
+    let tx = conn.transaction()?;
+    // See cleanup_logs_before: explicit payload cleanup covers legacy schemas
+    // without the FK, and both DELETEs commit (or roll back) together.
+    tx.execute("DELETE FROM request_payloads", [])?;
+    let deleted_logs = tx.execute("DELETE FROM request_logs", [])?;
+    let deleted_metrics = tx.execute("DELETE FROM daily_metrics", [])?;
+    tx.commit()?;
     Ok((deleted_logs as i64, deleted_metrics as i64))
 }
 
@@ -4216,6 +4288,376 @@ mod tests {
             .expect("query finished log");
         assert_eq!(finished_status, 200);
         assert_eq!(finished_error_source, None);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn temp_db_path(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "cc-gw2-observability-{tag}-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let db_path = root.join("gateway.db");
+        (root, db_path)
+    }
+
+    fn insert_test_log(db_path: &Path, timestamp: i64, endpoint: &str) -> i64 {
+        insert_request_log(
+            db_path,
+            &RequestLogInput {
+                timestamp,
+                session_id: None,
+                source_ip: None,
+                client_kind: None,
+                user_agent: None,
+                endpoint: endpoint.to_string(),
+                provider: "mock".to_string(),
+                model: "mock-model".to_string(),
+                client_model: None,
+                stream: false,
+                api_key_id: None,
+                api_key_name: None,
+                api_key_value: None,
+            },
+        )
+        .expect("insert request log")
+    }
+
+    #[test]
+    fn new_connections_enable_foreign_keys_and_reject_orphan_payloads() {
+        let (root, db_path) = temp_db_path("fk-connection");
+        initialize_database(&db_path).expect("init database");
+
+        let conn = crate::storage::open_connection(&db_path).expect("open shared connection");
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .expect("read foreign_keys pragma");
+        assert_eq!(
+            foreign_keys, 1,
+            "shared connection must enable foreign keys"
+        );
+
+        let observability_conn = open_db(&db_path).expect("open observability connection");
+        let foreign_keys: i64 = observability_conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .expect("read foreign_keys pragma");
+        assert_eq!(
+            foreign_keys, 1,
+            "every observability connection must enable foreign keys"
+        );
+        drop(observability_conn);
+        drop(conn);
+
+        let error = upsert_request_payload(
+            &db_path,
+            9_999_999,
+            &LogPayloadUpdate {
+                client_request: Some("{}"),
+                ..LogPayloadUpdate::default()
+            },
+        )
+        .expect_err("payload for a missing request log must violate the foreign key");
+        assert!(
+            error.to_string().to_lowercase().contains("foreign key"),
+            "unexpected error: {error}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn log_cleanup_and_clear_remove_child_payloads() {
+        let (root, db_path) = temp_db_path("payload-cascade");
+        initialize_database(&db_path).expect("init database");
+
+        let old_id = insert_test_log(&db_path, 1_000, "anthropic");
+        let new_id = insert_test_log(&db_path, 2_000, "anthropic");
+        for id in [old_id, new_id] {
+            upsert_request_payload(
+                &db_path,
+                id,
+                &LogPayloadUpdate {
+                    client_request: Some("{\"hello\":\"world\"}"),
+                    ..LogPayloadUpdate::default()
+                },
+            )
+            .expect("insert payload");
+        }
+        increment_daily_metrics(&db_path, "anthropic", 42, &UsageStats::default())
+            .expect("seed daily metrics");
+
+        let deleted = cleanup_logs_before(&db_path, 1_500).expect("cleanup old logs");
+        assert_eq!(deleted, 1);
+
+        let conn = open_db(&db_path).expect("open db");
+        let old_payloads: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM request_payloads WHERE request_id = ?1",
+                params![old_id],
+                |row| row.get(0),
+            )
+            .expect("count old payloads");
+        let new_payloads: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM request_payloads WHERE request_id = ?1",
+                params![new_id],
+                |row| row.get(0),
+            )
+            .expect("count new payloads");
+        assert_eq!(old_payloads, 0, "cleaned log must not leave its payload");
+        assert_eq!(new_payloads, 1, "retained log keeps its payload");
+        drop(conn);
+
+        let (deleted_logs, deleted_metrics) = clear_all_logs(&db_path).expect("clear all logs");
+        assert_eq!(deleted_logs, 1);
+        assert_eq!(deleted_metrics, 1);
+
+        let conn = open_db(&db_path).expect("open db");
+        for table in ["request_logs", "request_payloads", "daily_metrics"] {
+            let remaining: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("count rows");
+            assert_eq!(remaining, 0, "{table} should be empty after clear_all_logs");
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn orphan_payload_cleanup_is_idempotent_and_only_deletes_orphans() {
+        let (root, db_path) = temp_db_path("payload-orphans");
+        initialize_database(&db_path).expect("init database");
+
+        let log_id = insert_test_log(&db_path, chrono::Utc::now().timestamp_millis(), "anthropic");
+        upsert_request_payload(
+            &db_path,
+            log_id,
+            &LogPayloadUpdate {
+                client_request: Some("{\"kept\":true}"),
+                ..LogPayloadUpdate::default()
+            },
+        )
+        .expect("insert payload for live log");
+
+        // Simulate a row written while per-connection foreign keys were off.
+        let legacy = Connection::open(&db_path).expect("open legacy-style connection");
+        legacy
+            .pragma_update(None, "foreign_keys", "OFF")
+            .expect("disable foreign keys for legacy simulation");
+        legacy
+            .execute(
+                "INSERT INTO request_payloads (request_id) VALUES (999999)",
+                [],
+            )
+            .expect("insert orphan payload");
+        drop(legacy);
+
+        assert_eq!(
+            cleanup_orphan_request_payloads(&db_path).expect("cleanup orphans"),
+            1
+        );
+        assert_eq!(
+            cleanup_orphan_request_payloads(&db_path).expect("second cleanup"),
+            0,
+            "cleanup must be idempotent"
+        );
+
+        let conn = open_db(&db_path).expect("open db");
+        let kept: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM request_payloads WHERE request_id = ?1",
+                params![log_id],
+                |row| row.get(0),
+            )
+            .expect("count kept payload");
+        assert_eq!(kept, 1, "cleanup must not delete live payloads");
+        drop(conn);
+
+        // Startup migration sweeps any orphan that appeared later.
+        let legacy = Connection::open(&db_path).expect("open legacy-style connection");
+        legacy
+            .pragma_update(None, "foreign_keys", "OFF")
+            .expect("disable foreign keys for legacy simulation");
+        legacy
+            .execute(
+                "INSERT INTO request_payloads (request_id) VALUES (888888)",
+                [],
+            )
+            .expect("insert another orphan payload");
+        drop(legacy);
+        initialize_database(&db_path).expect("re-run migrations");
+
+        let conn = open_db(&db_path).expect("open db");
+        let orphans: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM request_payloads WHERE request_id IN (888888, 999999)",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count orphan payloads");
+        assert_eq!(orphans, 0, "startup migration should sweep orphans");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn finalize_bundle_writes_log_metrics_and_key_usage_together() {
+        let (root, db_path) = temp_db_path("finalize-bundle");
+        initialize_database(&db_path).expect("init database");
+
+        let log_id = insert_test_log(&db_path, 1_000, "anthropic");
+        let key_id: i64 = {
+            let conn = open_db(&db_path).expect("open db");
+            conn.query_row("SELECT id FROM api_keys WHERE is_wildcard = 1", [], |row| {
+                row.get(0)
+            })
+            .expect("wildcard key")
+        };
+        let usage = UsageStats {
+            input_tokens: 10,
+            output_tokens: 5,
+            cached_tokens: 2,
+            cache_read_tokens: 3,
+            cache_creation_tokens: 1,
+            cache_write_30m_tokens: Some(1),
+            cache_write_12h_tokens: None,
+            reasoning_tokens: Some(2),
+        };
+        let update = RequestLogUpdate {
+            latency_ms: Some(120),
+            status_code: Some(200),
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            ..RequestLogUpdate::default()
+        };
+        finalize_request_log_bundle(
+            &db_path,
+            &RequestLogFinalizeBundle {
+                id: log_id,
+                update: &update,
+                endpoint: "anthropic",
+                latency_ms: 120,
+                usage: &usage,
+                api_key_id: Some(key_id),
+            },
+        )
+        .expect("finalize bundle");
+
+        let conn = open_db(&db_path).expect("open db");
+        let (status, input_tokens, output_tokens): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT status_code, input_tokens, output_tokens FROM request_logs WHERE id = ?1",
+                params![log_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("query request log");
+        assert_eq!((status, input_tokens, output_tokens), (200, 10, 5));
+
+        let (request_count, daily_input, daily_output, daily_latency): (i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT request_count, total_input_tokens, total_output_tokens, total_latency_ms
+                 FROM daily_metrics WHERE date = ?1 AND endpoint = 'anthropic'",
+                params![today_key()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("query daily metrics");
+        assert_eq!(
+            (request_count, daily_input, daily_output, daily_latency),
+            (1, 10, 5, 120)
+        );
+
+        let (key_requests, key_input, key_output): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT request_count, total_input_tokens, total_output_tokens
+                 FROM api_keys WHERE id = ?1",
+                params![key_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("query api key usage");
+        assert_eq!((key_requests, key_input, key_output), (1, 10, 5));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn finalize_bundle_rolls_back_all_writes_when_one_step_fails() {
+        let (root, db_path) = temp_db_path("finalize-bundle-rollback");
+        initialize_database(&db_path).expect("init database");
+
+        let log_id = insert_test_log(&db_path, 1_000, "anthropic");
+        let key_id: i64 = {
+            let conn = open_db(&db_path).expect("open db");
+            conn.query_row("SELECT id FROM api_keys WHERE is_wildcard = 1", [], |row| {
+                row.get(0)
+            })
+            .expect("wildcard key")
+        };
+        {
+            let conn = open_db(&db_path).expect("open db");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_daily_metrics
+                 BEFORE INSERT ON daily_metrics
+                 BEGIN
+                   SELECT RAISE(ABORT, 'forced telemetry failure');
+                 END;",
+            )
+            .expect("create failure trigger");
+        }
+
+        let usage = UsageStats {
+            input_tokens: 10,
+            output_tokens: 5,
+            ..UsageStats::default()
+        };
+        let update = RequestLogUpdate {
+            latency_ms: Some(120),
+            status_code: Some(200),
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            ..RequestLogUpdate::default()
+        };
+        let result = finalize_request_log_bundle(
+            &db_path,
+            &RequestLogFinalizeBundle {
+                id: log_id,
+                update: &update,
+                endpoint: "anthropic",
+                latency_ms: 120,
+                usage: &usage,
+                api_key_id: Some(key_id),
+            },
+        );
+        assert!(
+            result.is_err(),
+            "forced daily-metrics failure must propagate"
+        );
+
+        let conn = open_db(&db_path).expect("open db");
+        let status: Option<i64> = conn
+            .query_row(
+                "SELECT status_code FROM request_logs WHERE id = ?1",
+                params![log_id],
+                |row| row.get(0),
+            )
+            .expect("query request log");
+        assert_eq!(status, None, "request log update must roll back");
+
+        let daily_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM daily_metrics", [], |row| row.get(0))
+            .expect("count daily metrics");
+        assert_eq!(daily_rows, 0, "daily metrics must roll back");
+
+        let key_requests: i64 = conn
+            .query_row(
+                "SELECT COALESCE(request_count, 0) FROM api_keys WHERE id = ?1",
+                params![key_id],
+                |row| row.get(0),
+            )
+            .expect("query api key usage");
+        assert_eq!(key_requests, 0, "api key usage must roll back");
 
         let _ = std::fs::remove_dir_all(root);
     }

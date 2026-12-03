@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::Value;
@@ -64,14 +64,9 @@ pub struct EventStats {
 }
 
 fn open_db(db_path: &Path) -> Result<Connection> {
-    let conn = Connection::open(db_path)
-        .with_context(|| format!("failed to open db {}", db_path.display()))?;
-    // Raise rusqlite's default 5s busy_timeout so concurrent proxy writes aren't
-    // SQLITE_BUSY'd (and then silently dropped) while an admin VACUUM / log
-    // cleanup holds the write lock for tens of seconds.
-    conn.busy_timeout(std::time::Duration::from_secs(30))
-        .with_context(|| format!("failed to set busy_timeout for db {}", db_path.display()))?;
-    Ok(conn)
+    // Shared helper: enables `foreign_keys` on every connection plus the busy
+    // timeout and WAL-friendly synchronous mode.
+    crate::storage::open_connection(db_path)
 }
 
 pub fn record_event(db_path: &Path, input: &RecordEventInput) -> Result<i64> {

@@ -325,6 +325,7 @@ dependencies = [
  "sha2",
  "sysinfo",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

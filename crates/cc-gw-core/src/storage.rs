@@ -5,6 +5,33 @@ use rusqlite::Connection;
 
 use crate::api_keys::wildcard_hash;
 
+/// Open a production SQLite connection with the pragmas every runtime path
+/// depends on. `foreign_keys` is a per-connection setting (not persisted in the
+/// database file), so every fresh connection must enable it or foreign-key
+/// constraints and `ON DELETE CASCADE` silently stop working.
+pub fn open_connection(db_path: &Path) -> Result<Connection> {
+    let conn = Connection::open(db_path)
+        .with_context(|| format!("打开数据库失败: {}", db_path.display()))?;
+    // Raise rusqlite's default 5s busy_timeout so concurrent proxy writes aren't
+    // SQLITE_BUSY'd while an admin VACUUM / log cleanup holds the write lock.
+    conn.busy_timeout(std::time::Duration::from_secs(30))
+        .with_context(|| format!("failed to set busy_timeout for db {}", db_path.display()))?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .with_context(|| format!("failed to enable foreign_keys for db {}", db_path.display()))?;
+    // WAL + synchronous=NORMAL is crash-safe for the database: a process crash
+    // cannot corrupt it, and only an OS crash / power loss can lose the most
+    // recent commits. That trade-off is appropriate for telemetry writes on the
+    // request hot path (no fsync per commit).
+    conn.pragma_update(None, "synchronous", "NORMAL")
+        .with_context(|| {
+            format!(
+                "failed to set synchronous=NORMAL for db {}",
+                db_path.display()
+            )
+        })?;
+    Ok(conn)
+}
+
 fn table_columns(conn: &Connection, table: &str) -> Result<Vec<(String, i32)>> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let rows = stmt.query_map([], |row| {
@@ -298,11 +325,8 @@ fn migrate_daily_metrics_table(conn: &Connection) -> Result<()> {
 }
 
 pub fn initialize_database(path: &Path) -> Result<()> {
-    let conn =
-        Connection::open(path).with_context(|| format!("打开数据库失败: {}", path.display()))?;
-
+    let conn = open_connection(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "foreign_keys", "ON")?;
 
     conn.execute_batch(
         "
@@ -540,5 +564,17 @@ pub fn initialize_database(path: &Path) -> Result<()> {
             rusqlite::params![wildcard_hash(), now],
         )?;
     }
+
+    // Databases written while `foreign_keys` was off (every prior runtime
+    // connection) can hold payload rows whose request log is already gone.
+    // Sweep them once per startup; the statement is idempotent and cheap.
+    let orphaned_payloads = crate::observability::cleanup_orphan_request_payloads_on(&conn)?;
+    if orphaned_payloads > 0 {
+        tracing::info!(
+            deleted = orphaned_payloads,
+            "cleaned up orphan request payloads"
+        );
+    }
+
     Ok(())
 }
