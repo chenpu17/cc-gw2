@@ -28,6 +28,9 @@
 
 - `/api/*` 默认需要会话鉴权
 - 公共路径、`OPTIONS` 和自定义 endpoint 代理请求不走这套鉴权
+- `/auth/login` 按客户端 IP 限流：15 分钟内连续失败 5 次后返回 `429`，响应头带 `Retry-After`（秒），响应体为 `{ "error": "Too many login attempts", "retryAfter": <秒> }`；空/缺失凭据同样计入失败；成功登录清零。
+- 会话 Cookie 保持 `HttpOnly` + `SameSite=Strict`；当网关终止 HTTPS（仅 HTTPS 监听或 `Host` 端口等于 `https.port`）或收到 `X-Forwarded-Proto: https` 时附加 `Secure`，本地纯 HTTP 不附加。
+- 登出使用同一 `Secure` 判定清理 Cookie，避免 HTTPS 会话残留。
 
 ## 3. 管理台控制面接口
 

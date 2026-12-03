@@ -414,6 +414,8 @@ fn build_test_state(
         version_check_registry_base_url: "https://registry.npmjs.org".to_string(),
         version_check_package_name: "@chenpu17/cc-gw".to_string(),
         sessions: auth::SessionStore::default(),
+        login_limiter: auth::LoginAttemptLimiter::new(),
+        login_verify_permits: Arc::new(tokio::sync::Semaphore::new(LOGIN_VERIFY_CONCURRENCY)),
         event_bus: tokio::sync::broadcast::channel(256).0,
         upgrade: Arc::new(upgrade),
         server_started_at_ms: 0,
@@ -5976,6 +5978,11 @@ async fn web_auth_requires_session_for_api_routes() {
         .and_then(|value| value.to_str().ok())
         .expect("session cookie")
         .to_string();
+    // Local plain-HTTP must keep working: no Secure attribute by default.
+    assert!(
+        !session_cookie.to_ascii_lowercase().contains("; secure"),
+        "local HTTP login must not set Secure: {session_cookie}"
+    );
     let cookie_header = session_cookie
         .split(';')
         .next()
@@ -6026,6 +6033,218 @@ async fn web_auth_requires_session_for_api_routes() {
 
     gateway_handle.abort();
     let _ = stdfs::remove_dir_all(home_dir);
+}
+
+#[tokio::test]
+async fn web_auth_login_rate_limits_after_repeated_failures() {
+    let (password_hash, password_salt) = auth::create_password_record("secret123");
+    let mut config = GatewayConfig::default();
+    config.web_auth = Some(cc_gw_core::config::WebAuthConfig {
+        enabled: true,
+        username: Some("admin".to_string()),
+        password_hash: Some(password_hash),
+        password_salt: Some(password_salt),
+    });
+
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "web-auth-rate-limit").await;
+    let client = reqwest::Client::new();
+
+    for attempt in 1..auth::LOGIN_MAX_FAILURES {
+        let response = client
+            .post(format!("http://{gateway_addr}/auth/login"))
+            .json(&json!({ "username": "admin", "password": "wrong-password" }))
+            .send()
+            .await
+            .expect("failed login request");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt} below the threshold must be a normal failure"
+        );
+    }
+
+    let blocked = client
+        .post(format!("http://{gateway_addr}/auth/login"))
+        .json(&json!({ "username": "admin", "password": "wrong-password" }))
+        .send()
+        .await
+        .expect("threshold login request");
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after = blocked
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .expect("Retry-After header")
+        .parse::<u64>()
+        .expect("Retry-After seconds");
+    assert!(retry_after > 0);
+
+    // The lockout applies even to correct credentials until it expires.
+    let blocked_correct = client
+        .post(format!("http://{gateway_addr}/auth/login"))
+        .json(&json!({ "username": "admin", "password": "secret123" }))
+        .send()
+        .await
+        .expect("blocked correct login request");
+    assert_eq!(blocked_correct.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    gateway_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
+#[tokio::test]
+async fn web_auth_malformed_login_requests_count_toward_limit() {
+    let (password_hash, password_salt) = auth::create_password_record("secret123");
+    let mut config = GatewayConfig::default();
+    config.web_auth = Some(cc_gw_core::config::WebAuthConfig {
+        enabled: true,
+        username: Some("admin".to_string()),
+        password_hash: Some(password_hash),
+        password_salt: Some(password_salt),
+    });
+
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "web-auth-malformed-limit").await;
+    let client = reqwest::Client::new();
+
+    for _ in 1..auth::LOGIN_MAX_FAILURES {
+        let response = client
+            .post(format!("http://{gateway_addr}/auth/login"))
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("malformed login request");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let blocked = client
+        .post(format!("http://{gateway_addr}/auth/login"))
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("threshold malformed login request");
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(blocked.headers().contains_key(header::RETRY_AFTER));
+
+    gateway_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
+#[tokio::test]
+async fn web_auth_secure_cookie_when_gateway_terminates_https() {
+    let (password_hash, password_salt) = auth::create_password_record("secret123");
+    let mut config = GatewayConfig::default();
+    config.http = Some(cc_gw_core::config::HttpConfig {
+        enabled: false,
+        ..Default::default()
+    });
+    config.https = Some(cc_gw_core::config::HttpsConfig {
+        enabled: true,
+        key_path: "/tmp/gateway-key.pem".to_string(),
+        cert_path: "/tmp/gateway-cert.pem".to_string(),
+        ..Default::default()
+    });
+    config.web_auth = Some(cc_gw_core::config::WebAuthConfig {
+        enabled: true,
+        username: Some("admin".to_string()),
+        password_hash: Some(password_hash),
+        password_salt: Some(password_salt),
+    });
+
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "web-auth-secure-cookie").await;
+    let client = reqwest::Client::new();
+
+    // The test listener itself is plain HTTP; the config only declares HTTPS,
+    // which is how the handler infers gateway-terminated TLS.
+    let login = client
+        .post(format!("http://{gateway_addr}/auth/login"))
+        .json(&json!({ "username": "admin", "password": "secret123" }))
+        .send()
+        .await
+        .expect("login over test listener");
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .expect("session cookie");
+    assert!(
+        cookie.to_ascii_lowercase().contains("; secure"),
+        "HTTPS deployment must set Secure: {cookie}"
+    );
+    assert!(cookie.contains("HttpOnly"));
+    assert!(cookie.contains("SameSite=Strict"));
+
+    gateway_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
+#[test]
+fn insecure_deployment_warnings_only_fire_for_exposed_insecure_setups() {
+    let mut config = GatewayConfig::default();
+    // Defaults: loopback HTTP, auth disabled, wildcard enabled -> no warning.
+    assert!(insecure_deployment_warnings(&config, true).is_empty());
+
+    config.http = Some(cc_gw_core::config::HttpConfig {
+        enabled: true,
+        port: 4100,
+        host: Some("0.0.0.0".to_string()),
+    });
+    let warnings = insecure_deployment_warnings(&config, true);
+    assert_eq!(warnings.len(), 2, "auth off + wildcard on: {warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("login is disabled"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("wildcard API key"))
+    );
+
+    // Enabling auth removes the login warning; disabling the wildcard key
+    // removes the other.
+    config.web_auth = Some(cc_gw_core::config::WebAuthConfig {
+        enabled: true,
+        ..Default::default()
+    });
+    let warnings = insecure_deployment_warnings(&config, true);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("wildcard API key"));
+
+    let warnings = insecure_deployment_warnings(&config, false);
+    assert!(warnings.is_empty());
+
+    // A hostname (not a loopback IP) counts as exposed.
+    config.http = Some(cc_gw_core::config::HttpConfig {
+        enabled: true,
+        port: 4100,
+        host: Some("gateway.internal".to_string()),
+    });
+    config.web_auth = Some(cc_gw_core::config::WebAuthConfig::default());
+    assert_eq!(
+        insecure_deployment_warnings(&config, true).len(),
+        2,
+        "non-loopback hostname must be treated as exposed"
+    );
+}
+
+#[test]
+fn binding_is_loopback_recognizes_local_hosts() {
+    assert!(binding_is_loopback(None));
+    assert!(binding_is_loopback(Some("")));
+    assert!(binding_is_loopback(Some("localhost")));
+    assert!(binding_is_loopback(Some("127.0.0.1")));
+    assert!(binding_is_loopback(Some("127.10.0.5")));
+    assert!(binding_is_loopback(Some("::1")));
+    assert!(binding_is_loopback(Some("[::1]")));
+    assert!(!binding_is_loopback(Some("0.0.0.0")));
+    assert!(!binding_is_loopback(Some("::")));
+    assert!(!binding_is_loopback(Some("10.0.0.2")));
+    assert!(!binding_is_loopback(Some("gateway.internal")));
 }
 
 #[tokio::test]

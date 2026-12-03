@@ -108,6 +108,42 @@ export default {
       confirmMismatch: '两次输入的密码不一致'
     }
   },
+  securityChecklist: {
+    title: '本地部署 vs 远程部署安全检查',
+    description: '按当前草稿配置评估暴露面。默认仅监听回环地址时全部为本地模式；一旦监听非回环地址（如 0.0.0.0），请逐项确认。',
+    status: {
+      ok: '符合',
+      attention: '需确认',
+      info: '提示'
+    },
+    items: {
+      binding: {
+        title: '监听地址',
+        ok: '仅监听回环地址，只有本机可以访问。',
+        attention: '正在监听非回环地址，局域网或公网均可访问该端口。'
+      },
+      auth: {
+        title: 'Web 登录保护',
+        ok: '已启用登录保护，/ui 与 /api/* 需要先登录。',
+        attention: '未启用登录保护，任何能访问该端口的人都可以修改网关配置。'
+      },
+      wildcard: {
+        title: '通配符 API Key',
+        local: '本地访问时默认通配符密钥风险较低；远程部署请停用它并创建独立密钥。',
+        remote: '通配符密钥启用时，未携带 API Key 的请求也会被接受；远程部署请停用它并创建独立密钥。'
+      },
+      https: {
+        title: 'HTTPS / 反向代理',
+        ok: '已启用 HTTPS，登录 Cookie 会带 Secure 标记。',
+        attention: '当前未启用 HTTPS。远程部署请启用网关 HTTPS，或在可信反向代理上终止 TLS 并转发 X-Forwarded-Proto: https。'
+      },
+      payload: {
+        title: 'Payload 隐私',
+        ok: '未保存请求/响应内容。',
+        attention: '已开启 payload 存储，请求和响应正文会写入本地数据库；远程部署前请确认数据库文件访问权限。'
+      }
+    }
+  },
   protocol: {
     description: '配置 HTTP 和 HTTPS 服务端口，默认同时启用两个协议',
     restartWarning: '⚠️ 修改协议配置后需要重启服务才能生效',

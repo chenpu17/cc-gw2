@@ -86,6 +86,11 @@ mod proxy_routes;
 mod ui_routes;
 mod web_middleware;
 
+/// Concurrent password verifications allowed. Scrypt with N=2^14 is CPU-heavy;
+/// two permits keep a login flood from monopolizing every worker while still
+/// allowing a few legitimate concurrent sign-ins.
+const LOGIN_VERIFY_CONCURRENCY: usize = 2;
+
 #[derive(Clone)]
 struct ConfigState {
     config: GatewayConfig,
@@ -129,6 +134,11 @@ struct AppState {
     version_check_registry_base_url: String,
     version_check_package_name: String,
     sessions: auth::SessionStore,
+    /// Failed-login limiter keyed by client IP; see `auth::LoginAttemptLimiter`.
+    login_limiter: auth::LoginAttemptLimiter,
+    /// Caps concurrent scrypt verifications so login floods stay off the async
+    /// workers without spawning unbounded blocking tasks.
+    login_verify_permits: Arc<tokio::sync::Semaphore>,
     event_bus: tokio::sync::broadcast::Sender<cc_gw_core::events::GatewayEvent>,
     /// Self-upgrade wiring: who launched this process, how cc-gw was installed,
     /// and where the upgrade helper writes its progress.
@@ -541,6 +551,8 @@ async fn main() -> Result<()> {
         version_check_package_name: std::env::var("CC_GW_VERSION_CHECK_PACKAGE_NAME")
             .unwrap_or_else(|_| "@chenpu17/cc-gw".to_string()),
         sessions: auth::SessionStore::default(),
+        login_limiter: auth::LoginAttemptLimiter::new(),
+        login_verify_permits: Arc::new(tokio::sync::Semaphore::new(LOGIN_VERIFY_CONCURRENCY)),
         event_bus: tokio::sync::broadcast::channel(256).0,
         upgrade: Arc::new(upgrade),
         server_started_at_ms,
@@ -549,6 +561,8 @@ async fn main() -> Result<()> {
         upgrade_start_lock: Arc::new(tokio::sync::Mutex::new(())),
         shutdown_tx,
     };
+
+    emit_insecure_deployment_warnings(&state, &config);
 
     spawn_upgrade_drain_watcher(state.clone());
 
@@ -923,6 +937,100 @@ fn replace_config_at_revision(
     replace_config_cas(state, config, Some(revision))
         .map(|_| ())
         .map_err(ConfigWriteError::into_response)
+}
+
+/// True when `host` binds only to the local machine. Empty/absent means the
+/// `127.0.0.1` default.
+fn binding_is_loopback(host: Option<&str>) -> bool {
+    let Some(host) = host.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Security warnings for a deployment exposed beyond the local machine.
+///
+/// Returns an empty vector for loopback-only listeners and for hardened remote
+/// deployments (web auth enabled, wildcard key disabled). We only warn here —
+/// startup never refuses an explicit advanced configuration.
+fn insecure_deployment_warnings(config: &GatewayConfig, wildcard_key_enabled: bool) -> Vec<String> {
+    let mut exposed_listeners = Vec::new();
+    if let Some(http) = config.effective_http()
+        && !binding_is_loopback(http.host.as_deref())
+    {
+        exposed_listeners.push(format!(
+            "http://{}:{}",
+            http.host.as_deref().unwrap_or("0.0.0.0"),
+            http.port
+        ));
+    }
+    if let Some(https) = config.effective_https()
+        && !binding_is_loopback(https.host.as_deref())
+    {
+        exposed_listeners.push(format!(
+            "https://{}:{}",
+            https.host.as_deref().unwrap_or("0.0.0.0"),
+            https.port
+        ));
+    }
+    if exposed_listeners.is_empty() {
+        return Vec::new();
+    }
+
+    let endpoints = exposed_listeners.join(", ");
+    let auth_enabled = config
+        .web_auth
+        .as_ref()
+        .map(|auth| auth.enabled)
+        .unwrap_or(false);
+    let mut warnings = Vec::new();
+    if !auth_enabled {
+        warnings.push(format!(
+            "web console login is disabled while listening on non-loopback address {endpoints}; \
+             anyone who can reach this port can change gateway configuration"
+        ));
+    }
+    if wildcard_key_enabled {
+        warnings.push(format!(
+            "the wildcard API key is enabled while listening on non-loopback address {endpoints}; \
+             requests without an API key are accepted"
+        ));
+    }
+    warnings
+}
+
+/// Logs (and records as a gateway event) the security warnings for `config`.
+fn emit_insecure_deployment_warnings(state: &AppState, config: &GatewayConfig) {
+    let wildcard_enabled =
+        cc_gw_core::api_keys::wildcard_key_enabled(&state.paths.db_path).unwrap_or(false);
+    let warnings = insecure_deployment_warnings(config, wildcard_enabled);
+    if warnings.is_empty() {
+        return;
+    }
+    for warning in &warnings {
+        warn!("SECURITY: {warning}");
+    }
+    record_and_broadcast_event(
+        state,
+        RecordEventInput {
+            event_type: "security_insecure_deployment".to_string(),
+            level: Some("warn".to_string()),
+            source: Some("security".to_string()),
+            title: Some("Insecure remote deployment detected".to_string()),
+            message: Some(warnings.join("; ")),
+            ..RecordEventInput::default()
+        },
+    );
 }
 
 /// Random per-process identifier written into upgrade state so a helper run can

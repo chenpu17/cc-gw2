@@ -4590,6 +4590,8 @@ mod tests {
             version_check_registry_base_url: "https://registry.npmjs.org".to_string(),
             version_check_package_name: "@chenpu17/cc-gw".to_string(),
             sessions: auth::SessionStore::default(),
+            login_limiter: auth::LoginAttemptLimiter::new(),
+            login_verify_permits: Arc::new(tokio::sync::Semaphore::new(LOGIN_VERIFY_CONCURRENCY)),
             event_bus: tokio::sync::broadcast::channel(256).0,
             upgrade: Arc::new(UpgradeContext::disabled(&home_dir, &log_dir)),
             server_started_at_ms: 0,

@@ -609,6 +609,20 @@ pub fn list_api_keys(db_path: &Path) -> Result<Vec<ApiKeyListItem>> {
     Ok(items)
 }
 
+/// Whether the built-in wildcard API key exists and is enabled. Used by the
+/// startup security check; returns `false` when no wildcard row is present.
+pub fn wildcard_key_enabled(db_path: &Path) -> Result<bool> {
+    let conn = open_db(db_path)?;
+    let enabled: Option<i64> = conn
+        .query_row(
+            "SELECT enabled FROM api_keys WHERE is_wildcard = 1 LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(enabled.map(|value| value != 0).unwrap_or(false))
+}
+
 pub fn create_api_key(
     db_path: &Path,
     home_dir: &Path,
@@ -1680,6 +1694,42 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(home);
+        let _ = std::fs::remove_dir_all(db_path.parent().expect("temp root"));
+    }
+
+    #[test]
+    fn wildcard_key_enabled_reflects_stored_state() {
+        let db_path = temp_db_path("wildcard-enabled");
+        let conn = Connection::open(&db_path).expect("open db");
+        conn.execute_batch(
+            "CREATE TABLE api_keys (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               is_wildcard INTEGER DEFAULT 0,
+               enabled INTEGER DEFAULT 1
+             );",
+        )
+        .expect("create table");
+        drop(conn);
+
+        // No wildcard row yet.
+        assert!(!wildcard_key_enabled(&db_path).expect("query empty"));
+
+        let conn = Connection::open(&db_path).expect("open db");
+        conn.execute(
+            "INSERT INTO api_keys (is_wildcard, enabled) VALUES (1, 1)",
+            [],
+        )
+        .expect("insert wildcard");
+        drop(conn);
+        assert!(wildcard_key_enabled(&db_path).expect("query enabled"));
+
+        let conn = Connection::open(&db_path).expect("open db");
+        conn.execute("UPDATE api_keys SET enabled = 0 WHERE is_wildcard = 1", [])
+            .expect("disable wildcard");
+        drop(conn);
+        assert!(!wildcard_key_enabled(&db_path).expect("query disabled"));
+
+        let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_dir_all(db_path.parent().expect("temp root"));
     }
 }

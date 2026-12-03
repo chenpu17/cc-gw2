@@ -166,6 +166,15 @@ export function serializeBillingForm(form: BillingFormState): BillingConfig | un
   }
 }
 
+/** True when a listen host only accepts local connections. Mirrors the Rust
+ *  `binding_is_loopback` helper used by the startup security warning. */
+export function isLoopbackHost(host: string): boolean {
+  const value = host.trim().replace(/^\[|\]$/g, '').toLowerCase()
+  if (!value || value === 'localhost') return true
+  if (value === '::1') return true
+  return /^127\./.test(value)
+}
+
 export const SETTINGS_SECTIONS = [
   { id: 'section-basics', labelKey: 'settings.sections.basics' },
   { id: 'section-protocol', labelKey: 'settings.sections.protocol' },

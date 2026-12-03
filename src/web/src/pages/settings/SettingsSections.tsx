@@ -22,7 +22,7 @@ import { queryKeys } from '@/services/queryKeys'
 import { PageLoadingState } from '@/components/PageState'
 import { cn } from '@/lib/utils'
 import type { ApiError } from '@/services/api'
-import { LOG_LEVEL_OPTIONS, SETTINGS_SECTIONS, type AuthFormErrors, type AuthFormState, type BillingFormErrors, type BillingFormState, type FormErrors, type FormState, type LogLevel } from './shared'
+import { LOG_LEVEL_OPTIONS, SETTINGS_SECTIONS, isLoopbackHost, type AuthFormErrors, type AuthFormState, type BillingFormErrors, type BillingFormState, type FormErrors, type FormState, type LogLevel } from './shared'
 
 export function SettingsSectionNav({
   activeSection,
@@ -324,6 +324,7 @@ export function SecuritySection({
   authForm,
   authLoading,
   authSettings,
+  form,
   needsPassword,
   onSetAuthForm,
   sectionRef
@@ -332,11 +333,70 @@ export function SecuritySection({
   authForm: AuthFormState
   authLoading: boolean
   authSettings: { enabled: boolean; username?: string } | null
+  form: FormState
   needsPassword: boolean
   onSetAuthForm: Dispatch<SetStateAction<AuthFormState>>
   sectionRef?: Ref<HTMLDivElement>
 }) {
   const { t } = useTranslation()
+
+  const exposedHttp = form.httpEnabled && !isLoopbackHost(form.httpHost)
+  const exposedHttps = form.httpsEnabled && !isLoopbackHost(form.httpsHost)
+  const remoteExposed = exposedHttp || exposedHttps
+  const storesPayloads = form.storeRequestPayloads || form.storeResponsePayloads
+
+  const checklist = [
+    {
+      key: 'binding',
+      tone: remoteExposed ? 'attention' : 'ok',
+      title: t('settings.securityChecklist.items.binding.title'),
+      body: t(
+        remoteExposed
+          ? 'settings.securityChecklist.items.binding.attention'
+          : 'settings.securityChecklist.items.binding.ok'
+      )
+    },
+    {
+      key: 'auth',
+      tone: authForm.enabled ? 'ok' : remoteExposed ? 'attention' : 'info',
+      title: t('settings.securityChecklist.items.auth.title'),
+      body: t(
+        authForm.enabled
+          ? 'settings.securityChecklist.items.auth.ok'
+          : 'settings.securityChecklist.items.auth.attention'
+      )
+    },
+    {
+      key: 'wildcard',
+      tone: remoteExposed ? 'attention' : 'info',
+      title: t('settings.securityChecklist.items.wildcard.title'),
+      body: t(
+        remoteExposed
+          ? 'settings.securityChecklist.items.wildcard.remote'
+          : 'settings.securityChecklist.items.wildcard.local'
+      )
+    },
+    {
+      key: 'https',
+      tone: form.httpsEnabled ? 'ok' : remoteExposed ? 'attention' : 'info',
+      title: t('settings.securityChecklist.items.https.title'),
+      body: t(
+        form.httpsEnabled
+          ? 'settings.securityChecklist.items.https.ok'
+          : 'settings.securityChecklist.items.https.attention'
+      )
+    },
+    {
+      key: 'payload',
+      tone: storesPayloads ? (remoteExposed ? 'attention' : 'info') : 'ok',
+      title: t('settings.securityChecklist.items.payload.title'),
+      body: t(
+        storesPayloads
+          ? 'settings.securityChecklist.items.payload.attention'
+          : 'settings.securityChecklist.items.payload.ok'
+      )
+    }
+  ] as const
 
   return (
     <Card
@@ -410,6 +470,43 @@ export function SecuritySection({
             </div>
           </div>
         )}
+
+        <div className="space-y-3 rounded-xl border border-border p-4">
+          <div className="flex items-start gap-3">
+            <Shield className="mt-0.5 h-4 w-4 flex-shrink-0 text-muted-foreground" />
+            <div>
+              <h4 className="text-sm font-semibold">{t('settings.securityChecklist.title')}</h4>
+              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                {t('settings.securityChecklist.description')}
+              </p>
+            </div>
+          </div>
+          <ul className="space-y-2">
+            {checklist.map((item) => (
+              <li
+                key={item.key}
+                className="flex flex-col gap-2 rounded-lg bg-secondary px-3 py-2.5 sm:flex-row sm:items-start sm:justify-between"
+              >
+                <div className="min-w-0">
+                  <p className="text-sm font-medium">{item.title}</p>
+                  <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{item.body}</p>
+                </div>
+                <Badge
+                  className="self-start"
+                  variant={item.tone === 'ok' ? 'success' : item.tone === 'attention' ? 'warning' : 'secondary'}
+                >
+                  {t(
+                    item.tone === 'ok'
+                      ? 'settings.securityChecklist.status.ok'
+                      : item.tone === 'attention'
+                        ? 'settings.securityChecklist.status.attention'
+                        : 'settings.securityChecklist.status.info'
+                  )}
+                </Badge>
+              </li>
+            ))}
+          </ul>
+        </div>
       </CardContent>
     </Card>
   )

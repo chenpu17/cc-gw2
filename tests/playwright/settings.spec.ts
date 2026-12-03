@@ -35,6 +35,7 @@ test('settings web ui preserves manual save flow and supports config, maintenanc
 
   await page.goto(`${baseUrl}/ui/settings`)
   await expect(page.getByRole('heading', { name: '设置', level: 1 })).toBeVisible()
+  await expect(page.getByText('本地部署 vs 远程部署安全检查')).toBeVisible()
 
   const basicsSection = page.locator('#section-basics')
   const retentionInput = basicsSection.locator('input[type="number"]').nth(1)

@@ -108,6 +108,42 @@ export default {
       confirmMismatch: 'Passwords do not match'
     }
   },
+  securityChecklist: {
+    title: 'Local vs remote security checklist',
+    description: 'Reviews exposure using the current draft config. Everything is local while the gateway only listens on a loopback address; once it listens on a non-loopback address (for example 0.0.0.0), confirm each item.',
+    status: {
+      ok: 'OK',
+      attention: 'Review',
+      info: 'Info'
+    },
+    items: {
+      binding: {
+        title: 'Listen address',
+        ok: 'Listening only on a loopback address; only this machine can connect.',
+        attention: 'Listening on a non-loopback address; the LAN or public internet can reach this port.'
+      },
+      auth: {
+        title: 'Web sign-in',
+        ok: 'Sign-in is enabled; /ui and /api/* require authentication.',
+        attention: 'Sign-in is disabled; anyone who can reach this port can change gateway configuration.'
+      },
+      wildcard: {
+        title: 'Wildcard API key',
+        local: 'The default wildcard key is lower risk for local-only use; for remote deployments disable it and create dedicated keys.',
+        remote: 'While the wildcard key is enabled, requests without an API key are accepted; disable it and create dedicated keys before exposing the gateway.'
+      },
+      https: {
+        title: 'HTTPS / reverse proxy',
+        ok: 'HTTPS is enabled; the login cookie carries the Secure attribute.',
+        attention: 'HTTPS is not enabled. For remote deployments enable gateway HTTPS, or terminate TLS at a trusted reverse proxy and forward X-Forwarded-Proto: https.'
+      },
+      payload: {
+        title: 'Payload privacy',
+        ok: 'Request/response bodies are not stored.',
+        attention: 'Payload storage is enabled; request and response bodies are written to the local database. Confirm database file permissions before exposing the gateway.'
+      }
+    }
+  },
   protocol: {
     description: 'Configure HTTP and HTTPS service ports (both protocols enabled by default)',
     restartWarning: '⚠️ Service restart required after modifying protocol configuration',

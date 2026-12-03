@@ -94,6 +94,7 @@ export default function SettingsPage() {
                 authForm={state.authForm}
                 authLoading={state.authQuery.isPending || (!state.authSettings && state.authQuery.isFetching)}
                 authSettings={state.authSettings}
+                form={state.form}
                 needsPassword={state.needsPassword}
                 onSetAuthForm={state.setAuthForm}
                 sectionRef={state.setSectionRef('section-security')}

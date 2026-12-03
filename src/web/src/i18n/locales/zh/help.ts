@@ -117,6 +117,10 @@ export default {
         a: '进入"设置 → 安全"，开启登录保护并设置用户名和密码，保存后退出当前会话；下次访问 `/ui` 会要求登录。如未启用，控制台对所有访问者开放，建议在多人或公网部署场景下务必开启。'
       },
       {
+        q: '远程部署（监听 0.0.0.0 或公网）需要注意什么？',
+        a: '先确认「设置 → 安全」中的本地 vs 远程安全检查清单：保持监听回环地址，确需远程访问时启用 Web 登录、停用通配符 API Key、为客户端创建独立密钥，并通过网关 HTTPS 或反向代理终止 TLS（代理转发 `X-Forwarded-Proto: https` 时登录 Cookie 会自动带 `Secure`）。登录接口按 IP 限流，连续失败会返回 429 和 `Retry-After`。'
+      },
+      {
         q: 'Codex CLI 如何连接到 cc-gw？',
         a: '配置 `~/.codex/config.toml` 文件，设置 `model_provider` 为 "cc_gw"，`base_url` 为 cc-gw 的 OpenAI 兼容端点，并设置相应的环境变量。具体见上文 Codex CLI 配置部分。'
       },

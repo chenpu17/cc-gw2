@@ -117,6 +117,10 @@ export default {
         a: 'Go to "Settings → Security", turn on login protection, and set a username and password. After saving, the next visit to `/ui` will require credentials. When login is disabled, the console is open to anyone who can reach the port — enable it for shared or public deployments.'
       },
       {
+        q: 'What should I check before exposing the gateway remotely (0.0.0.0 or the public internet)?',
+        a: 'Start with the local vs remote security checklist under Settings → Security: keep the listen address on loopback, and when remote access is required enable Web sign-in, disable the wildcard API key, create dedicated client keys, and terminate TLS at the gateway or a reverse proxy (the login cookie gets `Secure` automatically when the proxy forwards `X-Forwarded-Proto: https`). The login endpoint is rate-limited per IP and returns 429 with `Retry-After` after repeated failures.'
+      },
+      {
         q: 'How does Codex CLI connect to cc-gw?',
         a: 'Edit `~/.codex/config.toml`: set `model_provider` to "cc_gw", point `base_url` at the cc-gw OpenAI-compatible endpoint, and configure the matching environment variable. See the Codex CLI Configuration section above for the full example.'
       },

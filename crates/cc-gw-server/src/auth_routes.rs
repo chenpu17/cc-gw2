@@ -1,5 +1,91 @@
 use super::*;
 
+/// Resolve the rate-limit key for a login attempt. Behind a local reverse
+/// proxy the TCP peer is loopback; in that case the forwarded client address
+/// is trusted. Direct (non-loopback) peers are always keyed by the real socket
+/// address so a client cannot rotate spoofed `X-Forwarded-For` values to dodge
+/// the limiter. Remote reverse proxies should forward the real client IP via a
+/// proxy protocol / trusted header at the edge.
+fn login_client_key(headers: &HeaderMap, remote: SocketAddr) -> String {
+    if remote.ip().is_loopback()
+        && let Some(forwarded) = header_value(headers, "x-forwarded-for")
+        && let Some(first) = forwarded
+            .split(',')
+            .map(str::trim)
+            .find(|value| !value.is_empty())
+    {
+        return first.to_string();
+    }
+    remote.ip().to_string()
+}
+
+fn too_many_login_attempts(retry_after: std::time::Duration) -> Response {
+    let seconds = retry_after.as_secs().max(1);
+    let retry_after_value = HeaderValue::from_str(&seconds.to_string())
+        .unwrap_or_else(|_| HeaderValue::from_static("60"));
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [
+            (header::RETRY_AFTER, retry_after_value),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        Json(json!({
+            "error": "Too many login attempts",
+            "retryAfter": seconds
+        })),
+    )
+        .into_response()
+}
+
+fn forwarded_proto_is_https(headers: &HeaderMap) -> bool {
+    header_value(headers, "x-forwarded-proto")
+        .and_then(|value| value.split(',').next().map(str::trim).map(str::to_string))
+        .is_some_and(|value| value.eq_ignore_ascii_case("https"))
+}
+
+fn host_header_port(headers: &HeaderMap) -> Option<u16> {
+    let host = header_value(headers, header::HOST.as_str())?;
+    let port = if let Some(rest) = host.strip_prefix('[') {
+        // Bracketed IPv6 literal, e.g. `[::1]:4443`; `[::1]` has no explicit port.
+        let end = rest.find(']')?;
+        rest[end + 1..].trim().strip_prefix(':')?
+    } else {
+        host.rsplit_once(':')?.1
+    };
+    port.trim().parse::<u16>().ok()
+}
+
+/// Whether the session cookie should carry `Secure`.
+///
+/// Two independent signals are honored:
+///
+/// 1. `X-Forwarded-Proto: https`, set by a TLS-terminating reverse proxy. The
+///    gateway trusts this header; a direct client spoofing it only prevents its
+///    own cookie from being sent over plain HTTP, so this is not a security
+///    regression. Proxies should overwrite (not append) the header.
+/// 2. Gateway-terminated TLS: when the HTTPS listener is the only listener the
+///    request must have arrived over TLS. When both listeners are enabled the
+///    `Host` port must match the configured HTTPS port.
+///
+/// Local plain-HTTP deployments (the default) therefore keep working without
+/// `Secure`.
+fn session_cookie_secure(config: &GatewayConfig, headers: &HeaderMap) -> bool {
+    if forwarded_proto_is_https(headers) {
+        return true;
+    }
+    let Some(https) = config.effective_https() else {
+        return false;
+    };
+    if config.effective_http().is_none() {
+        return true;
+    }
+    match host_header_port(headers) {
+        Some(port) => port == https.port,
+        // No explicit port: only sane HTTPS default is 443.
+        None => https.port == 443,
+    }
+}
+
 pub(super) async fn auth_session(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -32,11 +118,12 @@ pub(super) async fn auth_session(
 
 pub(super) async fn auth_login(
     State(state): State<AppState>,
+    ConnectInfo(connect_info): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
     let config = config_snapshot(&state);
-    let web_auth = config.web_auth.unwrap_or_default();
+    let web_auth = config.web_auth.clone().unwrap_or_default();
     if !web_auth.enabled {
         return Json(json!({
             "success": true,
@@ -45,24 +132,63 @@ pub(super) async fn auth_login(
         .into_response();
     }
 
+    let client_key = login_client_key(&headers, connect_info);
+    if let Err(retry_after) = state.login_limiter.check(&client_key) {
+        return too_many_login_attempts(retry_after);
+    }
+
     let username = auth::sanitize_username(body.get("username").and_then(Value::as_str));
-    let password = body.get("password").and_then(Value::as_str);
-    if username.is_none() || password.is_none() {
+    let password = body
+        .get("password")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let (Some(username), Some(password)) = (username, password) else {
+        // Malformed/empty credentials count toward the per-IP failure budget
+        // just like a wrong password.
+        if let Some(retry_after) = state.login_limiter.record_failure(&client_key) {
+            return too_many_login_attempts(retry_after);
+        }
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "Missing username or password" })),
         )
             .into_response();
-    }
+    };
 
-    let username = username.unwrap_or_default();
-    if web_auth.username.as_deref() != Some(username.as_str())
-        || !auth::verify_password(
-            password.unwrap_or_default(),
-            web_auth.password_hash.as_deref(),
-            web_auth.password_salt.as_deref(),
-        )
-    {
+    let username_ok = web_auth.username.as_deref() == Some(username.as_str());
+    let password_hash = web_auth.password_hash.clone();
+    let password_salt = web_auth.password_salt.clone();
+
+    // Scrypt is deliberately CPU heavy. Run it on the blocking pool and cap the
+    // number of concurrent verifications so a login flood cannot exhaust the
+    // async workers or spawn unbounded blocking tasks. The password is always
+    // verified even when the username is wrong, keeping the response time from
+    // enumerating valid usernames.
+    let password_ok = match state.login_verify_permits.clone().acquire_owned().await {
+        Ok(_permit) => {
+            match tokio::task::spawn_blocking(move || {
+                auth::verify_password(
+                    &password,
+                    password_hash.as_deref(),
+                    password_salt.as_deref(),
+                )
+            })
+            .await
+            {
+                Ok(verified) => verified,
+                Err(error) => {
+                    tracing::warn!("password verification task failed: {error}");
+                    false
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!("password verification semaphore closed: {error}");
+            false
+        }
+    };
+
+    if !username_ok || !password_ok {
         record_and_broadcast_event(
             &state,
             RecordEventInput {
@@ -76,6 +202,9 @@ pub(super) async fn auth_login(
                 ..RecordEventInput::default()
             },
         );
+        if let Some(retry_after) = state.login_limiter.record_failure(&client_key) {
+            return too_many_login_attempts(retry_after);
+        }
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "Invalid credentials" })),
@@ -83,6 +212,7 @@ pub(super) async fn auth_login(
             .into_response();
     }
 
+    state.login_limiter.record_success(&client_key);
     let session = state.sessions.issue_session(&username);
     record_and_broadcast_event(
         &state,
@@ -97,11 +227,12 @@ pub(super) async fn auth_login(
             ..RecordEventInput::default()
         },
     );
+    let secure_cookie = session_cookie_secure(&config, &headers);
     match Response::builder()
         .status(StatusCode::OK)
         .header(
             header::SET_COOKIE,
-            auth::build_session_cookie(&session.token),
+            auth::build_session_cookie(&session.token, secure_cookie),
         )
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::CONTENT_TYPE, "application/json")
@@ -121,9 +252,14 @@ pub(super) async fn auth_logout(State(state): State<AppState>, headers: HeaderMa
         auth::get_session_token(header_value(&headers, header::COOKIE.as_str()).as_deref())
             .as_deref(),
     );
+    let config = config_snapshot(&state);
+    let secure_cookie = session_cookie_secure(&config, &headers);
     match Response::builder()
         .status(StatusCode::OK)
-        .header(header::SET_COOKIE, auth::clear_session_cookie())
+        .header(
+            header::SET_COOKIE,
+            auth::clear_session_cookie(secure_cookie),
+        )
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from("{\"success\":true}"))
