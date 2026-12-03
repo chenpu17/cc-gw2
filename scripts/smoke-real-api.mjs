@@ -106,7 +106,7 @@ function waitForHealth(port) {
   })()
 }
 
-function gatewayConfig({ port, baseUrl, apiKey, model }) {
+function gatewayConfig({ port, baseUrl, apiKey, model, promptCacheKeyEnabled }) {
   const defaults = {
     completion: model,
     reasoning: model,
@@ -125,6 +125,7 @@ function gatewayConfig({ port, baseUrl, apiKey, model }) {
         apiKey,
         defaultModel: model,
         models: [{ id: model, label: model }],
+        promptCacheKeyEnabled: promptCacheKeyEnabled ? true : undefined,
       },
     ],
     defaults,
@@ -143,12 +144,16 @@ function gatewayConfig({ port, baseUrl, apiKey, model }) {
   }
 }
 
-function startGateway({ home, port, baseUrl, apiKey, model }) {
+function startGateway({ home, port, baseUrl, apiKey, model, promptCacheKeyEnabled }) {
   const configDir = path.join(home, '.cc-gw')
   fs.mkdirSync(configDir, { recursive: true })
   fs.writeFileSync(
     path.join(configDir, 'config.json'),
-    JSON.stringify(gatewayConfig({ port, baseUrl, apiKey, model }), null, 2),
+    JSON.stringify(
+      gatewayConfig({ port, baseUrl, apiKey, model, promptCacheKeyEnabled }),
+      null,
+      2
+    ),
     'utf8'
   )
 
@@ -435,6 +440,8 @@ async function runSelfTest({ timeoutMs }) {
   await new Promise((resolve) => server.listen(upstreamPort, '127.0.0.1', resolve))
 
   try {
+    // First flow: default provider config. The gateway must not invent a
+    // prompt_cache_key unless the provider opts in.
     const result = await runFlow({
       baseUrl: `http://127.0.0.1:${upstreamPort}`,
       apiKey: 'dummy-real-smoke',
@@ -442,13 +449,38 @@ async function runSelfTest({ timeoutMs }) {
       timeoutMs,
       limit: 0.05,
     })
-    if (records.length !== 2) {
-      fail(`自检期望 2 次上游请求，实际 ${records.length} 次`)
+    // Second flow: opt-in enabled. Both requests must carry the same stable,
+    // hashed key.
+    await runFlow({
+      baseUrl: `http://127.0.0.1:${upstreamPort}`,
+      apiKey: 'dummy-real-smoke',
+      model: 'gpt-6.2-sol',
+      timeoutMs,
+      limit: 0.05,
+      promptCacheKeyEnabled: true,
+    })
+    if (records.length !== 4) {
+      fail(`自检期望 4 次上游请求，实际 ${records.length} 次`)
     }
     for (const record of records) {
       if (record.authorization !== 'Bearer dummy-real-smoke') {
         fail(`上游鉴权头未正确转发: ${record.authorization}`)
       }
+    }
+    for (const record of records.slice(0, 2)) {
+      if (record.body.prompt_cache_key !== undefined) {
+        fail('默认配置不应注入 prompt_cache_key')
+      }
+    }
+    const injected = records.slice(2).map((record) => record.body.prompt_cache_key)
+    if (!injected.every((key) => typeof key === 'string' && /^ccgw-[0-9a-f]{32}$/.test(key))) {
+      fail(`启用后 prompt_cache_key 格式不符: ${JSON.stringify(injected)}`)
+    }
+    if (injected[0] !== injected[1]) {
+      fail('同一 scope 的 prompt_cache_key 必须稳定')
+    }
+    if (injected.some((key) => key.includes('dummy-real-smoke'))) {
+      fail('prompt_cache_key 不得包含明文上游凭证')
     }
     const first = records[0].body
     // The local fake host is a third-party OpenAI-compatible endpoint, so the
@@ -471,10 +503,17 @@ async function runSelfTest({ timeoutMs }) {
   }
 }
 
-async function runFlow({ baseUrl, apiKey, model, timeoutMs, limit }) {
+async function runFlow({ baseUrl, apiKey, model, timeoutMs, limit, promptCacheKeyEnabled }) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-gw-real-smoke-'))
   const port = await getFreePort()
-  const { child, tail } = startGateway({ home, port, baseUrl, apiKey, model })
+  const { child, tail } = startGateway({
+    home,
+    port,
+    baseUrl,
+    apiKey,
+    model,
+    promptCacheKeyEnabled,
+  })
   let spent = 0
   const secrets = [apiKey]
   try {
@@ -719,10 +758,25 @@ async function runClaudeCode({ baseUrl, apiKey, model, timeoutMs, budgetUsd }) {
   }
 }
 
-async function runCacheProbe({ baseUrl, apiKey, model, timeoutMs, budgetUsd, fillerRepeats }) {
+async function runCacheProbe({
+  baseUrl,
+  apiKey,
+  model,
+  timeoutMs,
+  budgetUsd,
+  fillerRepeats,
+  promptCacheKeyEnabled,
+}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-gw-cache-probe-'))
   const port = await getFreePort()
-  const { child, tail } = startGateway({ home, port, baseUrl, apiKey, model })
+  const { child, tail } = startGateway({
+    home,
+    port,
+    baseUrl,
+    apiKey,
+    model,
+    promptCacheKeyEnabled,
+  })
   const secrets = [apiKey]
   let spent = 0
   try {
@@ -748,18 +802,22 @@ async function runCacheProbe({ baseUrl, apiKey, model, timeoutMs, budgetUsd, fil
     }
     const writes = logs.filter((item) => Number(item.cacheWrite ?? 0) > 0)
     const reads = logs.filter((item) => Number(item.cacheRead ?? 0) > 0)
-    if (writes.length === 0) {
-      fail(`网关日志未记录 cache write: ${JSON.stringify(logs)}`)
+    if (writes.length === 0 && reads.length === 0) {
+      fail(`网关日志未记录 cache write/read: ${JSON.stringify(logs)}`)
     }
-    if (reads.length === 0) {
+    if (writes.length > 0 && reads.length === 0) {
       fail(`第二次相同前缀未命中缓存: ${JSON.stringify(logs)}`)
     }
     return {
       requests: logs,
       fillerRepeats,
       approxPrefixTokens: fillerRepeats * 10,
-      cacheWriteObserved: true,
-      cacheReadObserved: true,
+      promptCacheKeyEnabled: Boolean(promptCacheKeyEnabled),
+      // A stable derived key can make a rerun hot: the first request already
+      // hits the cache written by a previous run, so write is legitimately 0.
+      cacheWriteObserved: writes.length > 0,
+      cacheReadObserved: reads.length > 0,
+      cacheReusedAcrossRuns: writes.length === 0 && reads.length > 0,
       ttlSplitObserved: writes.some(
         (item) => Number(item.cacheWrite30m ?? 0) > 0 || Number(item.cacheWrite12h ?? 0) > 0
       ),
@@ -794,6 +852,9 @@ async function main() {
     min: 50,
     max: 20_000,
   })
+  // Opt-in provider flag: exercise the gateway-derived prompt_cache_key. The
+  // field must already be confirmed on the upstream (see acceptance docs).
+  const promptCacheKeyEnabled = process.env.CC_GW_REAL_PROMPT_CACHE_KEY === '1'
   const model = process.env.CC_GW_REAL_MODEL?.trim() || 'gpt-6.2-sol'
   const baseUrl = process.env.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1'
   const apiKey = process.env.OPENAI_API_KEY?.trim() || ''
@@ -826,6 +887,7 @@ async function main() {
           claudeBudgetUsd: claudeCode ? claudeBudget : undefined,
           cacheBudgetUsd: cacheProbe ? cacheBudget : undefined,
           cacheFillerRepeats: cacheProbe ? fillerRepeats : undefined,
+          promptCacheKeyEnabled: cacheProbe ? promptCacheKeyEnabled : undefined,
         },
         null,
         2
@@ -836,7 +898,15 @@ async function main() {
 
   const upstream = new URL(baseUrl).host
   if (cacheProbe) {
-    const result = await runCacheProbe({ baseUrl, apiKey, model, timeoutMs, budgetUsd: cacheBudget, fillerRepeats })
+    const result = await runCacheProbe({
+      baseUrl,
+      apiKey,
+      model,
+      timeoutMs,
+      budgetUsd: cacheBudget,
+      fillerRepeats,
+      promptCacheKeyEnabled,
+    })
     const output = { status: 'pass', mode: 'cache-probe', model, upstream, ...result }
     console.log(
       json

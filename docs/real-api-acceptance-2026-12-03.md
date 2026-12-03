@@ -88,6 +88,22 @@
 
 结论：#10 Phase B 只应基于已验证的 `prompt_cache_key` 做稳定、可选（opt-in）、按作用域派生的实现；不实现 `prompt_cache_breakpoint`、内容 `cache_control`、`prompt_cache_options`。30m/12h 是 usage 上报的写入分项，不是请求侧可任意选择的重试参数，`prompt_cache_retention` 还受模型限制，因此不做 30m/12h 的请求侧映射。
 
+### Phase B 实现与真实复验
+
+- Provider 新增 `promptCacheKeyEnabled`（默认关闭，Web 高级选项可开）。
+- 仅对 Responses 目标注入；客户端自带 `prompt_cache_key` 时不覆盖。
+- 键格式 `ccgw-` + 32 位 SHA-256：scope 绑定下游 API Key id、provider、模型、目标协议、有效上游凭证指纹与 base URL，不含明文。
+- 自检（本地假上游）：默认配置不注入；开启后两次请求都携带同一个格式正确的键。
+
+真实复验（同一中转，5K 前缀，`CC_GW_REAL_PROMPT_CACHE_KEY=1`）：
+
+| 运行 | 请求 | cache read | cache write | 说明 |
+| --- | --- | ---: | ---: | --- |
+| 第 1 次 | 1 / 2 | 5018 / 0 | 0 / 5018 | 首次请求命中旧缓存（同 scope），第二次重新写入 |
+| 第 2 次 | 1 / 2 | 5018 / 5018 | 0 / 0 | 全新网关进程，两次都直接命中：键跨重启稳定 |
+
+第 2 次估算费用 $0.0011156（几乎全部为缓存读取）。这直接证明派生键在网关重启后保持一致，且上游接受该字段。
+
 ## Claude Code E2E 结果
 
 - 隔离临时仓库：`calc.py` 故意写错（`a - b`），`test_calc.py` 断言 `add(2,3)==5`
@@ -113,8 +129,8 @@
 - reasoning tokens 本轮为 0；未构造长推理任务验证非零路径。
 - 费用为估算；未与官方账单/额度对账。
 - 第三方中转的 `developer` 支持需按 provider 确认，默认仍保持顶层 instructions。
-- `prompt_cache_key` 的网关侧实现尚未完成；本记录只证明上游接受该字段并能隔离缓存。
+- `prompt_cache_key` 的网关实现已验证，但只在当前中转 + `gpt-6.2-sol` 上复测；其他上游是否接受仍由 provider 开关控制。
 
 ## 结论
 
-L1、L2（程序化 Claude Code）与 L3 的 32K/128K 长上下文缓存通过；缓存写/读与 TTL 分项在真实 usage 下被网关正确记录；Phase A 的缓存收益在中转 A/B 上可见；Phase B 的可实现范围由字段探测收敛到 `prompt_cache_key`。256K、`/compact`、Subagent、失败重试与官方账单对账仍待执行，#8 保持开启。
+L1、L2（程序化 Claude Code）与 L3 的 32K/128K 长上下文缓存通过；缓存写/读与 TTL 分项在真实 usage 下被网关正确记录；Phase A 的缓存收益在中转 A/B 上可见；Phase B 已实现 opt-in、按作用域派生且跨重启稳定的 `prompt_cache_key`，并在真实中转上完成冷/热复验。256K、`/compact`、Subagent、失败重试与官方账单对账仍待执行，#8 保持开启。

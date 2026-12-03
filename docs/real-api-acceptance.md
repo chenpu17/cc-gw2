@@ -57,6 +57,8 @@ pnpm smoke:real-api --cache-probe --json
 
 - 官方 `api.openai.com` 会自动启用 `developer` 指令策略；第三方中转默认保持顶层 `instructions`（GPT-6.2 下无法命中缓存）。确认中转兼容后，用 `CC_GW_RESPONSES_DEVELOPER_INSTRUCTIONS_FORCE=1` 显式启用，再跑探针。
 - 若上游不返回 TTL 明细，探针仍可通过，但 `ttlSplitObserved` 为 `false`，报告需注明“仅有 write total”。
+- `CC_GW_REAL_PROMPT_CACHE_KEY=1` 会为该探针 provider 打开 `promptCacheKeyEnabled`，验证网关派生的稳定键。稳定键跨网关重启不变，因此重跑时首次请求就可能直接命中旧缓存（`cacheReusedAcrossRuns: true`、write 为 0），这是预期行为，不是失败。
+- `CC_GW_REAL_CACHE_FILLER_REPEATS` 调整前缀规模（500 ≈ 5K，3000 ≈ 32K，12000 ≈ 120K tokens）。
 
 ### 2.2 Claude Code 真实 E2E
 
