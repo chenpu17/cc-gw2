@@ -6,9 +6,9 @@
 // tiny streaming tool turn plus one non-streaming replay turn through an
 // isolated gateway. `--self-test` runs the same flow against a local fake
 // Responses upstream, `--dry-run` only prints the plan, and `--cache-probe` /
-// `--reasoning-probe` / `--claude-code` / `--claude-code-subagent` /
-// `--claude-code-compact` / `--claude-code-retry` exercise the corresponding
-// paths.
+// `--reasoning-probe` / `--surface-probe` / `--claude-code` /
+// `--claude-code-subagent` / `--claude-code-compact` / `--claude-code-retry`
+// exercise the corresponding paths.
 //
 // Safety: never prints the upstream key or request payloads, writes only to a
 // temp CC_GW_HOME, caps request count and estimated spend, and aborts on the
@@ -171,13 +171,13 @@ function gatewayConfig({ port, baseUrl, apiKey, model, promptCacheKeyEnabled }) 
   }
 }
 
-function startGateway({ home, port, baseUrl, apiKey, model, promptCacheKeyEnabled }) {
+function startGateway({ home, port, baseUrl, apiKey, model, promptCacheKeyEnabled, config }) {
   const configDir = path.join(home, '.cc-gw')
   fs.mkdirSync(configDir, { recursive: true })
   fs.writeFileSync(
     path.join(configDir, 'config.json'),
     JSON.stringify(
-      gatewayConfig({ port, baseUrl, apiKey, model, promptCacheKeyEnabled }),
+      config ?? gatewayConfig({ port, baseUrl, apiKey, model, promptCacheKeyEnabled }),
       null,
       2
     ),
@@ -1057,6 +1057,739 @@ async function runReasoningProbe({ baseUrl, apiKey, model, timeoutMs, budgetUsd 
   }
 }
 
+// ---------------------------------------------------------------------------
+// Surface matrix: every ingress path, protocol conversion direction, routing
+// mode and failure path the gateway exposes, against the real upstream.
+// ---------------------------------------------------------------------------
+
+function surfaceConfig({ port, baseUrl, apiKey, model }) {
+  const defaults = {
+    completion: model,
+    reasoning: model,
+    background: null,
+    longContextThreshold: 60_000,
+  }
+  const real = {
+    baseUrl,
+    apiKey,
+    defaultModel: model,
+    models: [
+      { id: model, label: model },
+      // Deliberately unknown upstream model: the relay answers 404
+      // `model_not_found`, which exercises error passthrough and failover
+      // without depending on credential enforcement.
+      { id: 'gpt-does-not-exist-surface', label: 'Surface missing model' },
+    ],
+  }
+  // Endpoint-scoped maps are authoritative; put every alias in both protocol
+  // families so a bare model name cannot fall through to native-first matching.
+  const routes = {
+    'chat-alias': `real-chat:${model}`,
+    'responses-alias': `real-smoke:${model}`,
+    'bad-alias': 'real-smoke:gpt-does-not-exist-surface',
+    'claude-sonnet-4-5-20250929': `real-smoke:${model}`,
+    'claude-*': `real-smoke:${model}`,
+  }
+  return {
+    host: '127.0.0.1',
+    port,
+    providers: [
+      {
+        id: 'real-smoke',
+        label: 'Surface Responses',
+        type: 'openai-responses',
+        ...real,
+        promptCacheKeyEnabled: true,
+      },
+      { id: 'real-chat', label: 'Surface Chat', type: 'openai', ...real },
+      {
+        id: 'agg-probe',
+        label: 'Surface Aggregate',
+        type: 'aggregate',
+        defaultModel: 'agg-sol',
+        models: [
+          {
+            id: 'agg-sol',
+            members: [
+              { target: 'real-smoke:gpt-does-not-exist-surface' },
+              { target: `real-smoke:${model}` },
+            ],
+            failover: {
+              consecutiveFailures: 1,
+              cooldownSeconds: 30,
+              failureWindowSeconds: 600,
+              triggerStatusCodes: ['404'],
+            },
+          },
+        ],
+      },
+    ],
+    defaults,
+    endpointRouting: {
+      anthropic: { defaults, modelRoutes: routes },
+      openai: { defaults, modelRoutes: routes },
+    },
+    modelRoutes: routes,
+    logRetentionDays: 1,
+    storeRequestPayloads: false,
+    storeResponsePayloads: false,
+    requestLogging: true,
+    responseLogging: false,
+    logLevel: 'error',
+    webAuth: { enabled: false, username: '', passwordHash: '', passwordSalt: '' },
+  }
+}
+
+async function httpRequest({ port, pathName, method = 'POST', body, headers = {}, timeoutMs }) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}${pathName}`, {
+      method,
+      headers: body === undefined ? headers : { 'content-type': 'application/json', ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal,
+    })
+    return { status: response.status, text: await response.text() }
+  } catch (error) {
+    if (error.name === 'AbortError') fail(`请求 ${pathName} 在 ${timeoutMs}ms 后超时`)
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function decodeJsonResult(result, label, secrets) {
+  if (!result.text) fail(`${label}: 空响应（HTTP ${result.status}）`)
+  try {
+    return JSON.parse(result.text)
+  } catch {
+    fail(`${label}: 非 JSON 响应 HTTP ${result.status}: ${redact(result.text, secrets).slice(0, 600)}`)
+  }
+}
+
+function responsesOutputText(payload) {
+  const parts = []
+  for (const item of payload.output ?? []) {
+    for (const content of item.content ?? []) {
+      if (typeof content.text === 'string') parts.push(content.text)
+    }
+  }
+  return parts.join('')
+}
+
+function responsesUsage(payload) {
+  const usage = payload.usage ?? {}
+  return {
+    input: Number(usage.input_tokens ?? 0),
+    output: Number(usage.output_tokens ?? 0),
+    read: Number(usage.input_tokens_details?.cached_tokens ?? 0),
+    write: Number(usage.input_tokens_details?.cache_write_tokens ?? 0),
+    reasoning: Number(usage.output_tokens_details?.reasoning_tokens ?? 0),
+  }
+}
+
+function parseResponsesSse(payload) {
+  let text = ''
+  let completed = false
+  let usage = {}
+  for (const line of payload.split('\n')) {
+    if (!line.startsWith('data:')) continue
+    const data = line.slice(5).trim()
+    if (!data || data === '[DONE]') continue
+    let event
+    try {
+      event = JSON.parse(data)
+    } catch {
+      continue
+    }
+    if (event.type === 'error') {
+      fail(`Responses 流返回 error: ${event.error?.message ?? JSON.stringify(event.error ?? event)}`)
+    }
+    if (event.type === 'response.output_text.delta') {
+      text += event.delta ?? ''
+    } else if (event.type === 'response.completed') {
+      completed = true
+      usage = event.response?.usage ?? usage
+    }
+  }
+  return { text, completed, usage }
+}
+
+function parseChatSse(payload) {
+  let text = ''
+  let done = false
+  for (const line of payload.split('\n')) {
+    if (!line.startsWith('data:')) continue
+    const data = line.slice(5).trim()
+    if (!data) continue
+    if (data === '[DONE]') {
+      done = true
+      continue
+    }
+    let event
+    try {
+      event = JSON.parse(data)
+    } catch {
+      continue
+    }
+    if (event.error) {
+      fail(`Chat 流返回 error: ${event.error?.message ?? JSON.stringify(event.error)}`)
+    }
+    const delta = event.choices?.[0]?.delta
+    if (delta?.content) text += delta.content
+  }
+  return { text, done }
+}
+
+async function runSurfaceProbe({ baseUrl, apiKey, model, timeoutMs, budgetUsd }) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-gw-surface-probe-'))
+  const port = await getFreePort()
+  const config = surfaceConfig({ port, baseUrl, apiKey, model })
+  const { child, tail } = startGateway({ home, port, config })
+  const secrets = [apiKey]
+  const clientA = 'sk-ccgw-surface-a'
+  try {
+    await waitForHealth(port)
+    const checks = {}
+
+    // 1. Native Responses, non-stream.
+    const responsesBody = {
+      model: 'responses-alias',
+      input: [
+        {
+          role: 'user',
+          content: [{ type: 'input_text', text: 'Reply with exactly SURFACE-RESP-OK and nothing else.' }],
+        },
+      ],
+      max_output_tokens: 64,
+      store: false,
+    }
+    let result = await httpRequest({
+      port,
+      pathName: '/v1/responses',
+      body: responsesBody,
+      headers: { authorization: `Bearer ${clientA}` },
+      timeoutMs,
+    })
+    if (result.status !== 200) {
+      fail(`Responses 非流式失败 HTTP ${result.status}: ${redact(result.text, secrets).slice(0, 800)}`)
+    }
+    let payload = decodeJsonResult(result, 'Responses 非流式', secrets)
+    if (!responsesOutputText(payload).includes('SURFACE-RESP-OK')) {
+      fail(`Responses 非流式文本不符: ${redact(JSON.stringify(payload).slice(0, 800), secrets)}`)
+    }
+    checks.responsesNonStream = { ...responsesUsage(payload), status: result.status }
+
+    // 2. Native Responses, stream.
+    result = await httpRequest({
+      port,
+      pathName: '/v1/responses',
+      body: { ...responsesBody, stream: true },
+      headers: { authorization: `Bearer ${clientA}` },
+      timeoutMs,
+    })
+    if (result.status !== 200) {
+      fail(`Responses 流式失败 HTTP ${result.status}: ${redact(result.text, secrets).slice(0, 800)}`)
+    }
+    const responsesStream = parseResponsesSse(result.text)
+    if (!responsesStream.completed) {
+      fail(`Responses 流未出现 response.completed: ${redact(result.text, secrets).slice(-800)}`)
+    }
+    if (!responsesStream.text.includes('SURFACE-RESP-OK')) {
+      fail(`Responses 流式文本不符: ${redact(responsesStream.text.slice(0, 400), secrets)}`)
+    }
+    checks.responsesStream = { completed: true, chars: responsesStream.text.length }
+
+    // 3. Native Chat Completions, non-stream (provider is Chat, so no conversion).
+    const chatBody = {
+      model: 'chat-alias',
+      messages: [{ role: 'user', content: 'Reply with exactly SURFACE-CHAT-OK and nothing else.' }],
+      max_completion_tokens: 64,
+    }
+    result = await httpRequest({
+      port,
+      pathName: '/openai/v1/chat/completions',
+      body: chatBody,
+      headers: { authorization: `Bearer ${clientA}` },
+      timeoutMs,
+    })
+    if (result.status !== 200) {
+      fail(`Chat 非流式失败 HTTP ${result.status}: ${redact(result.text, secrets).slice(0, 800)}`)
+    }
+    payload = decodeJsonResult(result, 'Chat 非流式', secrets)
+    if (!String(payload.choices?.[0]?.message?.content ?? '').includes('SURFACE-CHAT-OK')) {
+      fail(`Chat 非流式文本不符: ${redact(JSON.stringify(payload).slice(0, 800), secrets)}`)
+    }
+    checks.chatNonStream = { status: result.status }
+
+    // 4. Native Chat Completions, stream.
+    result = await httpRequest({
+      port,
+      pathName: '/openai/v1/chat/completions',
+      body: { ...chatBody, stream: true },
+      headers: { authorization: `Bearer ${clientA}` },
+      timeoutMs,
+    })
+    if (result.status !== 200) {
+      fail(`Chat 流式失败 HTTP ${result.status}: ${redact(result.text, secrets).slice(0, 800)}`)
+    }
+    const chatStream = parseChatSse(result.text)
+    if (!chatStream.text.includes('SURFACE-CHAT-OK')) {
+      fail(`Chat 流式文本不符: ${redact(chatStream.text.slice(0, 400), secrets)}`)
+    }
+    checks.chatStream = { done: chatStream.done, chars: chatStream.text.length }
+
+    // 5. Anthropic ingress → Chat upstream (request + streaming conversion).
+    const crossProto = await messagesRequest({
+      port,
+      timeoutMs,
+      secrets,
+      body: {
+        model: 'chat-alias',
+        max_tokens: 64,
+        stream: true,
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'Reply with exactly SURFACE-XPROTO-OK and nothing else.' }] },
+        ],
+      },
+    })
+    const crossProtoText = crossProto.content
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text)
+      .join('')
+    if (!crossProtoText.includes('SURFACE-XPROTO-OK')) {
+      fail(`Anthropic→Chat 流式转换文本不符: ${redact(crossProtoText.slice(0, 400), secrets)}`)
+    }
+    checks.anthropicToChatStream = { stopReason: crossProto.stopReason }
+
+    // 6. Chat ingress routed to a provider declared `openai-responses`.
+    // `infer_target_protocol` intentionally keeps OpenAI clients in their own
+    // protocol family, so the gateway still speaks Chat wire here; this guards
+    // that a Responses-typed provider remains reachable from the Chat surface.
+    result = await httpRequest({
+      port,
+      pathName: '/openai/v1/chat/completions',
+      body: {
+        model: 'responses-alias',
+        messages: [{ role: 'user', content: 'Reply with exactly SURFACE-CHAT2RESP-OK and nothing else.' }],
+        max_completion_tokens: 64,
+      },
+      headers: { authorization: `Bearer ${clientA}` },
+      timeoutMs,
+    })
+    if (result.status !== 200) {
+      fail(`Chat→Responses 失败 HTTP ${result.status}: ${redact(result.text, secrets).slice(0, 800)}`)
+    }
+    payload = decodeJsonResult(result, 'Chat→Responses', secrets)
+    if (!String(payload.choices?.[0]?.message?.content ?? '').includes('SURFACE-CHAT2RESP-OK')) {
+      fail(`Chat→Responses 文本不符: ${redact(JSON.stringify(payload).slice(0, 800), secrets)}`)
+    }
+    checks.chatToResponses = { status: result.status }
+
+    // 7. Claude model aliases: exact route and wildcard route.
+    const exactAlias = await messagesRequest({
+      port,
+      timeoutMs,
+      secrets,
+      body: {
+        model: 'claude-sonnet-4-5-20250929',
+        max_tokens: 64,
+        stream: false,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Reply with exactly SURFACE-ALIAS-OK and nothing else.' }] }],
+      },
+    })
+    const exactAliasText = exactAlias.content
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text)
+      .join('')
+    if (!exactAliasText.includes('SURFACE-ALIAS-OK')) {
+      fail(`Claude 精确路由文本不符: ${redact(exactAliasText.slice(0, 400), secrets)}`)
+    }
+    const wildcardAlias = await messagesRequest({
+      port,
+      timeoutMs,
+      secrets,
+      body: {
+        model: 'claude-haiku-4-5',
+        max_tokens: 64,
+        stream: false,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Reply with exactly SURFACE-WILD-OK and nothing else.' }] }],
+      },
+    })
+    const wildcardAliasText = wildcardAlias.content
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text)
+      .join('')
+    if (!wildcardAliasText.includes('SURFACE-WILD-OK')) {
+      fail(`Claude 通配路由文本不符: ${redact(wildcardAliasText.slice(0, 400), secrets)}`)
+    }
+    checks.claudeAlias = { exact: true, wildcard: true }
+
+    // 8. Native Responses tool calling. GPT-6.2 rejects function tools on
+    // /v1/chat/completions whenever reasoning is enabled (and this model does
+    // not accept reasoning_effort=none), so tool use has to go through
+    // Responses even though the gateway keeps Chat clients on Chat wire.
+    const responsesTools = [
+      {
+        type: 'function',
+        name: 'get_time',
+        description: 'Return the current time for an IANA timezone.',
+        parameters: {
+          type: 'object',
+          properties: { timezone: { type: 'string' } },
+          required: ['timezone'],
+        },
+      },
+    ]
+    const toolPrompt =
+      'Call the get_time tool exactly once with timezone "UTC". Do not write other text.'
+    const responsesToolInput = [
+      { role: 'user', content: [{ type: 'input_text', text: toolPrompt }] },
+    ]
+    result = await httpRequest({
+      port,
+      pathName: '/v1/responses',
+      body: {
+        model: 'responses-alias',
+        input: responsesToolInput,
+        tools: responsesTools,
+        tool_choice: 'required',
+        max_output_tokens: 128,
+        store: false,
+      },
+      headers: { authorization: `Bearer ${clientA}` },
+      timeoutMs,
+    })
+    if (result.status !== 200) {
+      fail(`Responses 工具调用失败 HTTP ${result.status}: ${redact(result.text, secrets).slice(0, 800)}`)
+    }
+    const toolPayload = decodeJsonResult(result, 'Responses 工具调用', secrets)
+    const functionCall = (toolPayload.output ?? []).find(
+      (item) => item.type === 'function_call' && item.name === 'get_time'
+    )
+    if (!functionCall?.call_id) {
+      fail(`Responses 工具调用未返回 get_time: ${redact(JSON.stringify(toolPayload).slice(0, 800), secrets)}`)
+    }
+    result = await httpRequest({
+      port,
+      pathName: '/v1/responses',
+      body: {
+        model: 'responses-alias',
+        input: [
+          ...responsesToolInput,
+          {
+            type: 'function_call',
+            call_id: functionCall.call_id,
+            name: functionCall.name,
+            arguments: functionCall.arguments ?? '{}',
+          },
+          {
+            type: 'function_call_output',
+            call_id: functionCall.call_id,
+            output: '2026-12-03T00:00:00Z',
+          },
+          {
+            role: 'user',
+            content: [{ type: 'input_text', text: 'Reply with exactly SURFACE-TOOL-DONE and nothing else.' }],
+          },
+        ],
+        tools: responsesTools,
+        max_output_tokens: 64,
+        store: false,
+      },
+      headers: { authorization: `Bearer ${clientA}` },
+      timeoutMs,
+    })
+    if (result.status !== 200) {
+      fail(`Responses 工具回放失败 HTTP ${result.status}: ${redact(result.text, secrets).slice(0, 800)}`)
+    }
+    payload = decodeJsonResult(result, 'Responses 工具回放', secrets)
+    if (!responsesOutputText(payload).includes('SURFACE-TOOL-DONE')) {
+      fail(`Responses 工具回放文本不符: ${redact(JSON.stringify(payload).slice(0, 800), secrets)}`)
+    }
+    checks.responsesToolRoundTrip = { tool: functionCall.name }
+
+    // 8b. Anthropic ingress → Responses upstream with tool use: the Claude
+    // Code path (Messages wire, Responses provider, request + response
+    // conversion in both directions).
+    const anthropicTools = [
+      {
+        name: 'get_time',
+        description: 'Return the current time for an IANA timezone.',
+        input_schema: {
+          type: 'object',
+          properties: { timezone: { type: 'string' } },
+          required: ['timezone'],
+        },
+      },
+    ]
+    const anthropicToolTurn = await messagesRequest({
+      port,
+      timeoutMs,
+      secrets,
+      body: {
+        model: 'responses-alias',
+        max_tokens: 128,
+        messages: [{ role: 'user', content: [{ type: 'text', text: toolPrompt }] }],
+        tools: anthropicTools,
+        tool_choice: { type: 'tool', name: 'get_time' },
+      },
+    })
+    const toolUse = anthropicToolTurn.content.find(
+      (block) => block.type === 'tool_use' && block.name === 'get_time'
+    )
+    if (!toolUse?.id) {
+      fail(`Anthropic→Responses 工具调用未返回 get_time: ${redact(JSON.stringify(anthropicToolTurn.content).slice(0, 800), secrets)}`)
+    }
+    const anthropicReplay = await messagesRequest({
+      port,
+      timeoutMs,
+      secrets,
+      body: {
+        model: 'responses-alias',
+        max_tokens: 64,
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: toolPrompt }] },
+          { role: 'assistant', content: [toolUse] },
+          {
+            role: 'user',
+            content: [
+              { type: 'tool_result', tool_use_id: toolUse.id, content: '2026-12-03T00:00:00Z' },
+              { type: 'text', text: 'Reply with exactly SURFACE-ANTH-TOOL-DONE and nothing else.' },
+            ],
+          },
+        ],
+        tools: anthropicTools,
+      },
+    })
+    const anthropicReplayText = anthropicReplay.content
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text)
+      .join('')
+    if (!anthropicReplayText.includes('SURFACE-ANTH-TOOL-DONE')) {
+      fail(`Anthropic→Responses 工具回放文本不符: ${redact(JSON.stringify(anthropicReplay.content).slice(0, 800), secrets)}`)
+    }
+    checks.anthropicToolRoundTrip = { tool: toolUse.name }
+
+    // 9. Reasoning effort on the Chat surface (Anthropic thinking already covered).
+    result = await httpRequest({
+      port,
+      pathName: '/openai/v1/chat/completions',
+      body: {
+        model: 'chat-alias',
+        messages: [{ role: 'user', content: REASONING_PROMPT }],
+        reasoning_effort: 'high',
+        max_completion_tokens: 512,
+      },
+      headers: { authorization: `Bearer ${clientA}` },
+      timeoutMs,
+    })
+    if (result.status !== 200) {
+      fail(`Chat reasoning 失败 HTTP ${result.status}: ${redact(result.text, secrets).slice(0, 800)}`)
+    }
+    payload = decodeJsonResult(result, 'Chat reasoning', secrets)
+    const chatReasoning = Number(
+      payload.usage?.completion_tokens_details?.reasoning_tokens ?? 0
+    )
+    if (chatReasoning <= 0) {
+      fail(`Chat reasoning tokens 非正: ${JSON.stringify(payload.usage ?? {})}`)
+    }
+    checks.chatReasoningTokens = chatReasoning
+
+    // 10. Upstream error passthrough: an unknown model makes the relay answer
+    // 404 `model_not_found`. The relay does not enforce bearer credentials
+    // (any key is accepted), so a real 401 cannot be produced here.
+    result = await httpRequest({
+      port,
+      pathName: '/v1/messages',
+      body: {
+        model: 'bad-alias',
+        max_tokens: 32,
+        stream: false,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Say OK' }] }],
+      },
+      headers: anthropicHeaders(),
+      timeoutMs,
+    })
+    if (result.status !== 404) {
+      fail(`上游 404 未原样透传，网关返回 HTTP ${result.status}: ${redact(result.text, secrets).slice(0, 600)}`)
+    }
+    let errorPayload
+    try {
+      errorPayload = JSON.parse(result.text)
+    } catch {
+      fail(`上游 404 响应不是 JSON: ${redact(result.text, secrets).slice(0, 400)}`)
+    }
+    // The Anthropic ingress re-wraps the upstream OpenAI error into an
+    // Anthropic error envelope, so the status and message survive but the
+    // OpenAI `code` field does not.
+    if (!errorPayload.error || !String(errorPayload.error.message ?? '').includes('gpt-does-not-exist-surface')) {
+      fail(`上游 404 响应未保留错误信息: ${redact(result.text, secrets).slice(0, 400)}`)
+    }
+    checks.upstreamErrorPassthrough = {
+      status: result.status,
+      type: errorPayload.error.type,
+    }
+
+    // 11. Aggregate failover: first member targets an unknown model, second
+    // is the live relay model.
+    result = await httpRequest({
+      port,
+      pathName: '/v1/messages',
+      body: {
+        model: 'agg-sol',
+        max_tokens: 64,
+        stream: false,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Reply with exactly SURFACE-AGG-OK and nothing else.' }] }],
+      },
+      headers: anthropicHeaders(),
+      timeoutMs,
+    })
+    if (result.status !== 200) {
+      fail(`聚合降级失败 HTTP ${result.status}: ${redact(result.text, secrets).slice(0, 800)}`)
+    }
+    payload = decodeJsonResult(result, '聚合降级', secrets)
+    const aggText = (payload.content ?? [])
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text)
+      .join('')
+    if (!aggText.includes('SURFACE-AGG-OK')) {
+      fail(`聚合降级文本不符: ${redact(aggText.slice(0, 400), secrets)}`)
+    }
+    const health = decodeJsonResult(
+      await httpRequest({ port, pathName: '/api/providers/backends/health', method: 'GET', timeoutMs }),
+      '后端健康',
+      secrets
+    )
+    const badBackend = (health.backends ?? []).find(
+      (item) => item.provider === 'real-smoke' && item.model === 'gpt-does-not-exist-surface'
+    )
+    if (!badBackend || Number(badBackend.consecutiveFailures ?? 0) < 1) {
+      fail(`聚合降级未记录失败后端: ${JSON.stringify(health.backends ?? []).slice(0, 600)}`)
+    }
+    const events = decodeJsonResult(
+      await httpRequest({
+        port,
+        pathName: '/api/events?limit=50&type=provider_failover',
+        method: 'GET',
+        timeoutMs,
+      }),
+      'failover 事件',
+      secrets
+    )
+    if (!(events.events ?? []).length) {
+      fail('未记录 provider_failover 事件')
+    }
+    checks.aggregateFailover = {
+      backendFailures: Number(badBackend.consecutiveFailures),
+      events: (events.events ?? []).length,
+    }
+
+    // 12. prompt_cache_key scope: two downstream keys must not share a cache.
+    const created = decodeJsonResult(
+      await httpRequest({
+        port,
+        pathName: '/api/keys',
+        body: { name: `surface-${Date.now()}` },
+        timeoutMs,
+      }),
+      '创建 API Key',
+      secrets
+    )
+    const clientB = created.key
+    if (!clientB) {
+      fail('创建 API Key 未返回明文 key')
+    }
+    const cacheText = `SURFACE-CACHE-${randomUUID()} ${'The quick brown fox jumps over the lazy dog. '.repeat(500)}`
+    const cacheRequest = async (clientKey) => {
+      const response = await httpRequest({
+        port,
+        pathName: '/v1/responses',
+        body: {
+          model: 'responses-alias',
+          input: [{ role: 'user', content: [{ type: 'input_text', text: cacheText }] }],
+          max_output_tokens: 16,
+          store: false,
+        },
+        headers: { authorization: `Bearer ${clientKey}` },
+        timeoutMs,
+      })
+      if (response.status !== 200) {
+        fail(`缓存作用域请求失败 HTTP ${response.status}: ${redact(response.text, secrets).slice(0, 600)}`)
+      }
+      return responsesUsage(decodeJsonResult(response, '缓存作用域', secrets))
+    }
+    const keyA1 = await cacheRequest(clientA)
+    const keyA2 = await cacheRequest(clientA)
+    const keyB1 = await cacheRequest(clientB)
+    const keyA3 = await cacheRequest(clientA)
+    if (keyA1.write === 0 && keyA1.read === 0) {
+      fail(`缓存作用域：首次请求既无写入也无命中 ${JSON.stringify(keyA1)}`)
+    }
+    if (keyA2.read === 0) {
+      fail(`缓存作用域：同一 Key 第二次未命中 ${JSON.stringify(keyA2)}`)
+    }
+    if (keyB1.read !== 0 || keyB1.write === 0) {
+      fail(`缓存作用域：不同下游 Key 命中了同一缓存 ${JSON.stringify(keyB1)}`)
+    }
+    if (keyA3.read === 0) {
+      fail(`缓存作用域：切回原 Key 未重新命中 ${JSON.stringify(keyA3)}`)
+    }
+    checks.promptCacheKeyScope = { a1: keyA1, a2: keyA2, b1: keyB1, a3: keyA3 }
+
+    // 13. Request logs: both ingress families recorded with terminal statuses.
+    const logsPayload = decodeJsonResult(
+      await httpRequest({ port, pathName: '/api/logs?limit=100', method: 'GET', timeoutMs }),
+      '请求日志',
+      secrets
+    )
+    const logs = logsPayload.items ?? []
+    const endpoints = new Set(logs.map((item) => item.endpoint))
+    if (!endpoints.has('anthropic') || !endpoints.has('openai')) {
+      fail(`请求日志未覆盖两类入口: ${JSON.stringify([...endpoints])}`)
+    }
+    const price = PRICES[model]
+    let estimated = 0
+    if (price) {
+      for (const item of logs) {
+        estimated +=
+          Number(item.input_tokens ?? 0) * price.input +
+          Number(item.output_tokens ?? 0) * price.output +
+          Number(item.cache_read_tokens ?? 0) * price.read +
+          Number(item.cache_creation_tokens ?? 0) * price.write
+      }
+    }
+    if (estimated > budgetUsd) {
+      fail(`表面矩阵估算费用 $${estimated.toFixed(6)} 超过上限 $${budgetUsd.toFixed(4)}`)
+    }
+    checks.requestLogs = {
+      requests: logs.length,
+      endpoints: [...endpoints],
+      estimatedCostUsd: Number(estimated.toFixed(6)),
+    }
+
+    return {
+      checks,
+      requests: logs.length,
+      estimatedCostUsd: Number(estimated.toFixed(6)),
+      gatewayLogTail: tail.slice(-5).map((line) => redact(line, secrets)),
+    }
+  } catch (error) {
+    if (tail.length) {
+      console.error('--- gateway log tail ---')
+      for (const line of tail.slice(-12)) {
+        console.error(redact(line, secrets))
+      }
+    }
+    throw error
+  } finally {
+    await stopGateway(child)
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+}
+
+
 async function main() {
   const selfTest = process.argv.includes('--self-test')
   const dryRun = process.argv.includes('--dry-run')
@@ -1076,6 +1809,7 @@ async function main() {
           : null
   const cacheProbe = process.argv.includes('--cache-probe')
   const reasoningProbe = process.argv.includes('--reasoning-probe')
+  const surfaceProbe = process.argv.includes('--surface-probe')
   const json = process.argv.includes('--json')
   const timeoutMs = numberFromEnv('CC_GW_REAL_TIMEOUT_MS', DEFAULT_TIMEOUT_MS, { min: 5_000, max: 600_000 })
   const claudeTimeoutMs = numberFromEnv('CC_GW_REAL_CC_TIMEOUT_MS', 600_000, { min: 30_000, max: 1_800_000 })
@@ -1083,6 +1817,10 @@ async function main() {
   const claudeBudget = numberFromEnv('CC_GW_REAL_CC_BUDGET_USD', 0.25, { min: 0.01, max: 2 })
   const cacheBudget = numberFromEnv('CC_GW_REAL_CACHE_BUDGET_USD', 0.2, { min: 0.01, max: 2 })
   const reasoningBudget = numberFromEnv('CC_GW_REAL_REASONING_BUDGET_USD', 0.15, {
+    min: 0.01,
+    max: 2,
+  })
+  const surfaceBudget = numberFromEnv('CC_GW_REAL_SURFACE_BUDGET_USD', 0.3, {
     min: 0.01,
     max: 2,
   })
@@ -1102,7 +1840,9 @@ async function main() {
       ? 'cache-probe'
       : reasoningProbe
         ? 'reasoning-probe'
-        : MAX_REQUESTS
+        : surfaceProbe
+          ? 'surface-matrix'
+          : MAX_REQUESTS
 
   if (selfTest) {
     const result = await runSelfTest({ timeoutMs })
@@ -1136,7 +1876,9 @@ async function main() {
                 ? cacheBudget
                 : reasoningProbe
                   ? reasoningBudget
-                  : limit,
+                  : surfaceProbe
+                    ? surfaceBudget
+                    : limit,
           }),
           mode: claudeMode
             ? claudeMode
@@ -1144,10 +1886,13 @@ async function main() {
               ? 'cache-probe'
               : reasoningProbe
                 ? 'reasoning-probe'
-                : 'l1-smoke',
+                : surfaceProbe
+                  ? 'surface-matrix'
+                  : 'l1-smoke',
           claudeBudgetUsd: claudeCode ? claudeBudget : undefined,
           cacheBudgetUsd: cacheProbe ? cacheBudget : undefined,
           reasoningBudgetUsd: reasoningProbe ? reasoningBudget : undefined,
+          surfaceBudgetUsd: surfaceProbe ? surfaceBudget : undefined,
           cacheFillerRepeats: cacheProbe ? fillerRepeats : undefined,
           promptCacheKeyEnabled: cacheProbe ? promptCacheKeyEnabled : undefined,
         },
@@ -1197,6 +1942,26 @@ async function main() {
             `推理探针通过：${model}（上游 ${upstream}）`,
             `reasoning tokens: ${result.reasoningTokens}`,
             `请求日志: ${JSON.stringify(result.requests)}`,
+          ].join('\n')
+    )
+    return
+  }
+  if (surfaceProbe) {
+    const result = await runSurfaceProbe({
+      baseUrl,
+      apiKey,
+      model,
+      timeoutMs,
+      budgetUsd: surfaceBudget,
+    })
+    const output = { status: 'pass', mode: 'surface-matrix', model, upstream, ...result }
+    console.log(
+      json
+        ? JSON.stringify(output, null, 2)
+        : [
+            `表面矩阵通过：${model}（上游 ${upstream}）`,
+            `请求数: ${result.requests}，估算费用: $${result.estimatedCostUsd}`,
+            `覆盖: ${Object.keys(result.checks).join(', ')}`,
           ].join('\n')
     )
     return
