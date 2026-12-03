@@ -177,6 +177,9 @@ export const SETTINGS_SECTIONS = [
 
 export function deriveFormState(config: GatewayConfig): FormState {
   const legacyStore = config.storePayloads
+  // Configs written before the payload fields existed omit them; keep showing
+  // the historical capture-on state for those upgrades. New installs persist
+  // explicit `false` values, so this fallback is not used for them.
   const deriveStoreFlag = (value?: boolean) =>
     typeof value === 'boolean' ? value : typeof legacyStore === 'boolean' ? legacyStore : true
 

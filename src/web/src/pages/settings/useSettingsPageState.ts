@@ -126,8 +126,8 @@ export function useSettingsPageState() {
   const [form, setForm] = useState<FormState>({
     logRetentionDays: '',
     logExportTimeoutSeconds: '60',
-    storeRequestPayloads: true,
-    storeResponsePayloads: true,
+    storeRequestPayloads: false,
+    storeResponsePayloads: false,
     logLevel: 'info',
     bodyLimitMb: '10',
     enableRoutingFallback: false,

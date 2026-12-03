@@ -131,6 +131,13 @@
 - 新库通过 FK `ON DELETE CASCADE` 随 `request_logs` 删除；旧库即使缺少该约束，清理路径也会显式删除并在启动时扫除孤儿（见第 2 节）
 - 流式诊断采集每侧（upstream / client）最多保留 4 MiB 文本。超过上限后停止追加并冻结缓冲区，转发给客户端的字节完全不受影响；持久化文本末尾会追加固定标记 `[cc-gw: stream diagnostic truncated at 4 MiB capture limit]`，同时写一条结构化 tracing 警告。旧的数据库仍可直接读取，无需迁移；因为截断状态通过数据内容表达，`request_payloads` 表结构保持不变。
 
+默认与兼容行为：
+
+- 全新安装默认只记录请求/响应**元数据**，不写入 `request_payloads`；`storeRequestPayloads` 与 `storeResponsePayloads` 是显式开启的诊断开关（默认 `false`）
+- 已有配置显式保存的设置保持不变；旧配置若缺失这两个字段，运行时仍按 `true` 处理，以沿用历史默认，不会在升级后静默关闭捕获
+- `storePayloads` 作为两者的旧别名继续生效，仅在对应方向的字段缺失时兜底
+- payload 压缩存储但不加密，可能包含提示词、代码、工具调用输出与个人数据；仅在排障时临时开启
+
 ## 3.3 `daily_metrics`
 
 用途：

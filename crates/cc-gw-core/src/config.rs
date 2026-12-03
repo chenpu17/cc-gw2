@@ -500,8 +500,16 @@ pub struct GatewayConfig {
     pub endpoint_routing: HashMap<String, EndpointRoutingConfig>,
     pub custom_endpoints: Vec<CustomEndpointConfig>,
     pub routing_presets: HashMap<String, Vec<RoutingPreset>>,
+    /// Payload capture is an explicit opt-in diagnostic switch for new
+    /// installs (see `Default`). Field-level `default` keeps configs written
+    /// before these fields existed as `None`, so the runtime can retain the
+    /// historical capture-on behavior instead of inheriting the new
+    /// `Default` value for missing fields.
+    #[serde(default)]
     pub store_request_payloads: Option<bool>,
+    #[serde(default)]
     pub store_response_payloads: Option<bool>,
+    #[serde(default)]
     pub store_payloads: Option<bool>,
     pub log_level: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -551,8 +559,10 @@ impl Default for GatewayConfig {
             endpoint_routing,
             custom_endpoints: Vec::new(),
             routing_presets: HashMap::new(),
-            store_request_payloads: Some(true),
-            store_response_payloads: Some(true),
+            // New installations record request/response metadata only.
+            // Full payload capture is an explicit diagnostic opt-in.
+            store_request_payloads: Some(false),
+            store_response_payloads: Some(false),
             store_payloads: None,
             log_level: Some("info".to_string()),
             request_logging: None,
@@ -1334,6 +1344,57 @@ mod tests {
         assert!(!raw.contains("responseLogging"));
 
         let _ = fs::remove_dir_all(paths.home_dir);
+    }
+
+    #[test]
+    fn new_install_defaults_to_metadata_only_payload_capture() {
+        let config = GatewayConfig::default();
+
+        assert_eq!(config.store_request_payloads, Some(false));
+        assert_eq!(config.store_response_payloads, Some(false));
+        assert_eq!(config.store_payloads, None);
+        // Fresh configs must persist explicit `false` rather than omitting the
+        // fields: omission means "legacy config, keep the old capture-on
+        // behavior" at runtime.
+        let serialized = serde_json::to_value(&config).expect("serialize default config");
+        assert_eq!(
+            serialized.get("storeRequestPayloads"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        assert_eq!(
+            serialized.get("storeResponsePayloads"),
+            Some(&serde_json::Value::Bool(false))
+        );
+    }
+
+    #[test]
+    fn legacy_config_without_payload_fields_stays_distinguishable_from_new_defaults() {
+        // Field-level serde defaults must win over the container default so a
+        // pre-payload-switch config deserializes to `None` (legacy capture-on)
+        // instead of inheriting the new `Some(false)` default.
+        let config: GatewayConfig = serde_json::from_value(serde_json::json!({
+            "providers": []
+        }))
+        .expect("legacy config");
+
+        assert_eq!(config.store_request_payloads, None);
+        assert_eq!(config.store_response_payloads, None);
+        assert_eq!(config.store_payloads, None);
+    }
+
+    #[test]
+    fn explicit_payload_flags_round_trip_through_config_json() {
+        let config: GatewayConfig = serde_json::from_value(serde_json::json!({
+            "providers": [],
+            "storeRequestPayloads": false,
+            "storeResponsePayloads": true,
+            "storePayloads": false
+        }))
+        .expect("explicit config");
+
+        assert_eq!(config.store_request_payloads, Some(false));
+        assert_eq!(config.store_response_payloads, Some(true));
+        assert_eq!(config.store_payloads, Some(false));
     }
 
     #[test]

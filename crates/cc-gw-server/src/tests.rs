@@ -11,6 +11,48 @@ use tokio::task::JoinHandle;
 use tokio::time::{Duration, sleep};
 
 #[test]
+fn payload_storage_resolution_honors_new_defaults_legacy_configs_and_alias() {
+    // New installs persist explicit false values.
+    let config = GatewayConfig::default();
+    assert!(!request_payload_storage_enabled(&config));
+    assert!(!response_payload_storage_enabled(&config));
+
+    // Legacy configs written before the fields existed deserialize to None
+    // and must keep the historical capture-on behavior.
+    let legacy: GatewayConfig = serde_json::from_value(json!({ "providers": [] }))
+        .expect("legacy config without payload fields");
+    assert!(request_payload_storage_enabled(&legacy));
+    assert!(response_payload_storage_enabled(&legacy));
+
+    // Explicit false/true values are honored independently.
+    let explicit = GatewayConfig {
+        store_request_payloads: Some(false),
+        store_response_payloads: Some(true),
+        ..GatewayConfig::default()
+    };
+    assert!(!request_payload_storage_enabled(&explicit));
+    assert!(response_payload_storage_enabled(&explicit));
+
+    // The legacy `storePayloads` alias still controls both directions when the
+    // per-direction flags are absent.
+    let alias: GatewayConfig = serde_json::from_value(json!({
+        "providers": [],
+        "storePayloads": true
+    }))
+    .expect("legacy alias config");
+    assert!(request_payload_storage_enabled(&alias));
+    assert!(response_payload_storage_enabled(&alias));
+
+    let alias_off: GatewayConfig = serde_json::from_value(json!({
+        "providers": [],
+        "storePayloads": false
+    }))
+    .expect("legacy alias config");
+    assert!(!request_payload_storage_enabled(&alias_off));
+    assert!(!response_payload_storage_enabled(&alias_off));
+}
+
+#[test]
 fn extract_session_id_prefers_session_fields_over_user_fields() {
     let payload = json!({
         "metadata": {
@@ -5234,6 +5276,9 @@ async fn streaming_logs_store_materialized_response_instead_of_raw_sse_chunks() 
         openai_routing.defaults.completion = Some("claude-test".to_string());
     }
 
+    config.store_request_payloads = Some(true);
+    config.store_response_payloads = Some(true);
+
     let (home_dir, gateway_addr, gateway_handle) =
         spawn_test_gateway(config, "responses-stream-logs").await;
     let client = reqwest::Client::new();
@@ -5407,6 +5452,9 @@ async fn cross_protocol_logs_capture_four_payload_blocks_on_one_record() {
         openai_routing.defaults.completion = Some("claude-test".to_string());
     }
 
+    config.store_request_payloads = Some(true);
+    config.store_response_payloads = Some(true);
+
     let (home_dir, gateway_addr, gateway_handle) =
         spawn_test_gateway(config, "cross-protocol-payloads").await;
     let client = reqwest::Client::new();
@@ -5537,6 +5585,9 @@ async fn logs_export_archive_includes_four_payload_fields() {
     if let Some(openai_routing) = config.endpoint_routing.get_mut("openai") {
         openai_routing.defaults.completion = Some("claude-test".to_string());
     }
+
+    config.store_request_payloads = Some(true);
+    config.store_response_payloads = Some(true);
 
     let (home_dir, gateway_addr, gateway_handle) =
         spawn_test_gateway(config, "logs-export-payloads").await;

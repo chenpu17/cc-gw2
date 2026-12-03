@@ -1503,6 +1503,10 @@ fn request_payload_storage_enabled(config: &GatewayConfig) -> bool {
     config
         .store_request_payloads
         .or(config.store_payloads)
+        // `None` only comes from configs written before these fields existed
+        // (new installs persist an explicit `false`). Keep the historical
+        // capture-on behavior for those upgrades instead of silently turning
+        // payload storage off.
         .unwrap_or(true)
 }
 
@@ -1510,6 +1514,7 @@ fn response_payload_storage_enabled(config: &GatewayConfig) -> bool {
     config
         .store_response_payloads
         .or(config.store_payloads)
+        // Same backward-compatibility fallback as request payloads.
         .unwrap_or(true)
 }
 

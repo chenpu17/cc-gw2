@@ -25,7 +25,7 @@ export default {
       title: '🧭 Console Tour',
       items: [
         '**Dashboard**: Live view of request volume, token usage, cache-hit ratio, and TTFT / TPOT latency. Filter by endpoint (`/anthropic`, `/openai`, or custom).',
-        '**Request Logs**: Paginated request metadata. The detail drawer shows client ↔ upstream payloads side by side, ideal for debugging protocol rewrites. Enable “Store request/response bodies” in Settings to capture full payloads.',
+        '**Request Logs**: Paginated request metadata. The detail drawer shows client ↔ upstream payloads side by side, ideal for debugging protocol rewrites. Only metadata is recorded by default; to see full payloads, temporarily enable “Store request/response bodies” in Settings (stored locally, compressed but not encrypted, and may contain prompts and code).',
         '**Model Providers**: Manage upstream Providers (Base URL, auth, model list). Providers form the resource pool — they are not exposed publicly without routing.',
         '**Routing**: Map the model name a client requests to a concrete `providerId:modelId`. Each endpoint (`/anthropic`, `/openai`, custom) has its own independent routing workspace.',
         '**API Keys**: Issue keys per client / environment / automation task for auditing, scoping and revocation. The default wildcard key, when enabled, accepts any key.',
@@ -64,7 +64,7 @@ export default {
       title: '4. Daily Usage',
       items: [
         'Use the dashboard to keep an eye on request volume, token usage, cache hits, and TTFT/TPOT trends — filterable by endpoint.',
-        '“Request Logs” provides rich filters plus separated client/upstream payload blocks, which makes protocol-rewrite debugging much easier.',
+        '“Request Logs” provides rich filters plus separated client/upstream payload blocks, which makes protocol-rewrite debugging much easier. Payload capture is disabled by default; enable it temporarily in Settings when needed.',
         'Use “Routing” to maintain model mappings per endpoint. Built-in `/anthropic` and `/openai` have separate routing workspaces, and each custom endpoint keeps its own routing rules.',
         '“Settings” controls log retention, payload storage, and runtime parameters to suit your operations.',
         '🔬 **Session timeline analysis**: On the "Performance Analysis" page, click "Start Recording" and then have your client send requests. Each session is parsed into an Agent–LLM–Tools sequence diagram, so you can see tool-call order, TTFT, and per-turn latency at a glance.',
@@ -76,8 +76,8 @@ export default {
       items: [
         'Use **direnv** to manage environment variables — create a .envrc file for automatic configuration loading.',
         '🔌 **Custom Endpoints**: Create additional API endpoints with different protocols and independent routing. Manage them from the "Routing" page.\n\n**Key Features**:\n• Configure only the base path (e.g., `/my-endpoint`), the system automatically registers full API paths based on protocol\n• Support for Anthropic and OpenAI protocols (Chat Completions / Responses API)\n• Each endpoint can have independent model routing rules\n• One endpoint can register multiple paths with different protocols\n\n**Example Configuration**:\n```json\n{\n  "id": "claude-api",\n  "label": "Claude Dedicated Endpoint",\n  "path": "/claude",\n  "protocol": "anthropic"\n}\n```\nAfter configuration, clients access via `http://127.0.0.1:4100/claude/v1/messages` (path auto-expansion).',
-        'Enable "Store request bodies" / "Store response bodies" to inspect and copy client-side and upstream payloads from the log drawer when troubleshooting.',
-        'If you do not need payload-level troubleshooting, turn off payload storage to reduce local disk usage and privacy exposure.',
+        'Payload capture is disabled by default and only metadata is recorded. To inspect client/upstream payloads in the log drawer, temporarily enable "Store request bodies" / "Store response bodies" in Settings. That switch writes full requests and responses to the local database, compressed but not encrypted.',
+        'Turn payload storage back off after troubleshooting to reduce disk usage and avoid persisting sensitive content (prompts, code, tool output, personal data).',
         'Use **routing presets** to save common mapping schemes, such as "Claude models through Anthropic" or "GPT models through an OpenAI-compatible provider", then apply them per endpoint when switching providers.',
         'If you edit `~/.cc-gw/config.json` manually, refresh the Settings page or restart cc-gw so the UI reflects the latest configuration.',
         '🗃️ **Data backup**: Regularly back up the `~/.cc-gw/` directory — it holds config.json, the SQLite database, and logs.',

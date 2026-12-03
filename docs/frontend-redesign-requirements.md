@@ -315,7 +315,7 @@
 
 ### 重要业务约束
 
-- 只有在 Settings 里启用 `storeRequestPayloads` / `storeResponsePayloads` 时，日志详情里的原始请求/响应内容才有意义
+- 只有在 Settings 里启用 `storeRequestPayloads` / `storeResponsePayloads` 时，日志详情里的原始请求/响应内容才有意义；这两个开关默认关闭（仅记录元数据），属于排障用诊断选项
 - 因此日志页与设置页是强耦合的，后续重做 UI 时不能把这两块当成互不相干的模块
 
 ## 5.4 模型管理 Model Management
