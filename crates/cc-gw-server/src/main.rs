@@ -1,4 +1,3 @@
-use std::io::{Cursor, Write};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
@@ -41,12 +40,16 @@ use cc_gw_core::{
         openai_responses_response_to_anthropic_with_context,
     },
     events::{RecordEventInput, get_event_stats, list_events, record_event},
+    export::{
+        DEFAULT_EXPORT_TOTAL_PAYLOAD_BYTES, DEFAULT_LOG_EXPORT_TIMEOUT_SECONDS, ExportOptions,
+        discard_abandoned_export, export_logs_to_zip,
+    },
     health::{BackendHealthRegistry, FailoverPolicy},
     models::{build_models_response, build_models_response_for_endpoint},
     observability::{
         LogPayloadUpdate, LogQuery, RequestLogFinalizeBundle, RequestLogInput, RequestLogUpdate,
         RuntimeMetricsSampler, UsageDimension, UsageStats, cleanup_logs_before, clear_all_logs,
-        compact_database, export_logs, finalize_request_log, finalize_request_log_bundle,
+        compact_database, finalize_request_log, finalize_request_log_bundle,
         finalize_stale_request_logs, get_daily_metrics, get_database_info,
         get_dimension_usage_metrics, get_log_detail, get_metrics_overview, get_model_usage_metrics,
         get_recent_client_activity, get_recent_client_kind_metrics, get_recent_throughput_metrics,
@@ -74,7 +77,6 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use tokio::{fs, net::TcpListener, task::JoinSet};
 use tracing::{info, warn};
-use zip::write::SimpleFileOptions;
 
 mod admin_routes;
 mod auth;

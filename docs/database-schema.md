@@ -129,6 +129,7 @@
 - 没有协议改写时通常只会出现 `client_request` 与 `client_response`
 - 发生协议改写时，同一条日志可以同时保存 4 个独立 payload 区块
 - 新库通过 FK `ON DELETE CASCADE` 随 `request_logs` 删除；旧库即使缺少该约束，清理路径也会显式删除并在启动时扫除孤儿（见第 2 节）
+- 流式诊断采集每侧（upstream / client）最多保留 4 MiB 文本。超过上限后停止追加并冻结缓冲区，转发给客户端的字节完全不受影响；持久化文本末尾会追加固定标记 `[cc-gw: stream diagnostic truncated at 4 MiB capture limit]`，同时写一条结构化 tracing 警告。旧的数据库仍可直接读取，无需迁移；因为截断状态通过数据内容表达，`request_payloads` 表结构保持不变。
 
 ## 3.3 `daily_metrics`
 
@@ -240,6 +241,17 @@
 
 - 主要服务于 Web 管理台事件页
 - 已建立按时间、类型、级别的索引
+
+## 3.7 日志 ZIP 导出
+
+实现位于 [`export.rs`](../crates/cc-gw-core/src/export.rs)，不再一次性把全部记录和 payload 解压进内存。
+
+- 分页读取 `request_logs`（默认每页 200 条），逐条写入临时文件 ZIP，行数上限仍为 5000
+- `logs.json` 保留原有结构：`exportedAt` / `limit` / `count` / `records` / `cost_currency`，另加 `includePayloads` 与 `payloadByteBudgetExhausted`
+- ZIP 内新增 `manifest.json`：`requested` / `exported` / `includePayloads` / `payloadBytes` / `payloadByteBudget` / `payloadByteBudgetExhausted` / `truncatedPayloads` / `from` / `to` / `formatVersion`
+- 单条 payload 解压上限 4 MiB，总和默认 64 MiB。超限字段会追加固定标记 `[cc-gw: payload truncated at 4 MiB export limit]`；总和预算耗尽后，后续记录仍导出元数据，但不再解压 payload
+- `includePayloads` 默认 `true`，保持既有导出行为；显式传 `false` 时只导出元数据。默认关闭 payload 属于后续产品决策，本版本不改变默认值
+- 导出在 `spawn_blocking` 中执行，并由 `logExportTimeoutSeconds`（默认 60 秒）包裹超时；超时、取消或失败都会删除临时 ZIP
 
 ## 4. 兼容迁移策略
 

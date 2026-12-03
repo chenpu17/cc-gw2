@@ -5603,6 +5603,93 @@ async fn logs_export_archive_includes_four_payload_fields() {
 }
 
 #[tokio::test]
+async fn logs_export_timeout_returns_504_and_cleans_temp_files() {
+    let mut config = GatewayConfig::default();
+    // A zero budget makes the timeout fire before the blocking export can
+    // finish, exercising the abandoned-task cleanup path deterministically.
+    config.log_export_timeout_seconds = Some(0);
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "logs-export-timeout").await;
+
+    let db_path = home_dir.join("data").join("gateway.db");
+    let now = chrono::Utc::now().timestamp_millis();
+    for index in 0..50 {
+        let log_id = insert_request_log(
+            &db_path,
+            &RequestLogInput {
+                timestamp: now + index,
+                session_id: None,
+                source_ip: None,
+                client_kind: None,
+                user_agent: None,
+                endpoint: "anthropic".to_string(),
+                provider: "mock".to_string(),
+                model: "mock-model".to_string(),
+                client_model: None,
+                stream: false,
+                api_key_id: None,
+                api_key_name: None,
+                api_key_value: None,
+            },
+        )
+        .expect("insert log");
+        upsert_request_payload(
+            &db_path,
+            log_id,
+            &LogPayloadUpdate {
+                client_response: Some("timed out export payload"),
+                ..LogPayloadUpdate::default()
+            },
+        )
+        .expect("upsert payload");
+    }
+
+    let temp_prefix = format!("cc-gw-logs-export-{}-", std::process::id());
+    let temp_exports = || {
+        std::fs::read_dir(std::env::temp_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(&temp_prefix))
+            })
+            .collect::<Vec<_>>()
+    };
+    let baseline = temp_exports();
+
+    let response = reqwest::Client::new()
+        .post(format!("http://{gateway_addr}/api/logs/export"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .json(&json!({ "limit": 50 }))
+        .send()
+        .await
+        .expect("export logs");
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+
+    let mut leftover = Vec::new();
+    for _ in 0..100 {
+        leftover = temp_exports()
+            .into_iter()
+            .filter(|path| !baseline.contains(path))
+            .collect();
+        if leftover.is_empty() {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        leftover.is_empty(),
+        "timed-out export left temp files behind: {leftover:?}"
+    );
+
+    gateway_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
+#[tokio::test]
 async fn standard_proxy_routes_accept_payloads_larger_than_two_mib() {
     let config = GatewayConfig::default();
     let (home_dir, gateway_addr, gateway_handle) =

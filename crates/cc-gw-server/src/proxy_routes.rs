@@ -17,6 +17,25 @@ const UPSTREAM_NON_STREAM_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// the stream is terminated (override via `upstreamStreamIdleTimeoutSeconds`).
 const DEFAULT_UPSTREAM_STREAM_IDLE_TIMEOUT_SECONDS: u64 = 300;
 
+/// Hard cap (per side) for diagnostic SSE text captured into `request_payloads`
+/// while forwarding a stream. Capture stops once the cap is reached and the
+/// stored payload is marked truncated; bytes sent to the client are never
+/// affected because forwarding yields the original chunks.
+const STREAM_DIAGNOSTIC_CAPTURE_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Suffix appended to a truncated diagnostic payload before it is persisted, so
+/// readers of `request_payloads` can recognize an incomplete capture. The
+/// fallback to a text marker (instead of an additive boolean column) keeps the
+/// payload schema backward compatible.
+const STREAM_DIAGNOSTIC_TRUNCATED_MARKER: &str =
+    "\n[cc-gw: stream diagnostic truncated at 4 MiB capture limit]\n";
+
+/// Hard cap when a non-streaming client request must fully buffer a streamed
+/// upstream body for protocol conversion. Unlike diagnostic capture this
+/// cannot degrade gracefully: exceeding the cap fails the request with 502
+/// instead of growing memory without bound.
+const NON_STREAM_MATERIALIZATION_LIMIT_BYTES: usize = 32 * 1024 * 1024;
+
 fn upstream_stream_idle_timeout(state: &AppState) -> std::time::Duration {
     let configured = state
         .config
@@ -2453,6 +2472,7 @@ pub(super) async fn proxy_standard_request(
                 client_response_payload,
                 response_status,
                 ttft_ms,
+                materialization_error,
             ) = into_materialized_stream_response(
                 response,
                 protocol,
@@ -2481,10 +2501,19 @@ pub(super) async fn proxy_standard_request(
                 );
             }
             if let Some(log_id) = request_log_id {
+                // A materialization cap breach is a gateway-side failure, not
+                // an upstream status; record the message and blame the gateway
+                // so the truncation is unmistakable in the logs UI.
+                let error_source = if materialization_error.is_some() {
+                    Some(ERROR_SOURCE_GATEWAY.to_string())
+                } else {
+                    upstream_error_source_for_status(status_code)
+                };
                 let update = RequestLogUpdate {
                     latency_ms: Some(latency_ms),
                     status_code: Some(status_code),
-                    error_source: upstream_error_source_for_status(status_code),
+                    error: materialization_error,
+                    error_source,
                     error_detail: if status_code >= 400 {
                         build_error_detail(
                             "upstream",
@@ -2847,6 +2876,52 @@ async fn into_converted_response(
     (result, usage, upstream_payload, response_payload)
 }
 
+/// Outcome of draining a streamed upstream body for non-stream
+/// materialization. The body must be complete for cross-protocol conversion,
+/// so an over-limit body is rejected rather than silently truncated.
+enum MaterializeCollectOutcome {
+    Complete(Vec<u8>),
+    LimitExceeded { truncated: Vec<u8> },
+    StreamFailed { partial: Vec<u8>, error: String },
+}
+
+/// Read an upstream byte stream into memory with a hard byte cap. Each chunk is
+/// handed to `on_chunk` only after it fits inside the cap, so observers keep the
+/// exact bytes that were actually collected.
+async fn collect_upstream_sse_bytes<S, E>(
+    stream: S,
+    limit: usize,
+    mut on_chunk: impl FnMut(&[u8]),
+) -> MaterializeCollectOutcome
+where
+    S: futures_util::Stream<Item = Result<Bytes, E>>,
+    E: std::fmt::Display,
+{
+    use futures_util::StreamExt;
+    let mut stream = std::pin::pin!(stream);
+    let mut collected: Vec<u8> = Vec::new();
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(chunk) => {
+                if collected.len().saturating_add(chunk.len()) > limit {
+                    return MaterializeCollectOutcome::LimitExceeded {
+                        truncated: collected,
+                    };
+                }
+                collected.extend_from_slice(&chunk);
+                on_chunk(&chunk);
+            }
+            Err(error) => {
+                return MaterializeCollectOutcome::StreamFailed {
+                    partial: collected,
+                    error: error.to_string(),
+                };
+            }
+        }
+    }
+    MaterializeCollectOutcome::Complete(collected)
+}
+
 async fn into_materialized_stream_response(
     response: reqwest::Response,
     request_protocol: ProviderProtocol,
@@ -2866,6 +2941,7 @@ async fn into_materialized_stream_response(
     Option<String>,
     StatusCode,
     Option<i64>,
+    Option<String>,
 ) {
     let status = response.status();
     let headers = response.headers().clone();
@@ -2884,6 +2960,7 @@ async fn into_materialized_stream_response(
                 response_payload.clone(),
                 response_payload,
                 result_status,
+                None,
                 None,
             );
         }
@@ -2907,11 +2984,10 @@ async fn into_materialized_stream_response(
             response_payload,
             result_status,
             None,
+            None,
         );
     }
 
-    let mut stream = response.bytes_stream();
-    let mut raw_stream_bytes = Vec::new();
     let mut utf8 = Utf8StreamDecoder::new();
     let mut observer = SseStreamObserver::new(target_protocol);
     let first_token_ms = |first_token_at: Option<std::time::Instant>| {
@@ -2919,46 +2995,78 @@ async fn into_materialized_stream_response(
     };
     let mut first_token_at: Option<std::time::Instant> = None;
 
-    loop {
-        match stream.try_next().await {
-            Ok(Some(chunk)) => {
-                raw_stream_bytes.extend_from_slice(&chunk);
-                // Observe the upstream SSE frames as they arrive so the
-                // materialized path reports the same TTFT as streaming
-                // passthrough; the whole body is consumed here before the
-                // client sees anything.
-                let text = utf8.push(&chunk);
-                if !text.is_empty() {
-                    let observation = observer.push(&text);
-                    if observation.saw_first_token && first_token_at.is_none() {
-                        first_token_at = Some(std::time::Instant::now());
-                    }
+    let outcome = collect_upstream_sse_bytes(
+        response.bytes_stream(),
+        NON_STREAM_MATERIALIZATION_LIMIT_BYTES,
+        |chunk| {
+            // Observe the upstream SSE frames as they arrive so the
+            // materialized path reports the same TTFT as streaming
+            // passthrough; the whole body is consumed here before the
+            // client sees anything.
+            let text = utf8.push(chunk);
+            if !text.is_empty() {
+                let observation = observer.push(&text);
+                if observation.saw_first_token && first_token_at.is_none() {
+                    first_token_at = Some(std::time::Instant::now());
                 }
             }
-            Ok(None) => break,
-            Err(error) => {
-                let raw_stream = String::from_utf8_lossy(&raw_stream_bytes).to_string();
-                let payload = protocol_error_payload(
-                    request_protocol,
-                    &format!("failed to read upstream stream: {error}"),
-                );
-                let (result, client_payload) = build_json_response(
-                    StatusCode::BAD_GATEWAY,
-                    &headers,
-                    &payload,
-                    &network_recorder,
-                );
-                return (
-                    result,
-                    None,
-                    Some(raw_stream),
-                    client_payload,
-                    StatusCode::BAD_GATEWAY,
-                    first_token_ms(first_token_at),
-                );
-            }
+        },
+    )
+    .await;
+    let raw_stream_bytes = match outcome {
+        MaterializeCollectOutcome::Complete(bytes) => bytes,
+        MaterializeCollectOutcome::LimitExceeded { truncated } => {
+            let message = format!(
+                "upstream streamed response exceeds {} MiB buffering limit for non-stream conversion",
+                NON_STREAM_MATERIALIZATION_LIMIT_BYTES / (1024 * 1024)
+            );
+            tracing::error!(
+                limit_bytes = NON_STREAM_MATERIALIZATION_LIMIT_BYTES,
+                provider = provider_id,
+                model = requested_model,
+                "non-stream materialization limit exceeded"
+            );
+            let raw_stream = String::from_utf8_lossy(&truncated).to_string();
+            let payload = protocol_error_payload(request_protocol, &message);
+            let (result, client_payload) = build_json_response(
+                StatusCode::BAD_GATEWAY,
+                &headers,
+                &payload,
+                &network_recorder,
+            );
+            return (
+                result,
+                None,
+                Some(raw_stream),
+                client_payload,
+                StatusCode::BAD_GATEWAY,
+                first_token_ms(first_token_at),
+                Some(message),
+            );
         }
-    }
+        MaterializeCollectOutcome::StreamFailed { partial, error } => {
+            let raw_stream = String::from_utf8_lossy(&partial).to_string();
+            let payload = protocol_error_payload(
+                request_protocol,
+                &format!("failed to read upstream stream: {error}"),
+            );
+            let (result, client_payload) = build_json_response(
+                StatusCode::BAD_GATEWAY,
+                &headers,
+                &payload,
+                &network_recorder,
+            );
+            return (
+                result,
+                None,
+                Some(raw_stream),
+                client_payload,
+                StatusCode::BAD_GATEWAY,
+                first_token_ms(first_token_at),
+                None,
+            );
+        }
+    };
 
     let leftover = utf8.flush();
     if !leftover.is_empty() {
@@ -2986,6 +3094,7 @@ async fn into_materialized_stream_response(
             client_payload,
             error_status,
             first_token_ms(first_token_at),
+            None,
         );
     }
 
@@ -3007,6 +3116,7 @@ async fn into_materialized_stream_response(
             client_payload,
             StatusCode::BAD_GATEWAY,
             first_token_ms(first_token_at),
+            None,
         );
     };
 
@@ -3030,6 +3140,7 @@ async fn into_materialized_stream_response(
                 client_payload,
                 StatusCode::BAD_GATEWAY,
                 first_token_ms(first_token_at),
+                None,
             );
         }
     };
@@ -3077,6 +3188,7 @@ async fn into_materialized_stream_response(
         response_payload,
         status,
         first_token_ms(first_token_at),
+        None,
     )
 }
 
@@ -3133,7 +3245,9 @@ async fn into_streaming_converted_response(
             None,
             Some(target_protocol),
             upstream_response_payload,
+            false,
             client_response_payload,
+            false,
             None,
             upstream_error_source_for_status(status_code),
             error_detail,
@@ -3185,7 +3299,9 @@ async fn into_streaming_converted_response(
                     None,
                     Some(target_protocol),
                     None,
+                    false,
                     client_response_payload,
+                    false,
                     Some(error.to_string()),
                     Some(ERROR_SOURCE_GATEWAY.to_string()),
                     build_error_detail(
@@ -3771,7 +3887,9 @@ async fn into_streaming_proxy_response(
             None,
             None,
             None,
+            false,
             response_payload,
+            false,
             None,
             upstream_error_source_for_status(status_code),
             error_detail,
@@ -4092,9 +4210,50 @@ struct StreamingResponseFinalizer {
     upstream_response_protocol: Option<ProviderProtocol>,
     upstream_response_payload: Option<String>,
     client_response_payload: Option<String>,
+    upstream_response_truncated: bool,
+    client_response_truncated: bool,
     error_source: Option<String>,
     error_detail: Option<String>,
     completed: bool,
+}
+
+/// Append forwarded text to a diagnostic capture buffer without exceeding the
+/// per-side cap. The truncated flag is sticky: after the first overflow the
+/// buffer is frozen (and a marker appended) so memory stays bounded even for
+/// hours-long streams. Forwarding is handled by the caller and never touches
+/// this buffer.
+fn push_bounded_capture(
+    payload: &mut Option<String>,
+    truncated: &mut bool,
+    chunk: &str,
+    side: &'static str,
+    log_id: Option<i64>,
+) {
+    let Some(buffer) = payload.as_mut() else {
+        return;
+    };
+    if *truncated {
+        return;
+    }
+    let remaining = STREAM_DIAGNOSTIC_CAPTURE_LIMIT_BYTES.saturating_sub(buffer.len());
+    if chunk.len() <= remaining {
+        buffer.push_str(chunk);
+        return;
+    }
+    if remaining > 0 {
+        let mut end = remaining.min(chunk.len());
+        while end > 0 && !chunk.is_char_boundary(end) {
+            end -= 1;
+        }
+        buffer.push_str(&chunk[..end]);
+    }
+    *truncated = true;
+    tracing::warn!(
+        log_id = ?log_id,
+        side,
+        limit_bytes = STREAM_DIAGNOSTIC_CAPTURE_LIMIT_BYTES,
+        "stream diagnostic capture truncated"
+    );
 }
 
 impl StreamingResponseFinalizer {
@@ -4120,6 +4279,8 @@ impl StreamingResponseFinalizer {
             },
             upstream_response_payload: capture_upstream_response.then(String::new),
             client_response_payload: capture_client_response.then(String::new),
+            upstream_response_truncated: false,
+            client_response_truncated: false,
             error_source,
             error_detail: None,
             completed: false,
@@ -4151,15 +4312,25 @@ impl StreamingResponseFinalizer {
     }
 
     fn push_upstream_response(&mut self, chunk: &str) {
-        if let Some(payload) = self.upstream_response_payload.as_mut() {
-            payload.push_str(chunk);
-        }
+        let log_id = self.log_context.as_ref().map(|context| context.log_id);
+        push_bounded_capture(
+            &mut self.upstream_response_payload,
+            &mut self.upstream_response_truncated,
+            chunk,
+            "upstream",
+            log_id,
+        );
     }
 
     fn push_client_response(&mut self, chunk: &str) {
-        if let Some(payload) = self.client_response_payload.as_mut() {
-            payload.push_str(chunk);
-        }
+        let log_id = self.log_context.as_ref().map(|context| context.log_id);
+        push_bounded_capture(
+            &mut self.client_response_payload,
+            &mut self.client_response_truncated,
+            chunk,
+            "client",
+            log_id,
+        );
     }
 
     fn finish(mut self) {
@@ -4178,7 +4349,9 @@ impl StreamingResponseFinalizer {
             self.ttft_ms,
             self.upstream_response_protocol,
             self.upstream_response_payload.take(),
+            self.upstream_response_truncated,
             self.client_response_payload.take(),
+            self.client_response_truncated,
             None,
             self.error_source.take(),
             self.error_detail.take(),
@@ -4201,7 +4374,9 @@ impl StreamingResponseFinalizer {
             self.ttft_ms,
             self.upstream_response_protocol,
             self.upstream_response_payload.take(),
+            self.upstream_response_truncated,
             self.client_response_payload.take(),
+            self.client_response_truncated,
             Some(error),
             Some(error_source),
             self.error_detail.take(),
@@ -4229,7 +4404,9 @@ impl Drop for StreamingResponseFinalizer {
             self.ttft_ms,
             self.upstream_response_protocol,
             self.upstream_response_payload.take(),
+            self.upstream_response_truncated,
             self.client_response_payload.take(),
+            self.client_response_truncated,
             Some("stream terminated before completion".to_string()),
             Some(ERROR_SOURCE_CLIENT.to_string()),
             self.error_detail.take(),
@@ -4246,7 +4423,9 @@ fn finalize_stream_logging(
     ttft_ms: Option<i64>,
     upstream_response_protocol: Option<ProviderProtocol>,
     upstream_response_payload: Option<String>,
+    upstream_response_truncated: bool,
     client_response_payload: Option<String>,
+    client_response_truncated: bool,
     error: Option<String>,
     error_source: Option<String>,
     mut error_detail: Option<String>,
@@ -4320,12 +4499,26 @@ fn finalize_stream_logging(
 
     if context.store_response_payload {
         let client_response_payload = client_response_payload.map(|payload| {
-            materialize_stream_response(client_response_protocol, &payload).unwrap_or(payload)
+            let materialized =
+                materialize_stream_response(client_response_protocol, &payload).unwrap_or(payload);
+            // Append after materialization so the marker cannot be dropped by
+            // the SSE-to-JSON conversion of an otherwise complete prefix.
+            if client_response_truncated {
+                format!("{materialized}{STREAM_DIAGNOSTIC_TRUNCATED_MARKER}")
+            } else {
+                materialized
+            }
         });
         let upstream_response_payload = upstream_response_payload
             .zip(upstream_response_protocol)
             .map(|(payload, protocol)| {
-                materialize_stream_response(protocol, &payload).unwrap_or(payload)
+                let materialized =
+                    materialize_stream_response(protocol, &payload).unwrap_or(payload);
+                if upstream_response_truncated {
+                    format!("{materialized}{STREAM_DIAGNOSTIC_TRUNCATED_MARKER}")
+                } else {
+                    materialized
+                }
             })
             .filter(|payload| Some(payload.as_str()) != client_response_payload.as_deref());
         if let Err(error) = upsert_request_payload(
@@ -5288,5 +5481,197 @@ mod tests {
         assert_eq!(compute_tpot_ms(1_000, 11, Some(400)), Some(60.0));
         // A clock step that makes TTFT exceed total latency must clamp to 0.
         assert_eq!(compute_tpot_ms(500, 10, Some(600)), Some(0.0));
+    }
+
+    #[test]
+    fn streaming_diagnostic_capture_is_bounded_per_side() {
+        let mut finalizer = StreamingResponseFinalizer::new(
+            None,
+            ProviderProtocol::AnthropicMessages,
+            200,
+            true,
+            true,
+            Some(ProviderProtocol::AnthropicMessages),
+            None,
+        );
+
+        // Small responses are captured verbatim and stay unmarked.
+        finalizer.push_upstream_response("small upstream");
+        finalizer.push_client_response("small client");
+        assert!(!finalizer.upstream_response_truncated);
+        assert!(!finalizer.client_response_truncated);
+        assert_eq!(
+            finalizer.upstream_response_payload.as_deref(),
+            Some("small upstream")
+        );
+        assert_eq!(
+            finalizer.client_response_payload.as_deref(),
+            Some("small client")
+        );
+
+        // One oversized chunk stops capture at the cap and marks the payload.
+        let oversized = "a".repeat(STREAM_DIAGNOSTIC_CAPTURE_LIMIT_BYTES + 1);
+        finalizer.push_upstream_response(&oversized);
+        assert!(finalizer.upstream_response_truncated);
+        let captured = finalizer
+            .upstream_response_payload
+            .as_deref()
+            .expect("captured payload");
+        assert!(captured.len() <= STREAM_DIAGNOSTIC_CAPTURE_LIMIT_BYTES);
+        // Further chunks are ignored once the buffer is frozen.
+        let frozen_len = captured.len();
+        finalizer.push_upstream_response(&oversized);
+        assert_eq!(
+            finalizer.upstream_response_payload.as_deref().map(str::len),
+            Some(frozen_len)
+        );
+        // The other side is independent.
+        assert!(!finalizer.client_response_truncated);
+        assert_eq!(
+            finalizer.client_response_payload.as_deref(),
+            Some("small client")
+        );
+    }
+
+    #[test]
+    fn truncated_stream_payload_marker_is_persisted_in_database() {
+        let root = std::env::temp_dir().join(format!(
+            "cc-gw2-stream-capture-tests-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let db_path = root.join("gateway.db");
+        initialize_database(&db_path).expect("init database");
+        let log_id = insert_request_log(
+            &db_path,
+            &RequestLogInput {
+                timestamp: chrono::Utc::now().timestamp_millis(),
+                session_id: None,
+                source_ip: None,
+                client_kind: None,
+                user_agent: None,
+                endpoint: "anthropic".to_string(),
+                provider: "mock".to_string(),
+                model: "mock-model".to_string(),
+                client_model: None,
+                stream: true,
+                api_key_id: Some(0),
+                api_key_name: None,
+                api_key_value: None,
+            },
+        )
+        .expect("insert log");
+
+        let context = StreamingLogContext {
+            db_path: db_path.clone(),
+            log_id,
+            endpoint_id: "anthropic".to_string(),
+            api_key_id: 0,
+            started_instant: std::time::Instant::now(),
+            store_response_payload: true,
+            backend_provider: None,
+            backend_model: None,
+            failover_attempts: None,
+        };
+        let mut finalizer = StreamingResponseFinalizer::new(
+            Some(context),
+            ProviderProtocol::AnthropicMessages,
+            200,
+            true,
+            true,
+            Some(ProviderProtocol::AnthropicMessages),
+            None,
+        );
+        // Start with a valid SSE prefix (so materialization would otherwise
+        // succeed) then overflow the capture cap.
+        finalizer.push_client_response(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"m\"}}\n\n",
+        );
+        finalizer.push_client_response(&"a".repeat(STREAM_DIAGNOSTIC_CAPTURE_LIMIT_BYTES));
+        finalizer.finish();
+
+        let detail = get_log_detail(&db_path, log_id)
+            .expect("read detail")
+            .expect("log exists");
+        let client_response = detail
+            .payload
+            .and_then(|payload| payload.client_response)
+            .expect("stored client payload");
+        assert!(client_response.ends_with(STREAM_DIAGNOSTIC_TRUNCATED_MARKER));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn non_stream_materialization_over_limit_returns_502() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake upstream");
+        let addr = listener.local_addr().expect("fake upstream addr");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let body_len = NON_STREAM_MATERIALIZATION_LIMIT_BYTES + 1;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {body_len}\r\n\r\n"
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let chunk = vec![b'a'; 64 * 1024];
+            let mut remaining = body_len;
+            while remaining > 0 {
+                let take = remaining.min(chunk.len());
+                if socket.write_all(&chunk[..take]).await.is_err() {
+                    break;
+                }
+                remaining -= take;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let response = client
+            .get(format!("http://{addr}/v1/messages"))
+            .send()
+            .await
+            .expect("fetch fake upstream");
+        let state = make_test_state();
+        let recorder = NetworkByteRecorder::new(&state, "anthropic");
+        let (result, usage, upstream_payload, client_payload, status, _ttft, error) =
+            into_materialized_stream_response(
+                response,
+                ProviderProtocol::AnthropicMessages,
+                ProviderProtocol::OpenAiChatCompletions,
+                "mock-provider",
+                "mock-model",
+                &ReasoningSignatureContext::new("mock-provider", "mock-model"),
+                false,
+                true,
+                true,
+                recorder,
+                std::time::Instant::now(),
+            )
+            .await;
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(result.status(), StatusCode::BAD_GATEWAY);
+        assert!(usage.is_none());
+        let error = error.expect("limit error must be observable");
+        assert!(
+            error.contains("buffering limit"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            client_payload
+                .as_deref()
+                .is_some_and(|payload| payload.contains("buffering limit"))
+        );
+        assert!(
+            upstream_payload
+                .as_deref()
+                .is_some_and(|payload| payload.len() <= NON_STREAM_MATERIALIZATION_LIMIT_BYTES)
+        );
+        server.abort();
     }
 }

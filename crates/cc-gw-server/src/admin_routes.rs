@@ -2477,29 +2477,43 @@ pub(super) async fn api_logs_export(
             .filter(|value| !value.is_empty()),
     };
 
-    let result = match export_logs(&state.paths.db_path, &log_query) {
-        Ok(result) => result,
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("导出日志失败：{error}") })),
-            )
-                .into_response();
-        }
+    let include_payloads = raw
+        .get("includePayloads")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let config = config_snapshot(&state);
+    let timeout = Duration::from_secs(
+        config
+            .log_export_timeout_seconds
+            .map(u64::from)
+            .unwrap_or(u64::from(DEFAULT_LOG_EXPORT_TIMEOUT_SECONDS)),
+    );
+    let pricing = pricing_engine(&state);
+    let mut root_fields = serde_json::Map::new();
+    root_fields.insert(
+        "cost_currency".to_string(),
+        Value::String(pricing.display_currency().code().to_string()),
+    );
+    let options = ExportOptions {
+        limit,
+        include_payloads,
+        max_total_payload_bytes: DEFAULT_EXPORT_TOTAL_PAYLOAD_BYTES,
+        root_fields,
     };
 
-    let pricing = pricing_engine(&state);
-    let records = result
-        .into_iter()
-        .map(|item| {
-            let mut value = serde_json::to_value(item).unwrap_or_else(|_| json!({}));
+    let db_path = state.paths.db_path.clone();
+    let home_dir = state.paths.home_dir.clone();
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let abandoned_task = abandoned.clone();
+    // The export does synchronous SQLite reads, Brotli decompression, and ZIP
+    // writes; keep it off the Tokio worker pool.
+    let task = tokio::task::spawn_blocking(move || {
+        let result = export_logs_to_zip(&db_path, &log_query, &options, |mut value| {
             if let Some(object) = value.as_object_mut() {
                 let decrypted = object
                     .get("api_key_value")
                     .and_then(Value::as_str)
-                    .and_then(|value| {
-                        decrypt_log_api_key_value(&state.paths.home_dir, Some(value))
-                    });
+                    .and_then(|value| decrypt_log_api_key_value(&home_dir, Some(value)));
                 object.insert(
                     "api_key_value_available".to_string(),
                     Value::Bool(decrypted.is_some()),
@@ -2515,34 +2529,49 @@ pub(super) async fn api_logs_export(
             attach_log_costs(&mut value, &pricing);
             value
         })
-        .collect::<Vec<_>>();
-    let payload = json!({
-        "exportedAt": chrono::Utc::now().to_rfc3339(),
-        "count": records.len(),
-        "limit": limit,
-        "records": records,
-        "cost_currency": pricing.display_currency().code(),
+        .map_err(|error| error.to_string());
+        discard_abandoned_export(result, &abandoned_task)
     });
 
-    let cursor = Cursor::new(Vec::<u8>::new());
-    let mut zip = zip::ZipWriter::new(cursor);
-    if let Err(error) = zip.start_file("logs.json", SimpleFileOptions::default()) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("导出日志失败：{error}") })),
-        )
-            .into_response();
-    }
-    if let Err(error) = zip.write_all(payload.to_string().as_bytes()) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("导出日志失败：{error}") })),
-        )
-            .into_response();
-    }
-    let buffer = match zip.finish() {
-        Ok(cursor) => cursor.into_inner(),
+    let mut task = Box::pin(task);
+    let outcome = match tokio::time::timeout(timeout, &mut task).await {
+        Ok(Ok(Ok(outcome))) => outcome,
+        Ok(Ok(Err(error))) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("导出日志失败：{error}") })),
+            )
+                .into_response();
+        }
+        Ok(Err(error)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("导出日志失败：{error}") })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            // spawn_blocking cannot be cancelled; flag the task as abandoned so
+            // it deletes its temp archive whenever it does finish, and keep a
+            // watcher for the narrow race where it already completed.
+            abandoned.store(true, Ordering::SeqCst);
+            tokio::spawn(async move {
+                if let Ok(Ok(outcome)) = task.await {
+                    outcome.remove_file();
+                }
+            });
+            return (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(json!({ "error": "导出日志超时" })),
+            )
+                .into_response();
+        }
+    };
+
+    let buffer = match tokio::fs::read(&outcome.path).await {
+        Ok(buffer) => buffer,
         Err(error) => {
+            outcome.remove_file();
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("导出日志失败：{error}") })),
@@ -2550,6 +2579,8 @@ pub(super) async fn api_logs_export(
                 .into_response();
         }
     };
+    // The archive lives in the OS temp directory; never leave it behind.
+    outcome.remove_file();
 
     let filename = format!(
         "cc-gw-logs-{}.zip",
