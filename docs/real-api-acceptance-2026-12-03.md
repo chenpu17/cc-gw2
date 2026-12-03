@@ -17,10 +17,11 @@
 ## 执行层级
 
 - [x] L1 opt-in smoke
-- [x] L1 缓存写入/命中探针
+- [x] L1 缓存写入/命中探针（5K / 32K / 128K）
 - [x] L2 真实 Claude Code 多轮工具（程序化 `claude -p`，Read/Edit/Bash）
-- [ ] L3 长上下文 8K/32K
-- [ ] L3 长上下文 128K/256K
+- [x] L3 长上下文 32K
+- [x] L3 长上下文 128K
+- [ ] L3 长上下文 256K
 - [ ] `/compact`、Subagent、失败重试专项
 
 ## L1 结果
@@ -44,6 +45,16 @@
 - 网关日志正确记录 write total 与 30m 分项，第二次命中 read；未把 total 与子项相加。
 - 估算费用：$0.0106498（非账单）。
 
+前缀增长（同一中转、同一探针，仅 `CC_GW_REAL_CACHE_FILLER_REPEATS` 不同）：
+
+| 前缀规模 | repeat | input | 第 1 次 write | 第 1 次 read | 第 2 次 read | 估算费用 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ~5K | 500 | 5021 | 5018（30m） | 0 | 5018 | $0.0106498 |
+| ~32K | 3000 | 30021 | 30018（30m） | 0 | 30018 | $0.0631498 |
+| ~128K | 12000 | 120021 | 120018（30m） | 0 | 120018 | $0.2521498 |
+
+32K 与 128K 均一次写入、二次全量命中，30m TTL 分项与 total 一致，说明长前缀的缓存路径在同一中转上稳定；未观察到分片退化或部分命中。256K 未执行（成本与预算上限）。
+
 对照（同一中转、直连 Responses，不经网关）：
 
 | system 位置 | input | cache write | cache read |
@@ -52,6 +63,30 @@
 | 顶层 `instructions` | 5020 | 0 | 0 |
 
 这组 A/B 支持 #10 Phase A 的判断：GPT-6.2 下顶层 instructions 不进入可缓存前缀。中转是 cc-gw2 的 OpenAI 原生透传模式，请求基本原样到达官方上游，因此该结果可视为官方缓存行为的有效证据；但本网关仍按“第三方基址”默认保持 instructions，需显式 `CC_GW_RESPONSES_DEVELOPER_INSTRUCTIONS_FORCE=1` 才能验证/启用新策略。
+
+### Phase B 缓存字段探测
+
+在同一中转上逐字段探测，用于确认哪些请求侧控制可以安全透传/实现（不记录 Key）：
+
+| 字段 | 结果 | 说明 |
+| --- | --- | --- |
+| `prompt_cache_key` | 接受并回显 | 可稳定透传；不同 key 隔离缓存 |
+| `prompt_cache_retention` | 仅接受 `in_memory` / `24h` | `gpt-6.2-sol` 拒绝 `in_memory`（仅兼容 24h 扩展缓存） |
+| `prompt_cache_breakpoint` | 拒绝 | unknown field |
+| `prompt_cache_options` | 拒绝 | unknown field |
+| 消息内容中的 `cache_control` | 拒绝 | unknown field |
+
+`prompt_cache_key` 隔离验证（~5K 前缀）：
+
+| 请求 | key | 行为 |
+| --- | --- | --- |
+| 1 | K1 | write 5014 |
+| 2 | K1 | read 5014（命中） |
+| 3 | K2 | write 5014（未命中 K1） |
+| 4 | 无 key | write 5014（未命中 K1/K2） |
+| 5 | K1 | read 5014（再次命中） |
+
+结论：#10 Phase B 只应基于已验证的 `prompt_cache_key` 做稳定、可选（opt-in）、按作用域派生的实现；不实现 `prompt_cache_breakpoint`、内容 `cache_control`、`prompt_cache_options`。30m/12h 是 usage 上报的写入分项，不是请求侧可任意选择的重试参数，`prompt_cache_retention` 还受模型限制，因此不做 30m/12h 的请求侧映射。
 
 ## Claude Code E2E 结果
 
@@ -74,11 +109,12 @@
 ## 未验证 / 风险
 
 - 未直连官方 `api.openai.com`；中转为 cc-gw2 OpenAI 透传，请求接近原样，但仍多一跳，官方端点复测仍需执行。
-- 未跑 128K/256K、`/compact`、Subagent、失败重试专项。
+- 128K 已通过探针，256K、`/compact`、Subagent、失败重试专项未执行。
 - reasoning tokens 本轮为 0；未构造长推理任务验证非零路径。
 - 费用为估算；未与官方账单/额度对账。
 - 第三方中转的 `developer` 支持需按 provider 确认，默认仍保持顶层 instructions。
+- `prompt_cache_key` 的网关侧实现尚未完成；本记录只证明上游接受该字段并能隔离缓存。
 
 ## 结论
 
-L1 与 L2（程序化 Claude Code）通过；缓存写/读与 TTL 分项在真实 usage 下被网关正确记录；Phase A 的缓存收益在中转 A/B 上可见。L3 与官方账单对账仍待执行，#8 保持开启。
+L1、L2（程序化 Claude Code）与 L3 的 32K/128K 长上下文缓存通过；缓存写/读与 TTL 分项在真实 usage 下被网关正确记录；Phase A 的缓存收益在中转 A/B 上可见；Phase B 的可实现范围由字段探测收敛到 `prompt_cache_key`。256K、`/compact`、Subagent、失败重试与官方账单对账仍待执行，#8 保持开启。
