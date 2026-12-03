@@ -4,9 +4,9 @@ GitHub 仓库：[chenpu17/cc-gw2](https://github.com/chenpu17/cc-gw2)
 
 别再让 AI 配置散落在每个项目里。
 
-`cc-gw` 帮你把 Claude Code、OpenAI SDK、Anthropic SDK 和内部工具统一到一个本地优先入口，把 Key、路由、日志和排查收回到控制台里。
+`cc-gw` 帮你把 Claude Code、OpenAI SDK、Anthropic SDK、Gemini SDK 和内部工具统一到一个本地优先入口，把 Key、路由、日志和排查收回到控制台里。
 
-`cc-gw` gives personal developers and small software teams one local-first entry for Claude Code, OpenAI SDK, Anthropic SDK, and internal tools, so keys, routing, logs, and debugging stop living in every project.
+`cc-gw` gives personal developers and small software teams one local-first entry for Claude Code, OpenAI SDK, Anthropic SDK, Gemini SDK, and internal tools, so keys, routing, logs, and debugging stop living in every project.
 
 ![cc-gw before and after workflow](./docs/assets/readme/cc-gw-architecture-overview.svg)
 
@@ -148,9 +148,28 @@ cc-gw upgrade --no-restart --no-rollback
 - 兼容旧 `encryption.key`、旧 `api_keys.key_ciphertext`、旧 Web Auth `scrypt` 密码格式
 - 已覆盖 Web 管理台和客户端依赖的核心接口，包括 `/ui`、`/assets/*`、`/favicon.ico`、`/api/*`、`/v1/*`、`/openai/v1/*`
 - 已实现 Anthropic / OpenAI Chat / OpenAI Responses 的代理与流式转换
+- 已实现 Gemini 原生协议（`/v1beta`）透传：generateContent / streamGenerateContent / countTokens 原样转发，仅支持原生 Gemini Provider
 - 已实现 API Key、日志、事件、统计、路由预设、自定义端点和 SQLite 兼容迁移
 - 已实现聚合模型（虚拟供应商 + 成员链串行优先级降级、冷却自动恢复与后端健康观测），详见 [`docs/aggregate-models.md`](docs/aggregate-models.md)
 - 已实现统一货币计费（内置价格表 + 用户覆盖 + 汇率换算，查询期实时计价不落库），详见 [`docs/billing.md`](docs/billing.md)
+
+### Gemini 原生透传
+
+在「提供商」中新建类型为 `gemini` 的 Provider（可直接使用内置「Google Gemini」预设，Base URL 为 `https://generativelanguage.googleapis.com`），添加模型后，在「路由」页把 Gemini 端点（`/v1beta`）的模型映射到 `providerId:modelId`。客户端把网关当作 Gemini API 使用：
+
+```bash
+# Base URL 填 http://127.0.0.1:4100；SDK 通常会自动追加 /v1beta，
+# 也可让客户端直接使用 http://127.0.0.1:4100/v1beta
+curl http://127.0.0.1:4100/v1beta/models/gemini-2.5-pro:generateContent \
+  -H "x-goog-api-key: $CC_GW_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}'
+
+# 也接受 ?key=
+curl "http://127.0.0.1:4100/v1beta/models?key=$CC_GW_API_KEY"
+```
+
+该入口只做同协议透传：目标必须是原生 Gemini Provider，不会转换成 Anthropic / OpenAI，也不支持聚合 Provider。Antigravity CLI、Gemini CLI 等客户端可把 Base URL 指向网关；Google 侧 OAuth 仍由客户端自行完成，网关只校验网关 API Key 并替换为 Provider 凭据。
 
 ## 本地开发
 

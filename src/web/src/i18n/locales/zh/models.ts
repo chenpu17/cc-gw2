@@ -20,6 +20,7 @@ export default {
     protocolAll: '全部协议',
     protocolAnthropic: 'Anthropic',
     protocolOpenai: 'OpenAI',
+    protocolGemini: 'Gemini',
     status: '观测状态',
     statusAll: '全部',
     statusTraffic: '有流量',
@@ -31,7 +32,8 @@ export default {
   protocols: {
     anthropic: 'Anthropic',
     openai: 'OpenAI',
-    openaiResponses: 'Responses'
+    openaiResponses: 'Responses',
+    gemini: 'Gemini'
   },
   table: {
     model: '模型',
@@ -120,7 +122,8 @@ export default {
       aggregateMembership: '作为聚合模型 {{model}} 的成员（优先级 {{index}}）',
       systemEndpoints: {
         anthropic: 'Anthropic 端点',
-        openai: 'OpenAI 端点'
+        openai: 'OpenAI 端点',
+        gemini: 'Gemini 端点'
       },
       slots: {
         completion: 'completion',

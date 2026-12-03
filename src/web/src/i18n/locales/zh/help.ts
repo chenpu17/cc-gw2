@@ -60,6 +60,17 @@ export default {
         '✅ **验证配置**：\n```bash\ncodex status  # 检查连接状态\ncodex ask "你好，请介绍一下自己"  # 测试对话\ncodex chat  # 进入交互模式\n```\n输出正常即代表配置成功。'
       ]
     },
+    geminiNative: {
+      title: '♊ 原生 Gemini 透传',
+      items: [
+        '🌐 **网关地址**：默认为 `http://127.0.0.1:4100`（远程部署时替换为网关主机或域名）。Gemini 原生入口直接使用 `/v1beta/...`，无需额外创建端点。',
+        '📡 **原生入口路径**：\n```http\nGET  /v1beta/models\nGET  /v1beta/models/{model}\nPOST /v1beta/models/{model}:generateContent\nPOST /v1beta/models/{model}:streamGenerateContent?alt=sse\nPOST /v1beta/models/{model}:countTokens\n```\n如需独立路由空间，可在"路由"页新建协议为 Gemini 的自定义接入点，例如 `/team-gemini` 会注册为 `/team-gemini/v1beta/models`。',
+        '🔑 **认证方式**：客户端只需提供网关 API Key，通过 `x-goog-api-key` 请求头或 `?key=` 查询参数传递（与原生 Gemini 客户端一致）。同时携带 Google OAuth `Authorization` 时优先使用网关 Key；网关校验后会用自己的提供商凭据替换该值再转发，客户端凭据不会透传到上游。',
+        '🔀 **V1 仅支持原生透传**：该入口要求路由目标为原生 Gemini 提供商（提供商类型 `gemini`）；跨协议转换与聚合提供商暂不支持。请求、响应与流式事件均原样转发，模型名请在"路由"页映射为 `providerId:modelId`。',
+        '🖥️ **客户端接入**：Antigravity CLI、Gemini CLI 等 Gemini 客户端可将 Base URL 指向网关。网关不处理 Google OAuth，客户端仍使用自身的登录 / 认证流程；网关只负责 API Key 校验与凭据替换。',
+        '📍 路由页与提供商弹窗中的常驻提示会随当前配置出现，本节作为长期可查阅的文档保留。'
+      ]
+    },
     usage: {
       title: '📊 日常使用指南',
       items: [

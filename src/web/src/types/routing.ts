@@ -20,9 +20,10 @@ export interface RoutingSimulateRequest {
   /**
    * Protocol family to simulate. Needed for unified custom endpoints, whose
    * routing table branches by family; omitted = the endpoint's first path
-   * protocol (legacy behavior).
+   * protocol (legacy behavior). Gemini is its own family: the gateway never
+   * converts Gemini traffic, so it always resolves against Gemini routes.
    */
-  protocol?: 'anthropic' | 'openai'
+  protocol?: 'anthropic' | 'openai' | 'gemini'
   /** Optional request body; used only for the long-context token estimate. */
   body?: unknown
 }

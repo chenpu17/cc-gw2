@@ -20,9 +20,10 @@ import type { ModelRouteEntry, RouteScope } from './shared'
  * (setActivatorNodeRef) so the source input, the TargetCombobox and the delete
  * button stay fully interactive. Sharp corners, flat — no framer-motion here.
  *
- * `showScope` is set for unified custom endpoints (Anthropic + OpenAI on one
- * base path): each rule can be scoped to the shared map or to one protocol
- * family, so the same source model can branch by protocol.
+ * `showScope` is set for unified custom endpoints (more than one protocol
+ * family on one base path): each rule can be scoped to the shared map or to
+ * one protocol family, so the same source model can branch by protocol.
+ * `scopeOptions` limits the choices to families the endpoint actually serves.
  */
 export function RoutingRuleRow({
   entry,
@@ -31,6 +32,7 @@ export function RoutingRuleRow({
   options,
   sourceListId,
   showScope = false,
+  scopeOptions = ['all', 'anthropic', 'openai', 'gemini'],
   onRouteChange,
   onScopeChange,
   onRemoveRoute
@@ -41,12 +43,19 @@ export function RoutingRuleRow({
   options: RoutingRuleRowOptions
   sourceListId: string
   showScope?: boolean
+  scopeOptions?: RouteScope[]
   onRouteChange: (id: string, field: 'source' | 'target', value: string) => void
   onScopeChange: (id: string, scope: RouteScope) => void
   onRemoveRoute: (id: string) => void
 }) {
   const { t } = useTranslation()
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({ id: entry.id })
+  const scopeLabels: Record<RouteScope, string> = {
+    all: t('workbench.routing.scopeAll'),
+    anthropic: t('workbench.routing.scopeAnthropic'),
+    openai: t('workbench.routing.scopeOpenai'),
+    gemini: t('workbench.routing.scopeGemini')
+  }
 
   return (
     <div
@@ -87,9 +96,11 @@ export function RoutingRuleRow({
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="all">{t('workbench.routing.scopeAll')}</SelectItem>
-            <SelectItem value="anthropic">{t('workbench.routing.scopeAnthropic')}</SelectItem>
-            <SelectItem value="openai">{t('workbench.routing.scopeOpenai')}</SelectItem>
+            {scopeOptions.map((scope) => (
+              <SelectItem key={scope} value={scope}>
+                {scopeLabels[scope]}
+              </SelectItem>
+            ))}
           </SelectContent>
         </Select>
       ) : null}

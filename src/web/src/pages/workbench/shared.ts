@@ -11,9 +11,9 @@ import type {
 /** Which route map a rule belongs to. `all` is the shared map; the other two
  * scope the rule to a protocol family, letting one unified endpoint branch the
  * same source model by protocol. */
-export type RouteScope = 'all' | 'anthropic' | 'openai'
+export type RouteScope = 'all' | 'anthropic' | 'openai' | 'gemini'
 
-export const ROUTE_SCOPES: RouteScope[] = ['all', 'anthropic', 'openai']
+export const ROUTE_SCOPES: RouteScope[] = ['all', 'anthropic', 'openai', 'gemini']
 
 export interface ModelRouteEntry {
   id: string
@@ -27,6 +27,7 @@ export interface ScopedRouteMaps {
   all: Record<string, string>
   anthropic: Record<string, string>
   openai: Record<string, string>
+  gemini: Record<string, string>
 }
 
 export interface AnthropicHeaderOption {
@@ -68,6 +69,7 @@ export function getEndpointProtocolLabel(protocol: EndpointProtocol, t: (key: st
   if (protocol === 'anthropic') return t('modelManagement.protocolAnthropic')
   if (protocol === 'openai-chat') return t('modelManagement.protocolOpenAIChat')
   if (protocol === 'openai-responses') return t('modelManagement.protocolOpenAIResponses')
+  if (protocol === 'gemini') return t('modelManagement.protocolGemini')
   return t('modelManagement.protocolOpenAI')
 }
 
@@ -77,12 +79,26 @@ export function getEndpointProtocolLabel(protocol: EndpointProtocol, t: (key: st
 export function getEndpointFamilies(protocols?: string[]): {
   anthropic: boolean
   openai: boolean
+  gemini: boolean
 } {
   const list = protocols ?? []
   return {
     anthropic: list.includes('anthropic'),
-    openai: list.some((protocol) => protocol.startsWith('openai'))
+    openai: list.some((protocol) => protocol.startsWith('openai')),
+    gemini: list.includes('gemini')
   }
+}
+
+/**
+ * Whether a provider can serve Gemini natively. Gemini is passthrough-only, so
+ * routing targets on a Gemini surface must be native Gemini providers — no
+ * conversion implies no OpenAI/Anthropic targets, and aggregates are rejected
+ * by the gateway because their members would need conversion.
+ */
+export function isGeminiNativeProvider(provider: ProviderConfig): boolean {
+  if (provider.type === 'aggregate') return false
+  if (provider.type === 'gemini') return true
+  return (provider.endpoints ?? []).some((endpoint) => endpoint.protocol === 'gemini')
 }
 
 export const CLAUDE_MODEL_SUGGESTIONS = [
@@ -102,6 +118,12 @@ export const OPENAI_MODEL_SUGGESTIONS = [
   'o4-mini',
   'o4-large',
   'gpt-5-codex'
+]
+
+export const GEMINI_MODEL_SUGGESTIONS = [
+  'gemini-2.5-pro',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite'
 ]
 
 export function createEntryId(): string {
@@ -139,11 +161,16 @@ export function deriveRoutesFromConfig(
 
   const systemEntries = (
     shared: Record<string, string> | undefined,
-    byProtocol?: { anthropic?: Record<string, string>; openai?: Record<string, string> }
+    byProtocol?: {
+      anthropic?: Record<string, string>
+      openai?: Record<string, string>
+      gemini?: Record<string, string>
+    }
   ): ModelRouteEntry[] => [
     ...mapRoutesToEntries(shared, 'all'),
     ...mapRoutesToEntries(byProtocol?.anthropic, 'anthropic'),
-    ...mapRoutesToEntries(byProtocol?.openai, 'openai')
+    ...mapRoutesToEntries(byProtocol?.openai, 'openai'),
+    ...mapRoutesToEntries(byProtocol?.gemini, 'gemini')
   ]
 
   const anthropicRouting = routing.anthropic
@@ -154,6 +181,10 @@ export function deriveRoutesFromConfig(
   result.openai = systemEntries(
     routing.openai?.modelRoutes ?? {},
     routing.openai?.modelRoutesByProtocol
+  )
+  result.gemini = systemEntries(
+    routing.gemini?.modelRoutes ?? {},
+    routing.gemini?.modelRoutesByProtocol
   )
 
   for (const endpoint of mapManagedEndpoints(config, customEndpoints)) {
@@ -176,7 +207,8 @@ export function getSavedRouteMapsFromConfig(
     return {
       all: customEndpoint.routing?.modelRoutes ?? {},
       anthropic: customEndpoint.routing?.modelRoutesByProtocol?.anthropic ?? {},
-      openai: customEndpoint.routing?.modelRoutesByProtocol?.openai ?? {}
+      openai: customEndpoint.routing?.modelRoutesByProtocol?.openai ?? {},
+      gemini: customEndpoint.routing?.modelRoutesByProtocol?.gemini ?? {}
     }
   }
 
@@ -185,17 +217,27 @@ export function getSavedRouteMapsFromConfig(
     return {
       all: routing.anthropic?.modelRoutes ?? config.modelRoutes ?? {},
       anthropic: routing.anthropic?.modelRoutesByProtocol?.anthropic ?? {},
-      openai: routing.anthropic?.modelRoutesByProtocol?.openai ?? {}
+      openai: routing.anthropic?.modelRoutesByProtocol?.openai ?? {},
+      gemini: routing.anthropic?.modelRoutesByProtocol?.gemini ?? {}
     }
   }
   if (endpoint === 'openai') {
     return {
       all: routing.openai?.modelRoutes ?? {},
       anthropic: routing.openai?.modelRoutesByProtocol?.anthropic ?? {},
-      openai: routing.openai?.modelRoutesByProtocol?.openai ?? {}
+      openai: routing.openai?.modelRoutesByProtocol?.openai ?? {},
+      gemini: routing.openai?.modelRoutesByProtocol?.gemini ?? {}
     }
   }
-  return { all: {}, anthropic: {}, openai: {} }
+  if (endpoint === 'gemini') {
+    return {
+      all: routing.gemini?.modelRoutes ?? {},
+      anthropic: routing.gemini?.modelRoutesByProtocol?.anthropic ?? {},
+      openai: routing.gemini?.modelRoutesByProtocol?.openai ?? {},
+      gemini: routing.gemini?.modelRoutesByProtocol?.gemini ?? {}
+    }
+  }
+  return { all: {}, anthropic: {}, openai: {}, gemini: {} }
 }
 
 /** Shared (`modelRoutes`) map only. Kept for callers that predate protocol
@@ -218,7 +260,7 @@ export function getSavedDefaultsFromConfig(
   customEndpoints: ManagedEndpointLike[],
   endpoint: string
 ): DefaultsConfig {
-  if (endpoint === 'anthropic' || endpoint === 'openai') {
+  if (endpoint === 'anthropic' || endpoint === 'openai' || endpoint === 'gemini') {
     return config.endpointRouting?.[endpoint]?.defaults ?? config.defaults
   }
 
@@ -241,7 +283,8 @@ export function deriveDefaultsFromConfig(
 
   const result: Record<string, DefaultsConfig> = {
     anthropic: getSavedDefaultsFromConfig(config, customEndpoints, 'anthropic'),
-    openai: getSavedDefaultsFromConfig(config, customEndpoints, 'openai')
+    openai: getSavedDefaultsFromConfig(config, customEndpoints, 'openai'),
+    gemini: getSavedDefaultsFromConfig(config, customEndpoints, 'gemini')
   }
 
   for (const endpoint of mapManagedEndpoints(config, customEndpoints)) {
@@ -252,7 +295,7 @@ export function deriveDefaultsFromConfig(
 }
 
 export function mapEntriesToScopedRoutes(entries: ModelRouteEntry[]): ScopedRouteMaps {
-  const routes: ScopedRouteMaps = { all: {}, anthropic: {}, openai: {} }
+  const routes: ScopedRouteMaps = { all: {}, anthropic: {}, openai: {}, gemini: {} }
   for (const entry of entries) {
     const source = entry.source.trim()
     const target = entry.target.trim()
@@ -269,7 +312,8 @@ export function scopedRoutesSignature(routes: ScopedRouteMaps): string {
   return JSON.stringify({
     all: routes.all ?? {},
     anthropic: routes.anthropic ?? {},
-    openai: routes.openai ?? {}
+    openai: routes.openai ?? {},
+    gemini: routes.gemini ?? {}
   })
 }
 
@@ -296,6 +340,11 @@ export function collectPresetRoutes(
       source,
       target,
       scope: 'openai' as const
+    })),
+    ...Object.entries(preset.modelRoutesByProtocol?.gemini ?? {}).map(([source, target]) => ({
+      source,
+      target,
+      scope: 'gemini' as const
     }))
   ]
 }
@@ -303,6 +352,7 @@ export function collectPresetRoutes(
 export function getRouteScopeLabel(scope: RouteScope, t: (key: string) => string): string {
   if (scope === 'anthropic') return t('workbench.routing.scopeAnthropic')
   if (scope === 'openai') return t('workbench.routing.scopeOpenai')
+  if (scope === 'gemini') return t('workbench.routing.scopeGemini')
   return t('workbench.routing.scopeAll')
 }
 
@@ -327,7 +377,7 @@ export function getEndpointCompatibility(
 ): { enabled: boolean } | undefined {
   if (!config) return undefined
 
-  if (endpoint === 'anthropic' || endpoint === 'openai') {
+  if (endpoint === 'anthropic' || endpoint === 'openai' || endpoint === 'gemini') {
     return config.endpointRouting?.[endpoint]?.compatibility
   }
 
@@ -341,7 +391,8 @@ export function buildPresetsMap(
 ): Record<string, RoutingPreset[]> {
   const presetsMap: Record<string, RoutingPreset[]> = {
     anthropic: config.routingPresets?.anthropic ?? [],
-    openai: config.routingPresets?.openai ?? []
+    openai: config.routingPresets?.openai ?? [],
+    gemini: config.routingPresets?.gemini ?? []
   }
 
   for (const endpoint of mapManagedEndpoints(config, customEndpoints)) {
@@ -378,6 +429,14 @@ export function buildTabs(
       isSystem: true,
       canDelete: false,
       protocols: ['openai-auto', 'openai-chat', 'openai-responses']
+    },
+    {
+      key: 'gemini',
+      label: t('modelManagement.tabs.gemini'),
+      description: t('modelManagement.tabs.geminiDesc'),
+      isSystem: true,
+      canDelete: false,
+      protocols: ['gemini']
     }
   ]
 
@@ -455,6 +514,7 @@ export function findRoutesForProvider(
   const endpointIds = [
     'anthropic',
     'openai',
+    'gemini',
     ...mapManagedEndpoints(config, customEndpoints).map((endpoint) => endpoint.id)
   ]
   const references: ProviderRouteReference[] = []
@@ -500,6 +560,7 @@ export function summarizeProviderReferences(
   const endpointIds = [
     'anthropic',
     'openai',
+    'gemini',
     ...mapManagedEndpoints(config, customEndpoints).map((endpoint) => endpoint.id)
   ]
 

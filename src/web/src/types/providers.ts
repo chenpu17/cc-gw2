@@ -33,7 +33,7 @@ export interface ProviderModelConfig {
 }
 
 /** Protocol an endpoint speaks natively; also the route-time protocol marker. */
-export type ProviderEndpointProtocol = 'anthropic' | 'openai' | 'openai-responses'
+export type ProviderEndpointProtocol = 'anthropic' | 'openai' | 'openai-responses' | 'gemini'
 
 /**
  * One protocol surface of a provider. When the request protocol matches an
@@ -94,6 +94,7 @@ export interface ProviderConfig {
     | 'kimi'
     | 'anthropic'
     | 'huawei'
+    | 'gemini'
     | 'custom'
     | 'aggregate'
   /** Additional protocol surfaces sharing the provider's key set. */
@@ -115,7 +116,7 @@ export interface ProviderPreset {
   id: string
   label: string
   description: string
-  type: 'anthropic' | 'openai' | 'openai-responses'
+  type: 'anthropic' | 'openai' | 'openai-responses' | 'gemini'
   baseUrl: string
   /** Extra protocol surfaces the vendor also serves; land in the created
    * provider's `endpoints[]` so it speaks both protocols natively. */
@@ -173,7 +174,7 @@ export interface EndpointCompatibilityConfig {
   enabled: boolean
 }
 
-export type GatewayEndpoint = 'anthropic' | 'openai'
+export type GatewayEndpoint = 'anthropic' | 'openai' | 'gemini'
 
 export interface HttpConfig {
   enabled: boolean
@@ -193,6 +194,7 @@ export interface HttpsConfig {
 export interface ProtocolModelRoutes {
   anthropic?: Record<string, string>
   openai?: Record<string, string>
+  gemini?: Record<string, string>
 }
 
 export interface EndpointRoutingConfig {

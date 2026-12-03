@@ -68,6 +68,7 @@ export function RoutingTopology({
   const scopeLabel = (scope: ModelRouteEntry['scope']) => {
     if (scope === 'anthropic') return t('workbench.routing.scopeAnthropic')
     if (scope === 'openai') return t('workbench.routing.scopeOpenai')
+    if (scope === 'gemini') return t('workbench.routing.scopeGemini')
     return t('workbench.topology.scopeShared')
   }
 

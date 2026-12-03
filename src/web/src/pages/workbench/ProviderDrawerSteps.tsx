@@ -274,6 +274,9 @@ export const PROVIDER_TYPE_PRESETS: Record<Exclude<ProviderConfig['type'], undef
   anthropic: {
     baseUrl: 'https://api.anthropic.com/v1'
   },
+  gemini: {
+    baseUrl: 'https://generativelanguage.googleapis.com'
+  },
   custom: {},
   aggregate: {}
 }
@@ -284,7 +287,8 @@ export const PROVIDER_ENDPOINT_PROTOCOL_OPTIONS: Array<{
 }> = [
   { value: 'anthropic', label: 'Anthropic Messages' },
   { value: 'openai', label: 'OpenAI Chat Completions' },
-  { value: 'openai-responses', label: 'OpenAI Responses' }
+  { value: 'openai-responses', label: 'OpenAI Responses' },
+  { value: 'gemini', label: 'Gemini (generateContent)' }
 ]
 
 export const PROVIDER_TYPE_OPTIONS: Array<{ value: ProviderConfig['type']; label: string }> = [
@@ -294,6 +298,7 @@ export const PROVIDER_TYPE_OPTIONS: Array<{ value: ProviderConfig['type']; label
   { value: 'huawei', label: 'Huawei Cloud' },
   { value: 'kimi', label: 'Kimi' },
   { value: 'anthropic', label: 'Anthropic' },
+  { value: 'gemini', label: 'Google Gemini' },
   { value: 'custom', label: 'Custom' },
   { value: 'aggregate', label: 'Aggregate' }
 ]
@@ -308,6 +313,7 @@ const TYPE_CHIP_OPTIONS: Array<{ value: NonNullable<ProviderConfig['type']>; lab
     labelKey: 'providers.presets.manualOpenAiResponsesCompatible'
   },
   { value: 'anthropic', labelKey: 'providers.presets.manualAnthropicCompatible' },
+  { value: 'gemini', labelKey: 'providers.presets.manualGeminiNative' },
   { value: 'aggregate', labelKey: 'providers.aggregate.typeLabel' }
 ]
 
@@ -339,6 +345,7 @@ export function describeAuthMode(
   if (authMode === 'authToken') return t('providers.drawer.fields.authModeAuthToken')
   if (authMode === 'xAuthToken') return t('providers.drawer.fields.authModeXAuthToken')
   if (type === 'anthropic') return t('providers.drawer.fields.authModeApiKey')
+  if (type === 'gemini') return t('providers.drawer.fields.authModeXGoogApiKey')
   return t('providers.drawer.fields.authModeProviderDefault')
 }
 

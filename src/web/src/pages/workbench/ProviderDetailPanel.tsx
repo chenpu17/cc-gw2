@@ -20,7 +20,8 @@ import { useProviderDetailState } from './useProviderDetailState'
 const ENDPOINT_PROTOCOL_SHORT: Record<ProviderEndpointProtocol, string> = {
   anthropic: 'Anthropic',
   openai: 'OpenAI Chat',
-  'openai-responses': 'Responses'
+  'openai-responses': 'Responses',
+  gemini: 'Gemini'
 }
 
 interface ProviderDetailPanelProps {

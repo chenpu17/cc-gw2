@@ -43,24 +43,42 @@ fn resolve_usage_payload(payload: &Value) -> &Value {
         .get("usage")
         .or_else(|| payload.get("response").and_then(|value| value.get("usage")))
         .or_else(|| payload.get("message").and_then(|value| value.get("usage")))
+        .or_else(|| payload.get("usageMetadata"))
+        .or_else(|| {
+            payload
+                .get("response")
+                .and_then(|value| value.get("usageMetadata"))
+        })
         .unwrap_or(payload)
 }
 
 fn normalize_usage(usage: &Value) -> NormalizedUsage {
+    // Gemini reports reasoning tokens as a separate `thoughtsTokenCount`
+    // sibling of `candidatesTokenCount`; fold them into the output total so
+    // billing matches the OpenAI shape (completion_tokens includes reasoning).
+    let gemini_thoughts = usage.get("thoughtsTokenCount").and_then(Value::as_i64);
     let raw_input_tokens = usage
         .get("input_tokens")
         .or_else(|| usage.get("prompt_tokens"))
+        .or_else(|| usage.get("promptTokenCount"))
         .and_then(Value::as_i64)
         .unwrap_or(0);
     let output_tokens = usage
         .get("output_tokens")
         .or_else(|| usage.get("completion_tokens"))
         .and_then(Value::as_i64)
+        .or_else(|| {
+            usage
+                .get("candidatesTokenCount")
+                .and_then(Value::as_i64)
+                .map(|candidates| candidates + gemini_thoughts.unwrap_or(0))
+        })
         .unwrap_or(0);
     let cache_read_tokens = usage
         .get("cache_read_input_tokens")
         .or_else(|| usage.get("cache_read_tokens"))
         .or_else(|| usage.get("cached_tokens"))
+        .or_else(|| usage.get("cachedContentTokenCount"))
         .or_else(|| {
             usage
                 .get("prompt_tokens_details")
@@ -106,7 +124,8 @@ fn normalize_usage(usage: &Value) -> NormalizedUsage {
         .get("output_tokens_details")
         .or_else(|| usage.get("completion_tokens_details"))
         .and_then(|details| details.get("reasoning_tokens"))
-        .and_then(Value::as_i64);
+        .and_then(Value::as_i64)
+        .or(gemini_thoughts);
     let has_anthropic_cache_fields = usage.get("cache_read_input_tokens").is_some()
         || usage.get("cache_creation_input_tokens").is_some();
     let has_openai_usage_markers = usage.get("prompt_tokens").is_some()
@@ -116,7 +135,10 @@ fn normalize_usage(usage: &Value) -> NormalizedUsage {
         || usage.get("cache_creation_tokens").is_some()
         || usage.get("cache_write_tokens").is_some()
         || usage.get("prompt_tokens_details").is_some()
-        || usage.get("input_tokens_details").is_some();
+        || usage.get("input_tokens_details").is_some()
+        || usage.get("promptTokenCount").is_some()
+        || usage.get("candidatesTokenCount").is_some()
+        || usage.get("cachedContentTokenCount").is_some();
     let input_tokens = if has_anthropic_cache_fields && !has_openai_usage_markers {
         raw_input_tokens + cache_read_tokens + cache_creation_tokens
     } else {
@@ -156,6 +178,10 @@ fn usage_object_has_token_fields(usage: &Value) -> bool {
         "input_tokens_details",
         "output_tokens_details",
         "completion_tokens_details",
+        "promptTokenCount",
+        "candidatesTokenCount",
+        "cachedContentTokenCount",
+        "thoughtsTokenCount",
     ]
     .into_iter()
     .any(|field| usage.get(field).is_some())
@@ -525,6 +551,11 @@ impl SseStreamObserver {
                             .and_then(|response| response.get("usage"))
                     }));
             }
+            // Gemini `GenerateContentResponse` chunks carry a top-level
+            // `usageMetadata` block (cumulative), mapped by normalize_usage.
+            ProviderProtocol::Gemini => {
+                self.usage.update_from_openai(event.get("usageMetadata"));
+            }
         }
     }
 
@@ -553,6 +584,25 @@ impl SseStreamObserver {
                 event.get("type").and_then(Value::as_str),
                 Some("response.completed") | Some("response.done") | Some("response.incomplete")
             ),
+            // Gemini SSE has no explicit terminal event; a candidate carrying
+            // a `finishReason` (or a blocking `promptFeedback`) is the last
+            // meaningful frame before the stream closes.
+            ProviderProtocol::Gemini => {
+                event
+                    .get("promptFeedback")
+                    .and_then(|feedback| feedback.get("blockReason"))
+                    .is_some()
+                    || event
+                        .get("candidates")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .any(|candidate| {
+                            candidate
+                                .get("finishReason")
+                                .is_some_and(|reason| !reason.is_null())
+                        })
+            }
         }
     }
 
@@ -568,6 +618,8 @@ impl SseStreamObserver {
                 event.get("type").and_then(Value::as_str),
                 Some("error") | Some("response.failed")
             ),
+            // Gemini mid-stream failures arrive as a top-level `error` object.
+            ProviderProtocol::Gemini => event.get("error").is_some(),
         }
     }
 
@@ -651,6 +703,20 @@ impl SseStreamObserver {
                 ),
                 _ => false,
             },
+            // Gemini chunks carry `candidates[].content.parts[]`; a part with
+            // text or a functionCall counts as first output.
+            ProviderProtocol::Gemini => event
+                .get("candidates")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|candidate| candidate.get("content"))
+                .filter_map(|content| content.get("parts").and_then(Value::as_array))
+                .flatten()
+                .any(|part| {
+                    delta_has_output(part.get("text"))
+                        || part.get("functionCall").is_some_and(|call| !call.is_null())
+                }),
         }
     }
 }
@@ -3495,6 +3561,9 @@ pub fn materialize_stream_response(protocol: ProviderProtocol, sse_stream: &str)
         ProviderProtocol::AnthropicMessages => materialize_anthropic_stream(&normalized),
         ProviderProtocol::OpenAiChatCompletions => materialize_openai_chat_stream(&normalized),
         ProviderProtocol::OpenAiResponses => materialize_openai_responses_stream(&normalized),
+        // Gemini is passthrough-only in V1: there is no stream materializer
+        // and no cross-protocol conversion.
+        ProviderProtocol::Gemini => None,
     }
 }
 
@@ -4331,6 +4400,36 @@ mod tests {
         let done_observation = done.push("data: [DONE]\n\n");
         assert!(done_observation.saw_terminal_event);
         assert!(done.is_complete());
+    }
+
+    #[test]
+    fn gemini_observer_tracks_candidates_usage_and_terminal_finish_reason() {
+        let mut observer = SseStreamObserver::new(ProviderProtocol::Gemini);
+        let observation = observer.push(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hel\"}],\"role\":\"model\"}}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":2}}\n\n\
+             data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"lo\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":2,\"cachedContentTokenCount\":4,\"thoughtsTokenCount\":3}}\n\n",
+        );
+
+        assert!(observation.saw_first_token);
+        assert!(observation.saw_terminal_event);
+        let usage = observer.usage_stats();
+        // promptTokenCount includes cached content; candidates + thoughts are
+        // the billable output total.
+        assert_eq!(usage.input_tokens, 10);
+        assert_eq!(usage.output_tokens, 5);
+        assert_eq!(usage.cached_tokens, 4);
+        assert_eq!(usage.reasoning_tokens, Some(3));
+    }
+
+    #[test]
+    fn gemini_observer_detects_mid_stream_error_and_ignores_empty_parts() {
+        let mut observer = SseStreamObserver::new(ProviderProtocol::Gemini);
+        let observation = observer.push(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\"}]}}]}\n\n\
+             data: {\"error\":{\"code\":500,\"message\":\"boom\",\"status\":\"INTERNAL\"}}\n\n",
+        );
+        assert!(!observation.saw_first_token);
+        assert!(observation.saw_error_event);
     }
 
     #[test]

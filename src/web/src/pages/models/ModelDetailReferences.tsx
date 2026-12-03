@@ -26,6 +26,7 @@ export function ModelDetailReferences({
   const endpointLabel = (endpoint: string): string => {
     if (endpoint === 'anthropic') return t('models.detail.references.systemEndpoints.anthropic')
     if (endpoint === 'openai') return t('models.detail.references.systemEndpoints.openai')
+    if (endpoint === 'gemini') return t('models.detail.references.systemEndpoints.gemini')
     return customEndpoints.find((item) => item.id === endpoint)?.label || endpoint
   }
 

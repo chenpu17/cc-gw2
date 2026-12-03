@@ -83,6 +83,7 @@ export function ModelsFilters({
               <SelectItem value="all">{t('models.filters.protocolAll')}</SelectItem>
               <SelectItem value="anthropic">{t('models.filters.protocolAnthropic')}</SelectItem>
               <SelectItem value="openai">{t('models.filters.protocolOpenai')}</SelectItem>
+              <SelectItem value="gemini">{t('models.filters.protocolGemini')}</SelectItem>
             </SelectContent>
           </Select>
 

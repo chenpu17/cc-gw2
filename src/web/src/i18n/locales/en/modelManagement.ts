@@ -20,6 +20,8 @@ export default {
     anthropicDesc: 'Control mappings for the /anthropic endpoint.',
     openai: 'OpenAI Routing',
     openaiDesc: 'Control mappings for the /openai endpoint.',
+    gemini: 'Gemini Routing',
+    geminiDesc: 'Control mappings for the native /v1beta Gemini endpoint; passthrough only.',
     customEndpoint: 'Custom Endpoint'
   },
   addEndpoint: 'Add Endpoint',
@@ -56,6 +58,7 @@ export default {
   removePath: 'Remove Path',
   protocolAnthropic: 'Anthropic',
   protocolOpenAI: 'OpenAI',
+  protocolGemini: 'Gemini',
   openAiMode: 'OpenAI mode',
   openAiModeAuto: 'Chat + Responses',
   protocolOpenAIChat: 'Chat Completions only',

@@ -49,11 +49,11 @@ test('preset template create fills the detail panel and config', async ({ page, 
   const createDialog = page.getByRole('dialog', { name: '新增提供商' })
   await expect(createDialog).toBeVisible()
 
-  // 预设目录来自 GET /api/provider-presets（Rust 单源 9 条）
+  // 预设目录来自 GET /api/provider-presets（Rust 单源 10 条）
   const presetsResponse = await request.get(`${baseUrl}/api/provider-presets`)
   expect(presetsResponse.status()).toBe(200)
   const { presets } = await presetsResponse.json()
-  expect(presets.length).toBe(9)
+  expect(presets.length).toBe(10)
   expect(presets).toEqual(
     expect.arrayContaining([
       expect.objectContaining({

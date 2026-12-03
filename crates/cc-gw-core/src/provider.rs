@@ -15,6 +15,8 @@ enum AuthStyle {
     AuthorizationBearer,
     XApiKey,
     XAuthToken,
+    /// Gemini Developer API's native credential header.
+    XGoogApiKey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +24,11 @@ pub enum ProviderProtocol {
     AnthropicMessages,
     OpenAiChatCompletions,
     OpenAiResponses,
+    /// Google Gemini native `generateContent` / `streamGenerateContent`
+    /// surface. This protocol is passthrough-only: it is never produced by
+    /// cross-protocol conversion, and Gemini ingress may only route to Gemini
+    /// upstreams.
+    Gemini,
 }
 
 #[derive(Debug)]
@@ -32,6 +39,10 @@ pub struct ProxyRequest {
     pub incoming_headers: HeaderMap,
     pub passthrough_headers: HeaderMap,
     pub query: Option<String>,
+    /// Gemini model action (`generateContent` / `streamGenerateContent` /
+    /// `countTokens`). Gemini carries the action in the URL path, so the
+    /// proxy passes it explicitly; other protocols leave this `None`.
+    pub gemini_action: Option<String>,
 }
 
 fn ends_with_version_segment(path: &str) -> bool {
@@ -78,6 +89,68 @@ fn resolve_endpoint(base_url: &str, protocol: ProviderProtocol) -> String {
         }
         ProviderProtocol::OpenAiChatCompletions => normalize_url(base, "v1/chat/completions"),
         ProviderProtocol::OpenAiResponses => normalize_url(base, "v1/responses"),
+        // Gemini requests carry the model and action in the path, so this only
+        // resolves the API root (`.../v1beta`); the proxy appends
+        // `/models/{model}:{action}` via `gemini_request_url`.
+        ProviderProtocol::Gemini => normalize_url(base, "v1beta"),
+    }
+}
+
+/// Builds the native Gemini upstream URL for one model action
+/// (`generateContent`, `streamGenerateContent`, `countTokens`). Gemini accepts
+/// both `:action` path suffixes and an `alt=sse` query for streaming; the
+/// caller passes through only non-credential query parameters.
+pub fn gemini_request_url(
+    provider: &ProviderConfig,
+    model: &str,
+    action: &str,
+    query: Option<&str>,
+) -> String {
+    let root = if provider.use_absolute_url.unwrap_or(false) {
+        provider.base_url.trim_end_matches('/').to_string()
+    } else {
+        resolve_endpoint(&provider.base_url, ProviderProtocol::Gemini)
+    };
+    let model = model.trim_start_matches("models/");
+    let url = format!("{root}/models/{model}:{action}");
+    apply_query_string(url, sanitize_gemini_query(query, action).as_deref())
+}
+
+/// Gemini clients authenticate with `?key=`; that credential belongs to the
+/// gateway and must never reach the upstream (the provider key travels in
+/// `x-goog-api-key` instead). Streaming is SSE-only, so the client's `alt` is
+/// replaced with `alt=sse` rather than forwarded.
+fn sanitize_gemini_query(query: Option<&str>, action: &str) -> Option<String> {
+    let trimmed = query
+        .map(str::trim)
+        .map(|value| value.trim_start_matches('?'));
+    let mut parts: Vec<String> = trimmed
+        .into_iter()
+        .flat_map(|value| value.split('&'))
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .filter(|part| {
+            let key = part.split('=').next().unwrap_or_default().trim();
+            !key.eq_ignore_ascii_case("key")
+        })
+        .map(ToString::to_string)
+        .collect();
+    if action == "streamGenerateContent" {
+        // Streaming responses are SSE only. A client-provided `alt` (e.g.
+        // `alt=json`) would make Gemini return a JSON array and break the
+        // gateway's SSE observer, so it is replaced rather than preserved.
+        parts.retain(|part| {
+            !part
+                .split('=')
+                .next()
+                .is_some_and(|key| key.trim().eq_ignore_ascii_case("alt"))
+        });
+        parts.push("alt=sse".to_string());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("&"))
     }
 }
 
@@ -149,6 +222,19 @@ fn is_protocol_private_header(name: &HeaderName, protocol: ProviderProtocol) -> 
                 | "anthropic-organization-id"
                 | "anthropic-processing-ms"
         ),
+        ProviderProtocol::Gemini => matches!(
+            name.as_str(),
+            "anthropic-beta"
+                | "anthropic-version"
+                | "anthropic-dangerous-direct-browser-access"
+                | "anthropic-organization-id"
+                | "anthropic-processing-ms"
+                | "openai-beta"
+                | "openai-organization"
+                | "openai-project"
+                | "openai-processing-ms"
+                | "openai-version"
+        ),
     }
 }
 
@@ -160,6 +246,7 @@ fn should_forward_client_header(name: &HeaderName, protocol: ProviderProtocol) -
                 | "connection"
                 | "authorization"
                 | "x-api-key"
+                | "x-goog-api-key"
                 | "accept-encoding"
                 | "cookie"
                 | "content-length"
@@ -207,12 +294,14 @@ fn resolve_auth_style(provider: &ProviderConfig, protocol: ProviderProtocol) -> 
             ProviderProtocol::OpenAiChatCompletions | ProviderProtocol::OpenAiResponses => {
                 AuthStyle::AuthorizationBearer
             }
+            ProviderProtocol::Gemini => AuthStyle::XGoogApiKey,
         },
         Some(_) | None => match protocol {
             ProviderProtocol::AnthropicMessages => AuthStyle::AuthorizationBearer,
             ProviderProtocol::OpenAiChatCompletions | ProviderProtocol::OpenAiResponses => {
                 AuthStyle::AuthorizationBearer
             }
+            ProviderProtocol::Gemini => AuthStyle::XGoogApiKey,
         },
     }
 }
@@ -266,6 +355,13 @@ fn build_headers(
             }
             copy_if_present(incoming_headers, &mut headers, "openai-beta");
         }
+        ProviderProtocol::Gemini => {
+            if stream {
+                set_header(&mut headers, "accept", "text/event-stream");
+            }
+            copy_if_present(incoming_headers, &mut headers, "x-goog-api-client");
+            copy_if_present(incoming_headers, &mut headers, "x-goog-user-project");
+        }
     }
 
     if let Some(api_key) = provider.api_key.as_deref() {
@@ -278,6 +374,9 @@ fn build_headers(
             }
             AuthStyle::XApiKey => {
                 set_header(&mut headers, "x-api-key", api_key);
+            }
+            AuthStyle::XGoogApiKey => {
+                set_header(&mut headers, "x-goog-api-key", api_key);
             }
         }
     }
@@ -309,6 +408,10 @@ pub fn provider_prefers_openai_responses_protocol(provider: &ProviderConfig) -> 
         .base_url
         .trim_end_matches('/')
         .ends_with("/responses")
+}
+
+pub fn provider_prefers_gemini_protocol(provider: &ProviderConfig) -> bool {
+    matches!(provider.provider_type.as_deref(), Some("gemini"))
 }
 
 /// A model discovered by probing the provider's model-list endpoint.
@@ -368,11 +471,18 @@ fn resolve_models_url(provider: &ProviderConfig) -> Option<String> {
             ProviderProtocol::AnthropicMessages
         } else if provider_prefers_openai_responses_protocol(provider) {
             ProviderProtocol::OpenAiResponses
+        } else if provider_prefers_gemini_protocol(provider) {
+            ProviderProtocol::Gemini
         } else {
             ProviderProtocol::OpenAiChatCompletions
         };
         resolve_endpoint(base, protocol)
     };
+    if provider_prefers_gemini_protocol(provider) {
+        // Gemini's list route hangs off the API root, not off a chat suffix.
+        let root = chat_url.trim_end_matches('/').trim_end_matches("/models");
+        return Some(format!("{root}/models"));
+    }
     for suffix in CHAT_PATH_SUFFIXES {
         if let Some(stripped) = chat_url.strip_suffix(suffix) {
             let stripped = stripped.trim_end_matches('/');
@@ -409,6 +519,11 @@ fn parse_models_payload(payload: &Value) -> Option<Vec<ProbedModel>> {
                 .or_else(|| entry.get("id"))
                 .and_then(Value::as_str);
             if let Some(id) = id {
+                // Gemini returns fully-qualified names (`models/gemini-2.5-pro`)
+                // while routing and upstream URLs use the bare id; normalize so
+                // probed models can be selected and listed without doubling the
+                // `models/` prefix.
+                let id = id.strip_prefix("models/").unwrap_or(id);
                 let label = entry
                     .get("displayName")
                     .and_then(Value::as_str)
@@ -483,6 +598,9 @@ async fn fetch_models_for_view(
     let url = resolve_models_url(provider).ok_or(ProviderModelsError::UnsupportedEndpoint)?;
     let protocol = if provider_prefers_anthropic_protocol(provider) {
         ProviderProtocol::AnthropicMessages
+    } else if provider_prefers_gemini_protocol(provider) {
+        // Gemini's model list needs `x-goog-api-key`, not a bearer token.
+        ProviderProtocol::Gemini
     } else {
         ProviderProtocol::OpenAiChatCompletions
     };
@@ -533,8 +651,6 @@ pub async fn forward_request(
     request: ProxyRequest,
     timeout: Option<std::time::Duration>,
 ) -> Result<reqwest::Response> {
-    let payload = prepare_proxy_payload(request.body, &request.model, request.stream);
-
     let headers = build_headers(
         provider,
         protocol,
@@ -542,10 +658,27 @@ pub async fn forward_request(
         &request.passthrough_headers,
         request.stream,
     );
-    let url = apply_query_string(
-        resolve_upstream_url(provider, protocol),
-        request.query.as_deref(),
-    );
+    let (payload, url) = if protocol == ProviderProtocol::Gemini {
+        // Gemini's model/action live in the URL path; the body is forwarded
+        // without `model`/`stream` injection (the API rejects unknown fields).
+        // It is re-serialized as JSON, so passthrough is semantic, not bytewise.
+        let action = request
+            .gemini_action
+            .as_deref()
+            .unwrap_or("generateContent");
+        (
+            request.body,
+            gemini_request_url(provider, &request.model, action, request.query.as_deref()),
+        )
+    } else {
+        (
+            prepare_proxy_payload(request.body, &request.model, request.stream),
+            apply_query_string(
+                resolve_upstream_url(provider, protocol),
+                request.query.as_deref(),
+            ),
+        )
+    };
 
     // A per-request timeout covers the entire request, including reading the
     // response body, so callers must only set it when they wait for the full
@@ -563,9 +696,10 @@ pub async fn forward_request(
 #[cfg(test)]
 mod tests {
     use super::{
-        ProviderConfig, ProviderProtocol, apply_query_string, build_headers, parse_models_payload,
-        provider_prefers_anthropic_protocol, provider_prefers_openai_responses_protocol,
-        resolve_endpoint, resolve_models_url, resolve_upstream_url,
+        ProviderConfig, ProviderProtocol, apply_query_string, build_headers, gemini_request_url,
+        parse_models_payload, provider_prefers_anthropic_protocol,
+        provider_prefers_openai_responses_protocol, resolve_endpoint, resolve_models_url,
+        resolve_upstream_url,
     };
     use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
     use serde_json::json;
@@ -607,6 +741,127 @@ mod tests {
                 Some("?")
             ),
             "http://localhost/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn gemini_request_url_builds_model_action_path_and_strips_client_key() {
+        let provider = ProviderConfig {
+            base_url: "https://generativelanguage.googleapis.com".to_string(),
+            ..ProviderConfig::default()
+        };
+        assert_eq!(
+            gemini_request_url(&provider, "gemini-2.5-pro", "generateContent", None),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
+        );
+        // A `models/` prefix from discovery is normalized away.
+        assert_eq!(
+            gemini_request_url(&provider, "models/gemini-2.5-flash", "countTokens", None),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:countTokens"
+        );
+        // The client's `key=` credential must never reach the upstream.
+        assert_eq!(
+            gemini_request_url(
+                &provider,
+                "gemini-2.5-pro",
+                "generateContent",
+                Some("key=gw-key&foo=1")
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent?foo=1"
+        );
+        // Streaming requires alt=sse; add it when the client omitted it.
+        assert_eq!(
+            gemini_request_url(&provider, "gemini-2.5-pro", "streamGenerateContent", None),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            gemini_request_url(
+                &provider,
+                "gemini-2.5-pro",
+                "streamGenerateContent",
+                Some("alt=sse&key=gw-key")
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
+        // A non-SSE `alt` would bypass the SSE observer; force SSE.
+        assert_eq!(
+            gemini_request_url(
+                &provider,
+                "gemini-2.5-pro",
+                "streamGenerateContent",
+                Some("alt=json&key=gw-key")
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
+    }
+
+    #[test]
+    fn gemini_request_url_respects_absolute_url() {
+        let provider = ProviderConfig {
+            base_url: "https://proxy.example.com/gemini".to_string(),
+            use_absolute_url: Some(true),
+            ..ProviderConfig::default()
+        };
+        assert_eq!(
+            gemini_request_url(&provider, "gemini-2.5-pro", "generateContent", None),
+            "https://proxy.example.com/gemini/models/gemini-2.5-pro:generateContent"
+        );
+    }
+
+    #[test]
+    fn models_url_for_gemini_appends_v1beta_models() {
+        let provider = ProviderConfig {
+            provider_type: Some("gemini".to_string()),
+            base_url: "https://generativelanguage.googleapis.com".to_string(),
+            ..ProviderConfig::default()
+        };
+        assert_eq!(
+            resolve_models_url(&provider),
+            Some("https://generativelanguage.googleapis.com/v1beta/models".to_string())
+        );
+    }
+
+    #[test]
+    fn gemini_headers_use_x_goog_api_key_and_drop_client_credentials() {
+        let provider = ProviderConfig {
+            id: "gemini".to_string(),
+            provider_type: Some("gemini".to_string()),
+            api_key: Some("provider-secret".to_string()),
+            base_url: "https://generativelanguage.googleapis.com".to_string(),
+            ..ProviderConfig::default()
+        };
+        let mut incoming = HeaderMap::new();
+        incoming.insert(
+            HeaderName::from_static("x-goog-api-key"),
+            HeaderValue::from_static("gateway-client-key"),
+        );
+        incoming.insert(
+            HeaderName::from_static("x-goog-api-client"),
+            HeaderValue::from_static("google-genai/1.0"),
+        );
+        let headers = build_headers(
+            &provider,
+            ProviderProtocol::Gemini,
+            &incoming,
+            &HeaderMap::new(),
+            true,
+        );
+        assert_eq!(
+            headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()),
+            Some("provider-secret")
+        );
+        assert!(!headers.contains_key("authorization"));
+        assert!(!headers.contains_key("x-api-key"));
+        // Non-credential Gemini client metadata is forwarded.
+        assert_eq!(
+            headers
+                .get("x-goog-api-client")
+                .and_then(|v| v.to_str().ok()),
+            Some("google-genai/1.0")
+        );
+        assert_eq!(
+            headers.get("accept").and_then(|v| v.to_str().ok()),
+            Some("text/event-stream")
         );
     }
 
@@ -1117,7 +1372,7 @@ mod tests {
         assert_eq!(
             models,
             vec![super::ProbedModel {
-                id: "models/gemini-pro".to_string(),
+                id: "gemini-pro".to_string(),
                 label: Some("Gemini Pro".to_string())
             }]
         );

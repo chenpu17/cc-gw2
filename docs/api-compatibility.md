@@ -241,7 +241,32 @@ Dashboard 与事件流接口补充说明：
 - OpenAI Responses 请求可转为 Anthropic 请求
 - 支持流式输出兼容转换
 
-## 8. 版本检测与升级接口
+## 8. Gemini 原生透传数据平面接口
+
+| 路径 | 方法 | 状态 | 说明 |
+| --- | --- | --- | --- |
+| `/v1beta/models` | `GET` | 新增 | 列出当前端点路由面可用的 Gemini 模型（来自路由规则与默认目标，不是上游完整清单） |
+| `/v1beta/models/{model}` | `GET` | 新增 | 读取单个模型；仅返回路由面中存在的模型 |
+| `/v1beta/models/{model}:generateContent` | `POST` | 新增 | 非流式生成；请求 / 响应体字段级原样转发（网关会按 JSON 重新序列化，但不增删字段） |
+| `/v1beta/models/{model}:streamGenerateContent` | `POST` | 新增 | 流式生成；网关强制上游使用 `alt=sse`（客户端传入的 `alt` 会被替换） |
+| `/v1beta/models/{model}:countTokens` | `POST` | 新增 | 原生 token 计数；转发上游，不做本地估算 |
+| `/gemini/v1beta/{*path}` | `GET`/`POST` | 新增 | 内置别名，行为与 `/v1beta/...` 相同 |
+| `<custom-base>/v1beta/...` | `GET`/`POST` | 新增 | 协议为 `gemini` 的自定义端点，例如 `/team-gemini/v1beta/models` |
+
+能力与约束：
+
+- **仅原生透传**：路由目标必须是原生 Gemini 上游（`Provider.type = "gemini"`，或声明了 `protocol: "gemini"` 的 `endpoints[]`）。网关不会在 Gemini 与 Anthropic / OpenAI 之间生成或消费请求体；路由解析层会直接拒绝非原生目标（HTTP `400`，错误体为 `{ "error": { "message": "..." } }`）。代理层另有防御性协议检查，命中时返回 `400` 且 `status` 为 `FAILED_PRECONDITION`。
+- **聚合 Provider 不可作为目标**：Gemini 路由命中聚合 Provider 时解析直接失败（`400`），提示改为单个 Gemini 原生 Provider。
+- **认证**：下游网关 Key 通过 `x-goog-api-key` 或 `?key=` 传入（通用入口同时接受 `authorization: Bearer` / `x-api-key`）；同时提供时优先使用 `x-goog-api-key` / `?key=`，因此 Antigravity 等客户端自带的 Google OAuth `Authorization` 不会覆盖网关 Key（空的 `x-goog-api-key` 视为未提供，仍可回落到 `Authorization`）。网关解析后以 Provider 的 Key 作为 `x-goog-api-key` 发往上游，客户端的 `authorization` / `x-api-key` / `x-goog-api-key` 以及 `?key=` 均不透传。
+- **路由**：与其他端点共用同一套解析链（模型路由 → 直接匹配 → thinking / 长上下文 / 补全默认 → 全局兜底），但候选只保留原生 Gemini Provider。显式 `providerId:modelId` 指向非 Gemini Provider 时，保存期与解析期都会拒绝。
+- **模型发现**：`GET /v1beta/models` 与 `GET /v1beta/models/{model}` 由网关按端点路由面本地生成（含 `supportedGenerationMethods`），不请求上游。
+- **用量统计**：响应中的 `usageMetadata` 会写入日志 / 指标：`promptTokenCount` → 输入；`candidatesTokenCount + thoughtsTokenCount` → 输出（`thoughtsTokenCount` 另记为 `reasoning_tokens`）；`cachedContentTokenCount` → 缓存读取。`totalTokenCount` 仅作上游原值，不单独入库。流式请求由 SSE observer 从各个 chunk 收集用量。
+- **V1 不支持**：跨协议转换、Interactions API、Google OAuth 登录、Vertex AI ADC、Live / WebSocket、Files / Cache 管理接口。`countTokens` 只做原生转发。
+- **客户端接入**：Antigravity CLI、Gemini CLI 等 Gemini 客户端可把 Base URL 指向网关（例如 `http://127.0.0.1:4100`，由客户端追加 `/v1beta`；也可直接指向 `http://127.0.0.1:4100/v1beta`），并配置网关 API Key。网关不处理 Google OAuth，Google 侧的登录 / 认证仍由客户端自行完成。
+
+错误形状：不支持的模型动作、模型不存在或未知 `GET` 路径返回 Gemini 风格的 `{ "error": { "code": 404, "message": "...", "status": "NOT_FOUND" } }`。
+
+## 9. 版本检测与升级接口
 
 | 路径 | 方法 | 状态 | 说明 |
 | --- | --- | --- | --- |
@@ -257,27 +282,28 @@ Dashboard 与事件流接口补充说明：
 - `POST /api/version/upgrade` 拒绝跨站请求（校验 `Origin` 与 `Sec-Fetch-Site`），即使未启用 Web 登录也不能被第三方页面触发安装/重启
 - `/health` 响应新增 `version` 字段，供升级后校验新版本已生效
 
-## 9. 自定义端点兼容
+## 10. 自定义端点兼容
 
 Rust 后端支持配置自定义端点，并按路径动态代理。
 
 兼容点：
 
 - 可按 endpoint 前缀挂载
-- 能匹配 Anthropic / OpenAI 风格子路径
+- 能匹配 Anthropic / OpenAI / Gemini 风格子路径
 - 同一个基础路径可同时挂载 Anthropic 与 OpenAI 协议（存储为多条 `paths[]`，协议子路径互不重叠），Claude Code 与 Codex 可共用一个端点
 - 协议自动展开：
   - `anthropic` → `<base>/v1/messages`、`<base>/v1/messages/count_tokens`
   - `openai-auto` → `<base>/v1/chat/completions`、`<base>/v1/responses`、`<base>/v1/models`
   - `openai-chat` / `openai-responses` → 各自对应的子路径，同样注册 `<base>/v1/models`
+  - `gemini` → `<base>/v1beta/models`、`<base>/v1beta/models/{model}`、`<base>/v1beta/models/{model}:{action}`（`generateContent` / `streamGenerateContent` / `countTokens`），行为与内置 `/v1beta` 一致，仅做原生透传
 - 创建端点时自动写入空的 `routing` 配置：请求模型能直接匹配 Provider 模型时无需先配置路由规则；自定义端点仍不继承全局 anthropic/openai 路由
 - 统一端点可按协议分流：`routing.modelRoutesByProtocol`（additive，可选）提供 `anthropic` 与 `openai` 两个映射，`openai` 同时覆盖 Chat Completions 与 Responses；同一个源模型 ID 在 Anthropic 与 OpenAI 请求下可转发到不同目标，避免被单一路由目标强制做协议转换。匹配顺序为「协议家族映射（精确/通配符/别名）→ 共享 `modelRoutes`（精确/通配符/别名）→ 直接匹配 → 默认规则 → 全局兜底」，即同一源模型同时出现在两侧时协议家族规则优先，家族映射内的通配符也可覆盖共享映射的精确规则；旧配置缺少该字段时行为不变，两个家族映射都为空时序列化省略该字段
 - 若 Provider 自身声明了与请求协议匹配的 `endpoints[]` 面，仍优先走原生面（不转换），协议分流只决定选中哪个 Provider/模型
-- `POST /api/routing/simulate` 新增可选 `protocol`（`anthropic` | `openai`；并接受 `openai-chat` / `openai-responses` 细分值）：统一端点可分别模拟两个协议家族的分流结果；仅对自定义端点生效，缺省仍取 `paths[0].protocol`
+- `POST /api/routing/simulate` 新增可选 `protocol`（`anthropic` | `openai` | `gemini`；并接受 `openai-chat` / `openai-responses` 细分值）：统一端点可分别模拟不同协议家族的分流结果；内置 `gemini` 端点固定按 Gemini 协议模拟；仅对自定义端点生效，缺省仍取 `paths[0].protocol`
 - 路由预设同时快照/恢复 `modelRoutes` 与 `modelRoutesByProtocol`
 - 自定义 endpoint 请求会进入日志、API Key 权限和统计体系
 
-## 10. 兼容性边界
+## 11. 兼容性边界
 
 当前兼容目标主要覆盖：
 
@@ -290,6 +316,10 @@ Rust 后端支持配置自定义端点，并按路径动态代理。
 
 - 与旧 Node.js 后端逐字节完全一致的错误消息
 - 所有边缘流式事件顺序与字段完全一致
+- Gemini 只做原生透传：V1 不支持 Gemini ↔ Anthropic / OpenAI 的请求或响应转换，
+  非 Gemini 请求路由到 Gemini Provider（或反向）会返回 `400`；聚合 Provider 不能
+  作为 Gemini 路由目标。Gemini 的 Interactions API、Google OAuth、Vertex AI ADC、
+  Live / WebSocket、Files / Cache 管理接口也不在支持范围内
 - OpenAI Chat Completions 与 OpenAI Responses 之间的互转：路由会让 OpenAI
   客户端保持在自己的协议家族内（Chat 请求只匹配 Chat 目标，Responses 请求只匹配
   Responses 目标），跨家族转换未实现；只有 Anthropic 客户端可以在 Chat /
@@ -337,7 +367,7 @@ Rust 后端支持配置自定义端点，并按路径动态代理。
   签名及 `encrypted_content`）做脱敏，只在显式开启 payload 存储且需要排障时
   保留其他原始字段；源代码、工具输出等敏感内容落盘仍需操作者自行评估。
 
-## 11. 验证方式
+## 12. 验证方式
 
 当前兼容性主要通过下面几类验证：
 

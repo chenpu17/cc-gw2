@@ -8081,6 +8081,477 @@ async fn multi_surface_provider_routes_native_protocol_and_active_key() {
     let _ = stdfs::remove_dir_all(home_dir);
 }
 
+fn gemini_native_provider(base_url: String) -> cc_gw_core::config::ProviderConfig {
+    cc_gw_core::config::ProviderConfig {
+        id: "gemini-native".to_string(),
+        label: "Gemini Native".to_string(),
+        base_url,
+        api_key: Some("provider-secret".to_string()),
+        provider_type: Some("gemini".to_string()),
+        default_model: Some("gemini-test".to_string()),
+        models: vec![cc_gw_core::config::ProviderModelConfig {
+            id: "gemini-test".to_string(),
+            label: Some("Gemini Test".to_string()),
+            ..Default::default()
+        }],
+        ..cc_gw_core::config::ProviderConfig::default()
+    }
+}
+
+fn gemini_routing_config(provider: cc_gw_core::config::ProviderConfig) -> GatewayConfig {
+    let mut config = GatewayConfig::default();
+    config.providers = vec![provider];
+    config
+        .endpoint_routing
+        .get_mut("gemini")
+        .expect("built-in gemini routing")
+        .model_routes
+        .insert(
+            "gemini-test".to_string(),
+            "gemini-native:gemini-test".to_string(),
+        );
+    config
+}
+
+#[tokio::test]
+async fn gemini_native_generate_content_passes_through_unchanged() {
+    // The upstream records the exact path, query and credential headers so we
+    // can prove the gateway neither rewrites the payload nor leaks the
+    // client's Gemini key.
+    let hits: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let hits_for_upstream = Arc::clone(&hits);
+    let upstream = Router::new().route(
+        "/v1beta/{*path}",
+        post(
+            move |AxumPath(path): AxumPath<String>,
+                  uri: axum::http::Uri,
+                  headers: HeaderMap,
+                  AxumJson(payload): AxumJson<Value>| {
+                let hits = Arc::clone(&hits_for_upstream);
+                async move {
+                    record_payload(
+                        &hits,
+                        &json!({
+                            "path": path,
+                            "query": uri.query(),
+                            "xGoogApiKey": headers
+                                .get("x-goog-api-key")
+                                .and_then(|value| value.to_str().ok()),
+                            "authorization": headers
+                                .get(header::AUTHORIZATION)
+                                .and_then(|value| value.to_str().ok()),
+                            "xApiKey": headers
+                                .get("x-api-key")
+                                .and_then(|value| value.to_str().ok()),
+                            "body": payload,
+                        }),
+                    );
+                    Json(json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [{"text": "gemini says hi"}]
+                            },
+                            "finishReason": "STOP"
+                        }],
+                        "usageMetadata": {
+                            "promptTokenCount": 4,
+                            "candidatesTokenCount": 2,
+                            "totalTokenCount": 6
+                        }
+                    }))
+                }
+            },
+        ),
+    );
+    let (upstream_addr, upstream_handle) = spawn_router(upstream).await;
+
+    let config = gemini_routing_config(gemini_native_provider(format!("http://{upstream_addr}")));
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "gemini-generate-content").await;
+    let client = reqwest::Client::new();
+
+    // The caller supplies its Gemini credential via `?key=`, plus an unrelated
+    // query parameter that must survive the hop. Antigravity-style clients may
+    // also send their own Google OAuth bearer; the gateway key must still win.
+    let response = client
+        .post(format!(
+            "http://{gateway_addr}/v1beta/models/gemini-test:generateContent?key=client-key&foo=bar"
+        ))
+        .header("authorization", "Bearer google-oauth-token")
+        .json(&json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{"text": "hello"}]
+            }]
+        }))
+        .send()
+        .await
+        .expect("send gemini generateContent request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let response_json: Value = response.json().await.expect("decode gemini response");
+    assert_eq!(
+        response_json["candidates"][0]["content"]["parts"][0]["text"].as_str(),
+        Some("gemini says hi")
+    );
+
+    sleep(Duration::from_millis(150)).await;
+    let hits = hits.lock().expect("lock hits");
+    assert_eq!(hits.len(), 1);
+    let hit = &hits[0];
+    // Model and action come from the URL path; the body has no `model` field
+    // and the proxy must not inject one for native Gemini passthrough.
+    assert_eq!(
+        hit["path"].as_str(),
+        Some("models/gemini-test:generateContent")
+    );
+    assert_eq!(hit["query"].as_str(), Some("foo=bar"));
+    assert_eq!(hit["xGoogApiKey"].as_str(), Some("provider-secret"));
+    assert_eq!(hit["authorization"].as_str(), None);
+    assert_eq!(hit["xApiKey"].as_str(), None);
+    assert_eq!(
+        hit["body"],
+        json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{"text": "hello"}]
+            }]
+        })
+    );
+
+    gateway_handle.abort();
+    upstream_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
+#[tokio::test]
+async fn gemini_ingress_treats_an_empty_goog_key_as_absent() {
+    let upstream = Router::new().route(
+        "/v1beta/{*path}",
+        post(|| async {
+            Json(json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{"text": "ok"}]
+                    },
+                    "finishReason": "STOP"
+                }]
+            }))
+        }),
+    );
+    let (upstream_addr, upstream_handle) = spawn_router(upstream).await;
+
+    let config = gemini_routing_config(gemini_native_provider(format!("http://{upstream_addr}")));
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "gemini-empty-goog-key").await;
+    let client = reqwest::Client::new();
+
+    // Disable the auto-created wildcard key so a missing credential really
+    // fails; otherwise the wildcard would mask the header-handling bug.
+    let keys: Value = client
+        .get(format!("http://{gateway_addr}/api/keys"))
+        .send()
+        .await
+        .expect("list api keys")
+        .json()
+        .await
+        .expect("decode api keys");
+    let wildcard_id = keys
+        .as_array()
+        .expect("api keys array")
+        .iter()
+        .find(|key| key["isWildcard"].as_bool().unwrap_or(false))
+        .and_then(|key| key["id"].as_i64())
+        .expect("wildcard key");
+    let disable = client
+        .patch(format!("http://{gateway_addr}/api/keys/{wildcard_id}"))
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .expect("disable wildcard key");
+    assert_eq!(disable.status(), StatusCode::OK);
+
+    let api_key = create_gateway_api_key(&client, gateway_addr).await;
+
+    // Some SDKs emit an empty `x-goog-api-key` while authenticating with a
+    // bearer. An empty header is not a credential, so the bearer must win.
+    let response = client
+        .post(format!(
+            "http://{gateway_addr}/v1beta/models/gemini-test:generateContent"
+        ))
+        .header("x-goog-api-key", "")
+        .header("authorization", format!("Bearer {api_key}"))
+        .json(&json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{"text": "hi"}]
+            }]
+        }))
+        .send()
+        .await
+        .expect("send gemini request");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    gateway_handle.abort();
+    upstream_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
+#[tokio::test]
+async fn gemini_native_stream_adds_alt_sse_and_logs_usage() {
+    let hits: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let hits_for_upstream = Arc::clone(&hits);
+    let upstream = Router::new().route(
+        "/v1beta/{*path}",
+        post(
+            move |AxumPath(path): AxumPath<String>,
+                  uri: axum::http::Uri,
+                  AxumJson(payload): AxumJson<Value>| {
+                let hits = Arc::clone(&hits_for_upstream);
+                async move {
+                    record_payload(
+                        &hits,
+                        &json!({
+                            "path": path,
+                            "query": uri.query(),
+                            "body": payload,
+                        }),
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(
+                            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]}}]}\n\n\
+                             data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\" there\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"thoughtsTokenCount\":3,\"cachedContentTokenCount\":4,\"totalTokenCount\":18}}\n\n",
+                        ))
+                        .expect("build gemini stream response")
+                }
+            },
+        ),
+    );
+    let (upstream_addr, upstream_handle) = spawn_router(upstream).await;
+
+    let config = gemini_routing_config(gemini_native_provider(format!("http://{upstream_addr}")));
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "gemini-stream-generate-content").await;
+    let client = reqwest::Client::new();
+
+    // No `alt=sse` from the client: the gateway must add it for the streaming
+    // action, and `key=` must stay local.
+    let response = client
+        .post(format!(
+            "http://{gateway_addr}/v1beta/models/gemini-test:streamGenerateContent?key=client-key"
+        ))
+        .json(&json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{"text": "hello"}]
+            }]
+        }))
+        .send()
+        .await
+        .expect("send gemini stream request");
+    let status = response.status();
+    let body = response.text().await.expect("read gemini stream body");
+    assert_eq!(status, StatusCode::OK, "unexpected stream failure: {body}");
+    assert_eq!(
+        body.contains("usageMetadata"),
+        true,
+        "stream is passed through: {body}"
+    );
+
+    sleep(Duration::from_millis(150)).await;
+    {
+        let hits = hits.lock().expect("lock hits");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0]["path"].as_str(),
+            Some("models/gemini-test:streamGenerateContent")
+        );
+        assert_eq!(hits[0]["query"].as_str(), Some("alt=sse"));
+    }
+
+    let logs: Value = client
+        .get(format!("http://{gateway_addr}/api/logs?limit=1"))
+        .send()
+        .await
+        .expect("request logs")
+        .json()
+        .await
+        .expect("decode logs response");
+    let item = logs["items"]
+        .as_array()
+        .and_then(|items| items.first())
+        .expect("log item");
+    assert_eq!(item["stream"].as_bool(), Some(true));
+    assert_eq!(item["input_tokens"].as_i64(), Some(10));
+    // Gemini reports "candidates + thoughts" as the billable output.
+    assert_eq!(item["output_tokens"].as_i64(), Some(8));
+    assert_eq!(item["reasoning_tokens"].as_i64(), Some(3));
+    assert_eq!(item["cache_read_tokens"].as_i64(), Some(4));
+
+    gateway_handle.abort();
+    upstream_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
+#[tokio::test]
+async fn gemini_models_list_and_get_come_from_the_routing_surface() {
+    let config = gemini_routing_config(gemini_native_provider(
+        "https://generativelanguage.googleapis.com".to_string(),
+    ));
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "gemini-models-list").await;
+    let client = reqwest::Client::new();
+
+    let list: Value = client
+        .get(format!(
+            "http://{gateway_addr}/v1beta/models?key=client-key"
+        ))
+        .send()
+        .await
+        .expect("list gemini models")
+        .json()
+        .await
+        .expect("decode gemini models");
+    let models = list["models"].as_array().expect("models array");
+    let entry = models
+        .iter()
+        .find(|entry| entry["name"] == "models/gemini-test")
+        .expect("routed model is listed");
+    let methods: Vec<&str> = entry["supportedGenerationMethods"]
+        .as_array()
+        .expect("generation methods")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(methods.contains(&"generateContent"));
+    assert!(methods.contains(&"streamGenerateContent"));
+    assert!(methods.contains(&"countTokens"));
+
+    let single: Value = client
+        .get(format!("http://{gateway_addr}/v1beta/models/gemini-test"))
+        .send()
+        .await
+        .expect("get gemini model")
+        .json()
+        .await
+        .expect("decode gemini model");
+    assert_eq!(single["name"].as_str(), Some("models/gemini-test"));
+
+    let missing = client
+        .get(format!("http://{gateway_addr}/v1beta/models/not-routed"))
+        .send()
+        .await
+        .expect("get missing gemini model");
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let missing_json: Value = missing.json().await.expect("decode gemini error");
+    assert_eq!(missing_json["error"]["status"].as_str(), Some("NOT_FOUND"));
+
+    gateway_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
+#[tokio::test]
+async fn custom_endpoint_gemini_protocol_routes_native_requests() {
+    let hits: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let hits_for_upstream = Arc::clone(&hits);
+    let upstream = Router::new().route(
+        "/v1beta/{*path}",
+        post(
+            move |AxumPath(path): AxumPath<String>, uri: axum::http::Uri, headers: HeaderMap| {
+                let hits = Arc::clone(&hits_for_upstream);
+                async move {
+                    record_payload(
+                        &hits,
+                        &json!({
+                            "path": path,
+                            "query": uri.query(),
+                            "xGoogApiKey": headers
+                                .get("x-goog-api-key")
+                                .and_then(|value| value.to_str().ok()),
+                        }),
+                    );
+                    Json(json!({ "totalTokens": 7 }))
+                }
+            },
+        ),
+    );
+    let (upstream_addr, upstream_handle) = spawn_router(upstream).await;
+
+    let mut config = GatewayConfig::default();
+    config.providers = vec![gemini_native_provider(format!("http://{upstream_addr}"))];
+    config
+        .custom_endpoints
+        .push(cc_gw_core::config::CustomEndpointConfig {
+            id: "team-gemini".to_string(),
+            label: "Team Gemini".to_string(),
+            enabled: Some(true),
+            paths: vec![cc_gw_core::config::EndpointPathConfig {
+                path: "/team-gemini".to_string(),
+                protocol: "gemini".to_string(),
+            }],
+            routing: Some(cc_gw_core::config::EndpointRoutingConfig {
+                model_routes: [(
+                    "gemini-test".to_string(),
+                    "gemini-native:gemini-test".to_string(),
+                )]
+                .into_iter()
+                .collect(),
+                ..cc_gw_core::config::EndpointRoutingConfig::default()
+            }),
+            ..cc_gw_core::config::CustomEndpointConfig::default()
+        });
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "custom-gemini-endpoint").await;
+    let client = reqwest::Client::new();
+
+    // Custom-endpoint model discovery is served from its own routing surface.
+    let list: Value = client
+        .get(format!("http://{gateway_addr}/team-gemini/v1beta/models"))
+        .send()
+        .await
+        .expect("list custom gemini models")
+        .json()
+        .await
+        .expect("decode custom gemini models");
+    assert_eq!(
+        list["models"][0]["name"].as_str(),
+        Some("models/gemini-test")
+    );
+
+    // Token counting forwards as a real native action (the gateway does not
+    // fabricate a count locally for Gemini).
+    let count: Value = client
+        .post(format!(
+            "http://{gateway_addr}/team-gemini/v1beta/models/gemini-test:countTokens"
+        ))
+        .json(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+        }))
+        .send()
+        .await
+        .expect("send gemini countTokens request")
+        .json()
+        .await
+        .expect("decode countTokens response");
+    assert_eq!(count["totalTokens"].as_i64(), Some(7));
+
+    sleep(Duration::from_millis(150)).await;
+    let hits = hits.lock().expect("lock hits");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        hits[0]["path"].as_str(),
+        Some("models/gemini-test:countTokens")
+    );
+    assert_eq!(hits[0]["xGoogApiKey"].as_str(), Some("provider-secret"));
+
+    gateway_handle.abort();
+    upstream_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
 #[tokio::test]
 async fn provider_models_probe_merges_all_surfaces() {
     // Primary surface lists one model; the anthropic endpoint lists another
@@ -12421,7 +12892,7 @@ async fn provider_presets_route_serves_complete_catalog() {
         .expect("decode presets");
 
     let presets = payload["presets"].as_array().cloned().unwrap_or_default();
-    assert_eq!(presets.len(), 9, "catalog size pinned: {payload:?}");
+    assert_eq!(presets.len(), 10, "catalog size pinned: {payload:?}");
     for preset in &presets {
         for field in ["id", "label", "description", "type", "baseUrl"] {
             assert!(

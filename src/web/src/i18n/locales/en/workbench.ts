@@ -93,6 +93,8 @@ export default {
     scopeAll: 'All protocols',
     scopeAnthropic: 'Anthropic',
     scopeOpenai: 'OpenAI',
+    scopeGemini: 'Gemini',
+    geminiNotice: 'The Gemini endpoint is native-passthrough only: routing targets must be native Gemini providers. Cross-protocol conversion and aggregate providers are not supported.',
     dragHandle: 'Drag to reorder',
     sourceLabel: 'Client-requested model',
     targetLabel: 'Forward to (provider:model)',

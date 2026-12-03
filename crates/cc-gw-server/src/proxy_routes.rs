@@ -344,7 +344,9 @@ fn infer_target_protocol(
     provider: &cc_gw_core::config::ProviderConfig,
     protocol: ProviderProtocol,
 ) -> ProviderProtocol {
-    if provider_prefers_anthropic_protocol(provider) {
+    if cc_gw_core::provider::provider_prefers_gemini_protocol(provider) {
+        ProviderProtocol::Gemini
+    } else if provider_prefers_anthropic_protocol(provider) {
         ProviderProtocol::AnthropicMessages
     } else {
         match protocol {
@@ -357,6 +359,9 @@ fn infer_target_protocol(
             }
             ProviderProtocol::OpenAiChatCompletions => ProviderProtocol::OpenAiChatCompletions,
             ProviderProtocol::OpenAiResponses => ProviderProtocol::OpenAiResponses,
+            // Gemini upstreams are passthrough-only; a non-Gemini request must
+            // never be converted into Gemini.
+            ProviderProtocol::Gemini => ProviderProtocol::Gemini,
         }
     }
 }
@@ -769,6 +774,8 @@ pub(super) async fn anthropic_messages(
         query,
         GatewayEndpoint::Anthropic,
         ProviderProtocol::AnthropicMessages,
+        None,
+        None,
     )
     .await
 }
@@ -802,6 +809,8 @@ pub(super) async fn openai_chat_completions(
         query,
         GatewayEndpoint::OpenAi,
         ProviderProtocol::OpenAiChatCompletions,
+        None,
+        None,
     )
     .await
 }
@@ -835,8 +844,207 @@ pub(super) async fn openai_responses(
         query,
         GatewayEndpoint::OpenAi,
         ProviderProtocol::OpenAiResponses,
+        None,
+        None,
     )
     .await
+}
+
+/// Built-in Gemini ingress (`/v1beta/{*path}` and `/gemini/v1beta/{*path}`).
+pub(super) async fn gemini_dispatch(
+    State(state): State<AppState>,
+    ConnectInfo(connect_info): ConnectInfo<SocketAddr>,
+    AxumPath(rest): AxumPath<String>,
+    request: Request,
+) -> Response {
+    dispatch_gemini_ingress(state, connect_info, "gemini".to_string(), rest, request).await
+}
+
+/// Shared Gemini ingress dispatcher for the built-in endpoint and custom
+/// endpoints that declare a `gemini` path protocol. Gemini is passthrough-only:
+/// models/list/get are served locally from the endpoint's routing surface, and
+/// model actions are forwarded to a Gemini-native upstream.
+pub(super) async fn dispatch_gemini_ingress(
+    state: AppState,
+    connect_info: SocketAddr,
+    endpoint_id: String,
+    rest: String,
+    request: Request,
+) -> Response {
+    if state.draining.load(Ordering::Relaxed) && request.method() != Method::GET {
+        return draining_response();
+    }
+    let method = request.method().clone();
+    let uri = request.uri().clone();
+    let mut headers = request.headers().clone();
+    // Gemini clients mix credential styles: `?key=` / `x-goog-api-key` carry
+    // the gateway key, while an `Authorization` bearer may be the client's own
+    // Google OAuth token (Antigravity). Prefer the Gemini-native credentials so
+    // the OAuth token cannot shadow the gateway key during authorization. An
+    // empty `x-goog-api-key` is treated as absent, so a valid bearer still
+    // authenticates. Every client credential header is stripped before
+    // forwarding upstream.
+    let has_goog_api_key = headers
+        .get("x-goog-api-key")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| !value.trim().is_empty());
+    if !has_goog_api_key
+        && let Some(key) = query_param(uri.query(), "key")
+        && let Ok(value) = HeaderValue::from_str(&key)
+    {
+        headers.insert(header::HeaderName::from_static("x-goog-api-key"), value);
+    }
+    if headers
+        .get("x-goog-api-key")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        headers.remove(header::AUTHORIZATION);
+        headers.remove("x-api-key");
+    }
+    let rest = rest.trim_matches('/');
+
+    match method {
+        Method::GET if rest == "models" => {
+            if let Err(response) = authorize_request(&state, &headers, &endpoint_id) {
+                return response;
+            }
+            let config = config_snapshot(&state);
+            let endpoint = gemini_endpoint(&endpoint_id);
+            let models = gemini_models_json(&config, endpoint);
+            Json(json!({ "models": models })).into_response()
+        }
+        Method::GET => {
+            let Some(model) = rest
+                .strip_prefix("models/")
+                .filter(|model| !model.is_empty() && !model.contains(':') && !model.contains('/'))
+            else {
+                return gemini_error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "not found");
+            };
+            if let Err(response) = authorize_request(&state, &headers, &endpoint_id) {
+                return response;
+            }
+            let config = config_snapshot(&state);
+            let endpoint = gemini_endpoint(&endpoint_id);
+            match gemini_models_json(&config, endpoint)
+                .into_iter()
+                .find(|entry| entry["name"] == format!("models/{model}"))
+            {
+                Some(entry) => Json(entry).into_response(),
+                None => gemini_error_response(
+                    StatusCode::NOT_FOUND,
+                    "NOT_FOUND",
+                    &format!("models/{model} not found"),
+                ),
+            }
+        }
+        Method::POST => {
+            let Some((model, action)) = split_gemini_model_action(rest) else {
+                return gemini_error_response(
+                    StatusCode::NOT_FOUND,
+                    "NOT_FOUND",
+                    "unsupported Gemini model action",
+                );
+            };
+            let api_key_context =
+                match authorize_request_with_context(&state, &headers, &endpoint_id) {
+                    Ok(context) => context,
+                    Err(response) => return response,
+                };
+            let query = uri.query().map(ToString::to_string);
+            let (body, body_len) =
+                match read_json_request_with_size(&state, request.into_body()).await {
+                    Ok(result) => result,
+                    Err(response) => return response,
+                };
+            record_network_ingress(&state, &endpoint_id, body_len);
+            let source_ip = extract_client_ip(&headers, Some(connect_info));
+            let endpoint = gemini_endpoint(&endpoint_id);
+            proxy_standard_request(
+                state,
+                api_key_context,
+                headers,
+                source_ip,
+                body,
+                query,
+                endpoint,
+                ProviderProtocol::Gemini,
+                Some(&model),
+                Some(action),
+            )
+            .await
+        }
+        _ => (StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response(),
+    }
+}
+
+fn gemini_endpoint(endpoint_id: &str) -> GatewayEndpoint<'_> {
+    if endpoint_id == "gemini" {
+        GatewayEndpoint::Gemini
+    } else {
+        GatewayEndpoint::Custom(endpoint_id)
+    }
+}
+
+/// Splits `models/{model}:{action}` as it appears under `/v1beta/`.
+fn split_gemini_model_action(rest: &str) -> Option<(String, &'static str)> {
+    let model_part = rest.strip_prefix("models/")?;
+    let (model, action) = model_part.rsplit_once(':')?;
+    if model.is_empty() || model.contains('/') {
+        return None;
+    }
+    let action = match action {
+        "generateContent" => "generateContent",
+        "streamGenerateContent" => "streamGenerateContent",
+        "countTokens" => "countTokens",
+        _ => return None,
+    };
+    Some((model.to_string(), action))
+}
+
+fn gemini_models_json(config: &GatewayConfig, endpoint: GatewayEndpoint<'_>) -> Vec<Value> {
+    cc_gw_core::models::build_models_response_for_endpoint(
+        config,
+        endpoint,
+        ProviderProtocol::Gemini,
+    )
+    .into_iter()
+    .map(|entry| {
+        json!({
+            "name": format!("models/{}", entry.id),
+            "displayName": entry.id,
+            "supportedGenerationMethods": [
+                "generateContent",
+                "streamGenerateContent",
+                "countTokens"
+            ]
+        })
+    })
+    .collect()
+}
+
+fn gemini_error_response(status: StatusCode, status_text: &str, message: &str) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": {
+                "code": status.as_u16(),
+                "message": message,
+                "status": status_text
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn query_param(query: Option<&str>, name: &str) -> Option<String> {
+    query?.trim_start_matches('?').split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    })
 }
 
 fn extract_requested_model(body: &Value) -> Option<&str> {
@@ -1308,6 +1516,7 @@ fn build_request_body_for_target(
                 downgrade_openai_responses_body_for_custom_provider(&mut converted);
             }
             ProviderProtocol::AnthropicMessages => {}
+            ProviderProtocol::Gemini => {}
         }
     }
 
@@ -1385,6 +1594,7 @@ fn provider_protocol_name(protocol: ProviderProtocol) -> &'static str {
         ProviderProtocol::OpenAiChatCompletions => "openai-chat",
         ProviderProtocol::OpenAiResponses => "openai-responses",
         ProviderProtocol::AnthropicMessages => "anthropic",
+        ProviderProtocol::Gemini => "gemini",
     }
 }
 
@@ -1460,6 +1670,7 @@ fn openai_request_declares_tools(body: &Value, target_protocol: ProviderProtocol
             .and_then(Value::as_array)
             .is_some_and(|tools| !tools.is_empty()),
         ProviderProtocol::AnthropicMessages => false,
+        ProviderProtocol::Gemini => false,
     }
 }
 
@@ -1499,6 +1710,7 @@ fn openai_request_uses_reasoning_tokens(body: &Value, target_protocol: ProviderP
                     })
         }
         ProviderProtocol::AnthropicMessages => false,
+        ProviderProtocol::Gemini => false,
     }
 }
 
@@ -1522,6 +1734,7 @@ fn apply_openai_compatibility_mode(
                     downgrade_openai_responses_body_for_tool_history_compatibility(&mut retry);
                 }
                 ProviderProtocol::AnthropicMessages => {}
+                ProviderProtocol::Gemini => {}
             }
             retry
         }
@@ -1535,6 +1748,7 @@ fn apply_openai_compatibility_mode(
                     downgrade_openai_responses_body_for_custom_provider(&mut retry);
                 }
                 ProviderProtocol::AnthropicMessages => {}
+                ProviderProtocol::Gemini => {}
             }
             retry
         }
@@ -1586,6 +1800,7 @@ fn routing_config_for_endpoint<'a>(
     match endpoint {
         GatewayEndpoint::Anthropic => config.endpoint_routing.get("anthropic"),
         GatewayEndpoint::OpenAi => config.endpoint_routing.get("openai"),
+        GatewayEndpoint::Gemini => config.endpoint_routing.get("gemini"),
         // Keep in sync with cc_gw_core::routing::endpoint_routing: custom
         // endpoints never inherit the global protocol routing table.
         GatewayEndpoint::Custom(id) => config
@@ -1701,6 +1916,10 @@ pub(super) async fn proxy_standard_request(
     query: Option<String>,
     endpoint: GatewayEndpoint<'_>,
     protocol: ProviderProtocol,
+    // Gemini carries the requested model and action in the URL path rather
+    // than the body; other protocols pass `None`.
+    requested_model_override: Option<&str>,
+    gemini_action: Option<&str>,
 ) -> Response {
     let started_at = chrono::Utc::now().timestamp_millis();
     let started_instant = std::time::Instant::now();
@@ -1774,7 +1993,7 @@ pub(super) async fn proxy_standard_request(
         None
     };
 
-    let requested_model = extract_requested_model(&body);
+    let requested_model = requested_model_override.or_else(|| extract_requested_model(&body));
     let plan = match resolve_route_plan(
         &config,
         endpoint,
@@ -1799,7 +2018,12 @@ pub(super) async fn proxy_standard_request(
     };
 
     // Request-wide values that do not depend on the resolved candidate.
-    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    // Gemini's body carries no `stream` field; the route action decides.
+    let stream = match gemini_action {
+        Some("streamGenerateContent") => true,
+        Some(_) => false,
+        None => body.get("stream").and_then(Value::as_bool).unwrap_or(false),
+    };
     let endpoint_compatibility_enabled =
         openai_compatibility_enabled_for_endpoint(&config, endpoint, protocol);
     let sanitize_classifier_response = is_claude_code_auto_mode_classifier_request(protocol, &body);
@@ -1980,6 +2204,26 @@ pub(super) async fn proxy_standard_request(
         // and compat-mode learning are all keyed to the provider.
         let provider_type = provider_type_name(&target.provider);
         let target_protocol = infer_target_protocol(&target.provider, protocol);
+        // Gemini is native-passthrough-only: no request converter produces or
+        // consumes it, so a mixed pair must fail loudly instead of forwarding
+        // a body the upstream cannot parse.
+        if (protocol == ProviderProtocol::Gemini) != (target_protocol == ProviderProtocol::Gemini) {
+            return json_response_with_network(
+                &state,
+                &endpoint_id,
+                StatusCode::BAD_REQUEST,
+                &json!({
+                    "error": {
+                        "message": format!(
+                            "Gemini 原生透传仅支持 Gemini 上游：请求协议 {} 无法路由到 Provider {}",
+                            provider_protocol_name(protocol),
+                            target.provider_id
+                        ),
+                        "status": "FAILED_PRECONDITION"
+                    }
+                }),
+            );
+        }
         // One signed context per candidate: failover may land on a different
         // provider/model/upstream credential, so signatures must not validate
         // across candidates.
@@ -2029,7 +2273,7 @@ pub(super) async fn proxy_standard_request(
             ) | (
                 ProviderProtocol::OpenAiResponses,
                 ProviderProtocol::OpenAiResponses
-            )
+            ) | (ProviderProtocol::Gemini, ProviderProtocol::Gemini)
         );
         let request_declares_tools =
             openai_request_declares_tools(&converted_request_body, target_protocol);
@@ -2062,13 +2306,23 @@ pub(super) async fn proxy_standard_request(
             target_protocol,
             openai_compatibility_mode,
         );
-        let upstream_stream =
-            stream || target_uses_non_stream_via_stream(&target.provider, &target.model_id);
-        let initial_upstream_body = prepare_proxy_payload(
-            initial_request_body.clone(),
-            &target.model_id,
-            upstream_stream,
-        );
+        let upstream_stream = if protocol == ProviderProtocol::Gemini {
+            // The Gemini action alone decides streaming (`:streamGenerateContent`).
+            stream
+        } else {
+            stream || target_uses_non_stream_via_stream(&target.provider, &target.model_id)
+        };
+        let initial_upstream_body = if target_protocol == ProviderProtocol::Gemini {
+            // Native passthrough sends the body unchanged: model/action live in
+            // the URL, and injecting `model`/`stream` would be rejected upstream.
+            initial_request_body.clone()
+        } else {
+            prepare_proxy_payload(
+                initial_request_body.clone(),
+                &target.model_id,
+                upstream_stream,
+            )
+        };
         let upstream_request_payload = if request_payload_storage && initial_upstream_body != body {
             serde_json::to_string(&initial_upstream_body).ok()
         } else {
@@ -2104,6 +2358,7 @@ pub(super) async fn proxy_standard_request(
                 incoming_headers: headers.clone(),
                 passthrough_headers: HeaderMap::new(),
                 query: upstream_query.clone(),
+                gemini_action: gemini_action.map(ToString::to_string),
             },
             upstream_timeout,
         )
@@ -2177,6 +2432,7 @@ pub(super) async fn proxy_standard_request(
                         incoming_headers: headers.clone(),
                         passthrough_headers: HeaderMap::new(),
                         query: upstream_query.clone(),
+                        gemini_action: gemini_action.map(ToString::to_string),
                     },
                     upstream_timeout,
                 )
@@ -2222,11 +2478,15 @@ pub(super) async fn proxy_standard_request(
                                 ..RecordEventInput::default()
                             },
                         );
-                        let retry_upstream_body = prepare_proxy_payload(
-                            retry_body.clone(),
-                            &target.model_id,
-                            upstream_stream,
-                        );
+                        let retry_upstream_body = if target_protocol == ProviderProtocol::Gemini {
+                            retry_body.clone()
+                        } else {
+                            prepare_proxy_payload(
+                                retry_body.clone(),
+                                &target.model_id,
+                                upstream_stream,
+                            )
+                        };
                         let retry_payload =
                             if request_payload_storage && retry_upstream_body != body {
                                 serde_json::to_string(&retry_upstream_body).ok()
@@ -3644,6 +3904,13 @@ fn protocol_error_payload(protocol: ProviderProtocol, message: &str) -> Value {
                 "param": Value::Null
             }
         }),
+        ProviderProtocol::Gemini => json!({
+            "error": {
+                "code": 500,
+                "message": message,
+                "status": "INTERNAL"
+            }
+        }),
     }
 }
 
@@ -3757,6 +4024,15 @@ fn upstream_error_payload(
                 "param": Value::Null
             }
         }),
+        ProviderProtocol::Gemini => json!({
+            "error": {
+                "code": code
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .unwrap_or(502),
+                "message": message,
+                "status": error_type.to_ascii_uppercase()
+            }
+        }),
     }
 }
 
@@ -3780,6 +4056,9 @@ fn sse_error_frame(protocol: ProviderProtocol, payload: &Value) -> String {
         ProviderProtocol::OpenAiChatCompletions | ProviderProtocol::OpenAiResponses => {
             format!("data: {payload}\n\n")
         }
+        // Gemini SSE clients consume plain `data:` frames; an error frame
+        // wrapped in `{"error": ...}` matches the REST error envelope.
+        ProviderProtocol::Gemini => format!("data: {payload}\n\n"),
     }
 }
 
@@ -4109,6 +4388,7 @@ fn endpoint_name(endpoint: GatewayEndpoint<'_>, _protocol: ProviderProtocol) -> 
     match endpoint {
         GatewayEndpoint::Anthropic => "anthropic".to_string(),
         GatewayEndpoint::OpenAi => "openai".to_string(),
+        GatewayEndpoint::Gemini => "gemini".to_string(),
         GatewayEndpoint::Custom(id) => id.to_string(),
     }
 }

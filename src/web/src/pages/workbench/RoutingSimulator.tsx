@@ -18,8 +18,35 @@ import { getEndpointFamilies, type ManagementTab } from './shared'
 
 const DEBOUNCE_MS = 350
 
-type ProtocolFamily = 'anthropic' | 'openai'
-type ProtocolSurface = ProtocolFamily | 'openai-responses'
+type ProtocolFamily = 'anthropic' | 'openai' | 'gemini'
+type ProtocolSurface = 'anthropic' | 'openai' | 'openai-responses' | 'gemini'
+
+/** Family of the endpoint's first configured path — the backend's default
+ * when the simulator does not name a family explicitly. */
+function inferFirstPathFamily(protocols?: string[]): ProtocolFamily {
+  const first = protocols?.[0]
+  if (first === 'gemini') return 'gemini'
+  if (first?.startsWith('openai')) return 'openai'
+  return 'anthropic'
+}
+
+function firstPathSurface(protocols?: string[]): ProtocolSurface {
+  const first = protocols?.[0]
+  if (first === 'gemini') return 'gemini'
+  if (first === 'anthropic') return 'anthropic'
+  if (first === 'openai-responses') return 'openai-responses'
+  if (first?.startsWith('openai')) return 'openai'
+  return 'anthropic'
+}
+
+/** Wire surface a selected family speaks on this endpoint. OpenAI keeps its
+ * chat vs Responses distinction because native passthrough depends on it. */
+function familySurface(family: ProtocolFamily, protocols?: string[]): ProtocolSurface {
+  if (family === 'gemini') return 'gemini'
+  if (family === 'anthropic') return 'anthropic'
+  const openaiPath = protocols?.find((protocol) => protocol.startsWith('openai'))
+  return openaiPath === 'openai-responses' ? 'openai-responses' : 'openai'
+}
 
 /**
  * Protocol surfaces a provider serves natively — mirrors the backend's
@@ -31,6 +58,7 @@ function providerSurfaces(provider: ProviderConfig): Set<ProtocolSurface> {
   const type = provider.type ?? 'openai'
   if (type === 'anthropic') surfaces.add('anthropic')
   else if (type === 'openai-responses') surfaces.add('openai-responses')
+  else if (type === 'gemini') surfaces.add('gemini')
   else if (type !== 'aggregate') surfaces.add('openai')
   for (const surface of provider.endpoints ?? []) {
     surfaces.add(surface.protocol)
@@ -160,31 +188,29 @@ export function RoutingSimulator({
   const [thinking, setThinking] = useState(false)
   const [debouncedModel, setDebouncedModel] = useState('')
   const endpointProtocols = endpointTabs.find((tab) => tab.key === endpoint)?.protocols
+  const families = getEndpointFamilies(endpointProtocols)
   // Which family the endpoint's first configured path belongs to. Used as the
-  // simulator's default when both families are served; for single-family
+  // simulator's default when several families are served; for single-family
   // endpoints the backend derives the protocol from the path itself.
-  const firstPathFamily: 'anthropic' | 'openai' = endpointProtocols?.[0]?.startsWith('openai')
-    ? 'openai'
-    : 'anthropic'
-  const [protocol, setProtocol] = useState<'anthropic' | 'openai'>(firstPathFamily)
+  const firstPathFamily = inferFirstPathFamily(endpointProtocols)
+  const [protocol, setProtocol] = useState<ProtocolFamily>(firstPathFamily)
 
   const isCustomEndpoint = endpoint !== 'anthropic' && endpoint !== 'openai'
-  const families = getEndpointFamilies(endpointProtocols)
-  // Unified endpoints accept both families; the route table branches by
+  // Unified endpoints accept several families; the route table branches by
   // family, so the simulator must let the operator pick which one to test.
-  const showProtocol = isCustomEndpoint && families.anthropic && families.openai
+  const familyCount =
+    (families.anthropic ? 1 : 0) + (families.openai ? 1 : 0) + (families.gemini ? 1 : 0)
+  const showProtocol = isCustomEndpoint && familyCount > 1
   const simulatedProtocol = showProtocol ? protocol : undefined
-  // The family the simulated request actually speaks: an explicit selection on
-  // unified endpoints, otherwise the endpoint's first configured path.
-  const simulatedFamily: ProtocolFamily = showProtocol ? protocol : firstPathFamily
-  // Chat vs Responses matters for native passthrough: the backend derives it
-  // from the endpoint's first path protocol (or the explicit family selection).
+  // The wire protocol the simulated request actually speaks: an explicit
+  // selection on unified endpoints, otherwise the endpoint's first configured
+  // path. Gemini is its own family — a `/v1beta` endpoint never converts.
   const simulatedSurface: ProtocolSurface =
-    simulatedFamily === 'anthropic'
-      ? 'anthropic'
-      : !showProtocol && endpointProtocols?.[0] === 'openai-responses'
-        ? 'openai-responses'
-        : 'openai'
+    endpoint === 'gemini'
+      ? 'gemini'
+      : showProtocol
+        ? familySurface(protocol, endpointProtocols)
+        : firstPathSurface(endpointProtocols)
 
   // Switching between endpoints resets the simulator to that endpoint's first
   // path family. Guarded by a ref so a parent re-render with a new `tabs`
@@ -194,9 +220,7 @@ export function RoutingSimulator({
     if (lastEndpointRef.current === endpoint) return
     lastEndpointRef.current = endpoint
     const pathProtocols = tabs.find((tab) => tab.key === endpoint)?.protocols
-    const nextFamilies = getEndpointFamilies(pathProtocols)
-    if (!nextFamilies.anthropic || !nextFamilies.openai) return
-    setProtocol(pathProtocols?.[0]?.startsWith('openai') ? 'openai' : 'anthropic')
+    setProtocol(inferFirstPathFamily(pathProtocols))
   }, [endpoint, tabs])
 
   // 实时预览: 输入停顿后再查询,避免每次按键都打后端。
@@ -265,7 +289,7 @@ export function RoutingSimulator({
             <span className="text-xs text-muted-foreground">{t('workbench.hitSim.protocolLabel')}</span>
             <Select
               value={protocol}
-              onValueChange={(value) => setProtocol(value as 'anthropic' | 'openai')}
+              onValueChange={(value) => setProtocol(value as ProtocolFamily)}
             >
               <SelectTrigger
                 data-testid="simulator-protocol"
@@ -275,8 +299,15 @@ export function RoutingSimulator({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="anthropic">{t('workbench.routing.scopeAnthropic')}</SelectItem>
-                <SelectItem value="openai">{t('workbench.routing.scopeOpenai')}</SelectItem>
+                {families.anthropic ? (
+                  <SelectItem value="anthropic">{t('workbench.routing.scopeAnthropic')}</SelectItem>
+                ) : null}
+                {families.openai ? (
+                  <SelectItem value="openai">{t('workbench.routing.scopeOpenai')}</SelectItem>
+                ) : null}
+                {families.gemini ? (
+                  <SelectItem value="gemini">{t('workbench.routing.scopeGemini')}</SelectItem>
+                ) : null}
               </SelectContent>
             </Select>
           </div>

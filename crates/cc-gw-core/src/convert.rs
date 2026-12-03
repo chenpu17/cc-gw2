@@ -1541,7 +1541,12 @@ pub fn normalize_openai_request_for_target(
     protocol: ProviderProtocol,
     policy: OpenAiTargetPolicy,
 ) {
-    if protocol == ProviderProtocol::AnthropicMessages {
+    // Anthropic and Gemini bodies are not OpenAI-shaped: metadata/reasoning
+    // normalization must never touch them (Gemini passthrough is field-level).
+    if matches!(
+        protocol,
+        ProviderProtocol::AnthropicMessages | ProviderProtocol::Gemini
+    ) {
         return;
     }
     let Some(map) = body.as_object_mut() else {
@@ -6726,6 +6731,21 @@ mod tests {
             anthropic["metadata"],
             json!({ "user_id": 42, "nested": { "keep": true } })
         );
+
+        // Gemini-target traffic (native passthrough) is left untouched too.
+        let mut gemini = json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+            "metadata": { "nested": { "keep": true } },
+            "temperature": 0.7
+        });
+        let original = gemini.clone();
+        normalize_openai_request_for_target(
+            &mut gemini,
+            "gemini-2.5-pro",
+            ProviderProtocol::Gemini,
+            OpenAiTargetPolicy::Official,
+        );
+        assert_eq!(gemini, original);
     }
 
     #[test]

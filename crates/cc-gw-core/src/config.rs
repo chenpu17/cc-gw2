@@ -117,11 +117,15 @@ pub type ModelRouteMap = IndexMap<String, String>;
 pub struct ProtocolModelRoutes {
     pub anthropic: ModelRouteMap,
     pub openai: ModelRouteMap,
+    /// Gemini native ingress routes. Kept separate so a unified custom
+    /// endpoint cannot accidentally send Gemini traffic to an Anthropic or
+    /// OpenAI target.
+    pub gemini: ModelRouteMap,
 }
 
 impl ProtocolModelRoutes {
     pub fn is_empty(&self) -> bool {
-        self.anthropic.is_empty() && self.openai.is_empty()
+        self.anthropic.is_empty() && self.openai.is_empty() && self.gemini.is_empty()
     }
 
     /// Routes for the protocol family that serves `protocol`.
@@ -130,6 +134,7 @@ impl ProtocolModelRoutes {
             crate::provider::ProviderProtocol::AnthropicMessages => &self.anthropic,
             crate::provider::ProviderProtocol::OpenAiChatCompletions
             | crate::provider::ProviderProtocol::OpenAiResponses => &self.openai,
+            crate::provider::ProviderProtocol::Gemini => &self.gemini,
         }
     }
 }
@@ -144,8 +149,8 @@ impl ProtocolModelRoutes {
 pub struct ProviderEndpointConfig {
     pub id: String,
     pub label: Option<String>,
-    /// "anthropic" | "openai" | "openai-responses" — the same marker space as
-    /// `ProviderConfig::provider_type` protocol hints.
+    /// "anthropic" | "openai" | "openai-responses" | "gemini" — the same
+    /// marker space as `ProviderConfig::provider_type` protocol hints.
     pub protocol: String,
     pub base_url: String,
 }
@@ -179,6 +184,7 @@ fn protocol_marker(protocol: crate::provider::ProviderProtocol) -> &'static str 
         crate::provider::ProviderProtocol::AnthropicMessages => "anthropic",
         crate::provider::ProviderProtocol::OpenAiChatCompletions => "openai",
         crate::provider::ProviderProtocol::OpenAiResponses => "openai-responses",
+        crate::provider::ProviderProtocol::Gemini => "gemini",
     }
 }
 
@@ -459,6 +465,7 @@ impl ProviderConfig {
             // share the openai wire format natively.
             "openai" | "deepseek" | "kimi" | "custom" | "huawei" => marker == "openai",
             "openai-responses" => marker == "openai-responses",
+            "gemini" => marker == "gemini",
             // `aggregate` (and unknown future types) has no upstream surface
             // of its own — only reachable via the compatibility fallback pass.
             _ => false,
@@ -707,6 +714,15 @@ impl Default for GatewayConfig {
                 compatibility: None,
             },
         );
+        endpoint_routing.insert(
+            "gemini".to_string(),
+            EndpointRoutingConfig {
+                defaults: defaults.clone(),
+                model_routes: Default::default(),
+                model_routes_by_protocol: Default::default(),
+                compatibility: None,
+            },
+        );
 
         Self {
             http: Some(HttpConfig::default()),
@@ -830,7 +846,7 @@ impl GatewayConfig {
     /// (unique non-empty ids). Exactly-one-active is NOT enforced here — the
     /// read path normalizes (first marked active, else first entry).
     fn validate_provider_surfaces(&self) -> Result<()> {
-        const KNOWN_PROTOCOLS: [&str; 3] = ["anthropic", "openai", "openai-responses"];
+        const KNOWN_PROTOCOLS: [&str; 4] = ["anthropic", "openai", "openai-responses", "gemini"];
         const KNOWN_BALANCE_ADAPTERS: [&str; 4] =
             ["deepseek", "moonshot", "siliconflow", "openrouter"];
         for provider in &self.providers {
@@ -860,7 +876,7 @@ impl GatewayConfig {
                 }
                 if !KNOWN_PROTOCOLS.contains(&endpoint.protocol.as_str()) {
                     bail!(
-                        "Provider {} 端点 {} 的协议无效: {}（可选 anthropic / openai / openai-responses）",
+                        "Provider {} 端点 {} 的协议无效: {}（可选 anthropic / openai / openai-responses / gemini）",
                         provider.id,
                         endpoint.id,
                         endpoint.protocol
@@ -1005,6 +1021,47 @@ impl GatewayConfig {
             }
             Ok(())
         };
+        // Gemini is passthrough-only: every explicitly pinned target must be a
+        // provider that speaks the Gemini wire protocol natively. Bare model
+        // ids are left to runtime resolution (which applies the same rule);
+        // wildcard `provider:*` targets are checked because the provider is
+        // still explicit.
+        let validate_gemini_target = |scope: &str, target: &str| -> Result<()> {
+            let Some((provider_id, _)) = target.split_once(':') else {
+                return Ok(());
+            };
+            let Some(provider) = self
+                .providers
+                .iter()
+                .find(|provider| provider.id == provider_id.trim())
+            else {
+                return Ok(()); // existence handled above
+            };
+            if !provider.serves_protocol_natively(crate::provider::ProviderProtocol::Gemini) {
+                bail!(
+                    "{scope} 的 Gemini 路由目标必须使用 Gemini 原生协议上游，不能指向 Provider {provider_id}"
+                );
+            }
+            Ok(())
+        };
+        let validate_gemini_defaults = |scope: &str, defaults: &DefaultsConfig| -> Result<()> {
+            for (slot, target) in [
+                ("completion", defaults.completion.as_deref()),
+                ("reasoning", defaults.reasoning.as_deref()),
+                ("background", defaults.background.as_deref()),
+            ] {
+                if let Some(target) = target {
+                    validate_gemini_target(&format!("{scope}.{slot}"), target)?;
+                }
+            }
+            Ok(())
+        };
+        let validate_gemini_routes = |scope: &str, routes: &ModelRouteMap| -> Result<()> {
+            for (source, target) in routes {
+                validate_gemini_target(&format!("{scope}.{source}"), target)?;
+            }
+            Ok(())
+        };
         validate_defaults("defaults", &self.defaults)?;
         validate_routes("modelRoutes", &self.model_routes)?;
         for (endpoint, routing) in &self.endpoint_routing {
@@ -1024,8 +1081,41 @@ impl GatewayConfig {
                 &format!("endpointRouting.{endpoint}.modelRoutesByProtocol.openai"),
                 &routing.model_routes_by_protocol.openai,
             )?;
+            validate_routes(
+                &format!("endpointRouting.{endpoint}.modelRoutesByProtocol.gemini"),
+                &routing.model_routes_by_protocol.gemini,
+            )?;
+            let is_gemini_surface = endpoint == "gemini"
+                || self.custom_endpoints.iter().any(|custom| {
+                    &custom.id == endpoint
+                        && (custom.protocol.as_deref() == Some("gemini")
+                            || custom.paths.iter().any(|path| path.protocol == "gemini"))
+                });
+            if is_gemini_surface {
+                validate_gemini_defaults(
+                    &format!("endpointRouting.{endpoint}.defaults"),
+                    &routing.defaults,
+                )?;
+                validate_gemini_routes(
+                    &format!("endpointRouting.{endpoint}.modelRoutes"),
+                    &routing.model_routes,
+                )?;
+                validate_gemini_routes(
+                    &format!("endpointRouting.{endpoint}.modelRoutesByProtocol.gemini"),
+                    &routing.model_routes_by_protocol.gemini,
+                )?;
+            }
         }
         for endpoint in &self.custom_endpoints {
+            // Built-in endpoint names already address fixed ingress routes and
+            // their own routing slot; a custom endpoint with the same id would
+            // be unreachable and could shadow that slot.
+            if matches!(endpoint.id.as_str(), "anthropic" | "openai" | "gemini") {
+                bail!(
+                    "自定义端点 id 不能使用内置端点名: {}（anthropic / openai / gemini）",
+                    endpoint.id
+                );
+            }
             if let Some(routing) = endpoint.routing.as_ref() {
                 validate_defaults(
                     &format!("customEndpoints.{}.routing.defaults", endpoint.id),
@@ -1049,6 +1139,32 @@ impl GatewayConfig {
                     ),
                     &routing.model_routes_by_protocol.openai,
                 )?;
+                validate_routes(
+                    &format!(
+                        "customEndpoints.{}.routing.modelRoutesByProtocol.gemini",
+                        endpoint.id
+                    ),
+                    &routing.model_routes_by_protocol.gemini,
+                )?;
+                let is_gemini_surface = endpoint.protocol.as_deref() == Some("gemini")
+                    || endpoint.paths.iter().any(|path| path.protocol == "gemini");
+                if is_gemini_surface {
+                    validate_gemini_defaults(
+                        &format!("customEndpoints.{}.routing.defaults", endpoint.id),
+                        &routing.defaults,
+                    )?;
+                    validate_gemini_routes(
+                        &format!("customEndpoints.{}.routing.modelRoutes", endpoint.id),
+                        &routing.model_routes,
+                    )?;
+                    validate_gemini_routes(
+                        &format!(
+                            "customEndpoints.{}.routing.modelRoutesByProtocol.gemini",
+                            endpoint.id
+                        ),
+                        &routing.model_routes_by_protocol.gemini,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -1217,6 +1333,50 @@ pub fn resolve_paths() -> Result<GatewayPaths> {
     resolve_paths_with_env(|key| env::var_os(key))
 }
 
+impl GatewayConfig {
+    /// Additive migration: configs written before the Gemini endpoint existed
+    /// have no `endpointRouting.gemini` entry. The endpoint is always
+    /// available, so materialize one instead of failing every Gemini request on
+    /// a fresh (or upgraded) install.
+    pub fn ensure_builtin_endpoint_routing(&mut self) {
+        let defaults = self.defaults.clone();
+        // Gemini is passthrough-only: an inherited explicit target that needs
+        // cross-protocol conversion could never resolve, and `validate_for_save`
+        // would reject the whole config. Bare ids and native targets carry over.
+        let defaults = DefaultsConfig {
+            completion: self.gemini_compatible_target(defaults.completion),
+            reasoning: self.gemini_compatible_target(defaults.reasoning),
+            background: self.gemini_compatible_target(defaults.background),
+            long_context_threshold: defaults.long_context_threshold,
+        };
+        self.endpoint_routing
+            .entry("gemini".to_string())
+            .or_insert_with(|| EndpointRoutingConfig {
+                defaults,
+                model_routes: Default::default(),
+                model_routes_by_protocol: Default::default(),
+                compatibility: None,
+            });
+    }
+
+    /// Keeps a default target only when the Gemini surface could use it: bare
+    /// model ids defer to runtime resolution, explicit targets must reference a
+    /// native Gemini provider (unknown providers are left to validation).
+    fn gemini_compatible_target(&self, target: Option<String>) -> Option<String> {
+        target.filter(|target| match target.split_once(':') {
+            Some((provider_id, _)) => self
+                .providers
+                .iter()
+                .find(|provider| provider.id == provider_id.trim())
+                .map(|provider| {
+                    provider.serves_protocol_natively(crate::provider::ProviderProtocol::Gemini)
+                })
+                .unwrap_or(true),
+            None => true,
+        })
+    }
+}
+
 fn apply_protocol_migration(config: &mut GatewayConfig) {
     if config.http.is_none() && config.https.is_none() {
         config.http = Some(HttpConfig {
@@ -1251,6 +1411,8 @@ fn apply_protocol_migration(config: &mut GatewayConfig) {
                 .unwrap_or_else(|| DEFAULT_HOST.to_string()),
         );
     }
+
+    config.ensure_builtin_endpoint_routing();
 }
 
 pub fn load_or_init_config(port_override: Option<u16>) -> Result<(GatewayPaths, GatewayConfig)> {
@@ -2267,6 +2429,45 @@ mod tests {
     }
 
     #[test]
+    fn validate_for_save_rejects_gemini_routes_to_non_native_providers() {
+        let mut gemini = upstream_provider("gemini-upstream", "gemini-2.5-pro");
+        gemini.provider_type = Some("gemini".to_string());
+        let mut config = GatewayConfig {
+            providers: vec![gemini, upstream_provider("openai-upstream", "gpt-4o")],
+            ..GatewayConfig::default()
+        };
+        config
+            .endpoint_routing
+            .get_mut("gemini")
+            .expect("built-in gemini routing")
+            .model_routes
+            .insert(
+                "client-model".to_string(),
+                "gemini-upstream:gemini-2.5-pro".to_string(),
+            );
+        config
+            .validate_for_save()
+            .expect("native gemini route target");
+
+        config
+            .endpoint_routing
+            .get_mut("gemini")
+            .unwrap()
+            .model_routes
+            .insert(
+                "client-model".to_string(),
+                "openai-upstream:gpt-4o".to_string(),
+            );
+        let error = config
+            .validate_for_save()
+            .expect_err("non-native gemini route target");
+        assert!(
+            error.to_string().contains("Gemini 路由目标"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
     fn validate_for_save_rejects_broken_surfaces() {
         let base = || GatewayConfig {
             providers: vec![multi_surface_provider()],
@@ -2352,6 +2553,61 @@ mod tests {
                 .validate_for_save()
                 .is_err_and(|error| error.to_string().contains("聚合 Provider"))
         );
+    }
+
+    #[test]
+    fn validate_for_save_rejects_custom_endpoint_ids_reserved_for_builtins() {
+        for id in ["anthropic", "openai", "gemini"] {
+            let mut config = GatewayConfig::default();
+            config.custom_endpoints.push(CustomEndpointConfig {
+                id: id.to_string(),
+                label: id.to_string(),
+                paths: vec![EndpointPathConfig {
+                    path: format!("/{id}-custom"),
+                    protocol: "openai".to_string(),
+                }],
+                ..CustomEndpointConfig::default()
+            });
+            let error = config
+                .validate_for_save()
+                .expect_err("built-in endpoint id must be reserved");
+            assert!(
+                error.to_string().contains("内置端点名"),
+                "unexpected error for {id}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_builtin_endpoint_routing_skips_non_native_defaults() {
+        let mut gemini = upstream_provider("gemini-up", "gemini-2.5-pro");
+        gemini.provider_type = Some("gemini".to_string());
+        let mut config = GatewayConfig::default();
+        config.providers = vec![upstream_provider("openai-up", "gpt-4o"), gemini];
+        config.defaults.completion = Some("openai-up:gpt-4o".to_string());
+        config.defaults.reasoning = Some("gemini-up:gemini-2.5-pro".to_string());
+        config.defaults.background = Some("bare-model".to_string());
+        let threshold = config.defaults.long_context_threshold;
+        // Simulate a legacy config that predates the built-in Gemini slot.
+        config.endpoint_routing.remove("gemini");
+
+        config.ensure_builtin_endpoint_routing();
+
+        let routing = config
+            .endpoint_routing
+            .get("gemini")
+            .expect("gemini routing slot");
+        // Explicit non-native target is dropped; native and bare targets carry.
+        assert_eq!(routing.defaults.completion, None);
+        assert_eq!(
+            routing.defaults.reasoning.as_deref(),
+            Some("gemini-up:gemini-2.5-pro")
+        );
+        assert_eq!(routing.defaults.background.as_deref(), Some("bare-model"));
+        assert_eq!(routing.defaults.long_context_threshold, threshold);
+        config
+            .validate_for_save()
+            .expect("filtered gemini defaults validate");
     }
 
     #[test]

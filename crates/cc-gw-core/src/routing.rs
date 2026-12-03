@@ -13,6 +13,9 @@ use crate::{
 pub enum GatewayEndpoint<'a> {
     Anthropic,
     OpenAi,
+    /// Built-in Google Gemini ingress (`/v1beta/...`). Passthrough-only: the
+    /// gateway never converts Gemini requests to another protocol.
+    Gemini,
     Custom(&'a str),
 }
 
@@ -197,6 +200,13 @@ pub(crate) fn resolve_by_identifier(
         let provider = providers
             .iter()
             .find(|provider| provider.id == provider_id)?;
+        // Gemini passthrough-only: an explicit target that would need
+        // cross-protocol conversion is rejected rather than silently routed.
+        if protocol == Some(ProviderProtocol::Gemini)
+            && !provider.serves_protocol_natively(ProviderProtocol::Gemini)
+        {
+            return None;
+        }
         let model_id = model_id.trim();
         let resolved_model = if model_id == "*" {
             let requested_model = requested_model?.trim();
@@ -225,11 +235,16 @@ pub(crate) fn resolve_by_identifier(
     let candidates: Vec<&ProviderConfig> = match protocol {
         Some(protocol) => {
             // Protocol-first: native speakers first, conversion fallbacks
-            // second; config order preserved within each pass.
+            // second; config order preserved within each pass. Gemini has no
+            // conversion, so only native speakers are eligible.
             let (native, converting): (Vec<_>, Vec<_>) = providers
                 .iter()
                 .partition(|provider| provider.serves_protocol_natively(protocol));
-            native.into_iter().chain(converting).collect()
+            if protocol == ProviderProtocol::Gemini {
+                native
+            } else {
+                native.into_iter().chain(converting).collect()
+            }
         }
         None => providers.iter().collect(),
     };
@@ -265,6 +280,7 @@ pub fn endpoint_routing<'a>(
     match endpoint {
         GatewayEndpoint::Anthropic => config.endpoint_routing.get("anthropic"),
         GatewayEndpoint::OpenAi => config.endpoint_routing.get("openai"),
+        GatewayEndpoint::Gemini => config.endpoint_routing.get("gemini"),
         // Custom endpoints must carry their own routing (on the endpoint itself
         // or keyed by id in `endpoint_routing`). They deliberately do NOT
         // inherit the global anthropic/openai routing table — an unconfigured
@@ -394,6 +410,16 @@ fn expand_route_plan(
             candidates: vec![effective_target(target, request_protocol)],
             failover: None,
         });
+    }
+
+    // Aggregate models fan out across member backends by design; Gemini is
+    // native-passthrough-only, so an aggregate route would silently mix
+    // protocols. Reject it instead of expanding.
+    if request_protocol == ProviderProtocol::Gemini {
+        bail!(
+            "Gemini 原生透传不支持聚合 Provider {}，请将路由目标改为单个 Gemini 原生 Provider",
+            target.provider_id
+        );
     }
 
     let model = target
@@ -557,7 +583,15 @@ fn resolve_route_inner(
         let provider = providers
             .iter()
             .find(|provider| has_any_model(provider) && provider.serves_protocol_natively(protocol))
-            .or_else(|| providers.iter().find(has_any_model))
+            .or_else(|| {
+                // Gemini has no conversion path, so a non-native provider can
+                // never serve the fallback.
+                if protocol == ProviderProtocol::Gemini {
+                    None
+                } else {
+                    providers.iter().find(has_any_model)
+                }
+            })
             .ok_or_else(|| {
                 anyhow::anyhow!("未配置任何模型，请在 Web UI 中为至少一个 Provider 添加模型。")
             })?;
@@ -1627,5 +1661,111 @@ mod tests {
         let target = resolve_by_identifier("shared-model", &providers, None, None)
             .expect("resolve without protocol");
         assert_eq!(target.provider_id, "openai-first");
+    }
+
+    #[test]
+    fn gemini_endpoint_prefers_native_provider_and_never_converts() {
+        let mut gemini = provider("gemini-native", "gemini-2.5-pro");
+        gemini.provider_type = Some("gemini".to_string());
+        let mut config = GatewayConfig::default();
+        // An earlier non-native provider must not win the bare-model match.
+        config.providers = vec![provider("openai-only", "gemini-2.5-pro"), gemini];
+        config
+            .endpoint_routing
+            .get_mut("gemini")
+            .unwrap()
+            .defaults
+            .completion = Some("gemini-native:gemini-2.5-pro".to_string());
+
+        let plan = resolve_route_plan(
+            &config,
+            GatewayEndpoint::Gemini,
+            ProviderProtocol::Gemini,
+            &json!({ "contents": [] }),
+            Some("gemini-2.5-pro"),
+            false,
+        )
+        .expect("resolve gemini native target");
+        assert_eq!(plan.primary().provider_id, "gemini-native");
+    }
+
+    #[test]
+    fn gemini_explicit_non_native_target_is_rejected() {
+        let mut config = GatewayConfig::default();
+        config.providers = vec![provider("openai-only", "gemini-2.5-pro")];
+        config
+            .endpoint_routing
+            .get_mut("gemini")
+            .unwrap()
+            .model_routes
+            .insert(
+                "alias".to_string(),
+                "openai-only:gemini-2.5-pro".to_string(),
+            );
+
+        assert!(
+            resolve_route_plan(
+                &config,
+                GatewayEndpoint::Gemini,
+                ProviderProtocol::Gemini,
+                &json!({ "contents": [] }),
+                Some("alias"),
+                false,
+            )
+            .is_err(),
+            "Gemini routing must not convert a non-native provider"
+        );
+    }
+
+    #[test]
+    fn gemini_aggregate_target_is_rejected() {
+        let mut config = GatewayConfig::default();
+        let mut team = aggregate_provider("team", "glm-5.1", &["p1:glm-4.7"]);
+        // Mark the aggregate as Gemini-speaking so resolution reaches the plan
+        // expansion guard instead of failing the native-surface filter.
+        team.endpoints = vec![crate::config::ProviderEndpointConfig {
+            id: "gemini".to_string(),
+            label: None,
+            protocol: "gemini".to_string(),
+            base_url: "https://team.example.com".to_string(),
+        }];
+        config.providers = vec![team, provider("p1", "glm-4.7")];
+        config
+            .endpoint_routing
+            .get_mut("gemini")
+            .unwrap()
+            .defaults
+            .completion = Some("team:glm-5.1".to_string());
+
+        let error = resolve_route_plan(
+            &config,
+            GatewayEndpoint::Gemini,
+            ProviderProtocol::Gemini,
+            &json!({ "contents": [] }),
+            None,
+            false,
+        )
+        .expect_err("aggregate target must be rejected");
+        assert!(error.to_string().contains("聚合"), "{error}");
+    }
+
+    #[test]
+    fn gemini_global_fallback_skips_non_native_providers() {
+        let mut config = GatewayConfig::default();
+        config.providers = vec![provider("openai-only", "other-model")];
+        config.enable_routing_fallback = Some(true);
+
+        assert!(
+            resolve_route_plan(
+                &config,
+                GatewayEndpoint::Gemini,
+                ProviderProtocol::Gemini,
+                &json!({ "contents": [] }),
+                None,
+                false,
+            )
+            .is_err(),
+            "Gemini fallback must not pick an OpenAI-only provider"
+        );
     }
 }

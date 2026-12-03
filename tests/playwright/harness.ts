@@ -25,9 +25,18 @@ export interface GatewayHarness {
 
 export interface RecordedStubRequest {
   method: string
+  /** Full request URL, query string included. */
   url: string
+  /** Path component only (no query string). */
+  path: string
+  /** Raw query string without the leading `?`; null when the request had none. */
+  query: string | null
   authorization: string | null
   xApiKey: string | null
+  /** Gemini upstream credential header (`x-goog-api-key`), when sent. */
+  googApiKey: string | null
+  /** Parsed JSON body; null for GETs and unparseable bodies. */
+  body: unknown | null
   model: string | null
   /** `stream` from the JSON body; null for GETs and unparseable bodies. */
   stream: boolean | null
@@ -56,6 +65,32 @@ export interface GatewayHarnessOptions {
   /** Adds `anthropic` and `openai-responses` providers backed by the same stub,
    * for protocol-conversion e2e (marker-driven upstream fixtures above). */
   protocolFixtures?: boolean
+  /** Adds a native `gemini-stub` provider plus the Gemini built-in endpoint
+   * routes (including deliberately invalid targets for rejection coverage). */
+  geminiFixtures?: boolean
+  /** With `geminiFixtures`, also seed targets that `validate_for_save` rejects
+   * (a non-native provider and an aggregate with a Gemini surface). The gateway
+   * boots from the config file directly, so runtime guards can be exercised —
+   * but any later config save fails validation. Disable for UI-write flows. */
+  geminiRejectionFixtures?: boolean
+}
+
+/** Credential the stub Gemini provider sends upstream (never a client key). */
+export const GEMINI_STUB_PROVIDER_KEY = 'provider-secret'
+export const GEMINI_STUB_PROVIDER_ID = 'gemini-stub'
+export const GEMINI_STUB_MODEL_ID = 'gemini-stub'
+
+/** Native Gemini provider backed by the harness stub upstream. */
+export function createGeminiStubProvider(stubBaseUrl: string): Record<string, unknown> {
+  return {
+    id: GEMINI_STUB_PROVIDER_ID,
+    label: 'Gemini Stub Provider',
+    type: 'gemini',
+    baseUrl: stubBaseUrl,
+    apiKey: GEMINI_STUB_PROVIDER_KEY,
+    defaultModel: GEMINI_STUB_MODEL_ID,
+    models: [{ id: GEMINI_STUB_MODEL_ID, label: 'Gemini Stub Model' }],
+  }
 }
 
 function resolveBuiltServerBinary(): string | null {
@@ -92,15 +127,40 @@ async function findFreePort(): Promise<number> {
   })
 }
 
+function splitRequestUrl(rawUrl: string): { path: string; query: string | null } {
+  const [path, rawQuery] = rawUrl.split('?', 2)
+  const query = rawQuery === undefined || rawQuery === '' ? null : rawQuery
+  return { path, query }
+}
+
 function recordGet(req: http.IncomingMessage): RecordedStubRequest {
+  const { path: requestPath, query } = splitRequestUrl(req.url ?? '')
   return {
     method: req.method ?? 'GET',
     url: req.url ?? '',
+    path: requestPath,
+    query,
     authorization: (req.headers.authorization as string | undefined) ?? null,
     xApiKey: (req.headers['x-api-key'] as string | undefined) ?? null,
+    googApiKey: (req.headers['x-goog-api-key'] as string | undefined) ?? null,
+    body: null,
     model: null,
     stream: null,
     toolNames: null,
+  }
+}
+
+/** Minimal native Gemini model descriptor served by the stub upstream. */
+function geminiModelJson(model: string): Record<string, unknown> {
+  return {
+    name: `models/${model}`,
+    displayName: 'Gemini Stub Model',
+    description: 'Stub Gemini model for e2e',
+    supportedGenerationMethods: [
+      'generateContent',
+      'streamGenerateContent',
+      'countTokens',
+    ],
   }
 }
 
@@ -113,6 +173,8 @@ async function startStubProvider(
   const rootPackage = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')) as { version?: string }
   const currentVersion = options.registryVersion ?? rootPackage.version ?? '0.0.0'
   const server = http.createServer((req, res) => {
+    const { path: requestPath, query: requestQuery } = splitRequestUrl(req.url ?? '')
+
     // Test-introspection route: dump what the stub has received so far.
     if (req.method === 'GET' && req.url === '/__test/requests') {
       res.writeHead(200, { 'content-type': 'application/json' })
@@ -153,6 +215,28 @@ async function startStubProvider(
       return
     }
 
+    if (req.method === 'GET' && requestPath === '/v1beta/models') {
+      requests.push(recordGet(req))
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ models: [geminiModelJson(GEMINI_STUB_MODEL_ID)] }))
+      return
+    }
+
+    if (req.method === 'GET' && requestPath.startsWith('/v1beta/models/')) {
+      requests.push(recordGet(req))
+      const model = decodeURIComponent(requestPath.slice('/v1beta/models/'.length))
+      if (model !== GEMINI_STUB_MODEL_ID) {
+        res.writeHead(404, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          error: { code: 404, message: `models/${model} not found`, status: 'NOT_FOUND' },
+        }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(geminiModelJson(model)))
+      return
+    }
+
     if (req.method !== 'POST') {
       res.statusCode = 405
       res.end()
@@ -170,8 +254,12 @@ async function startStubProvider(
       requests.push({
         method: req.method ?? 'POST',
         url: req.url ?? '',
+        path: requestPath,
+        query: requestQuery,
         authorization: (req.headers.authorization as string | undefined) ?? null,
         xApiKey: (req.headers['x-api-key'] as string | undefined) ?? null,
+        googApiKey: (req.headers['x-goog-api-key'] as string | undefined) ?? null,
+        body,
         model: typeof body?.model === 'string' ? body.model : null,
         stream: typeof body?.stream === 'boolean' ? body.stream : null,
         toolNames: Array.isArray(body?.tools)
@@ -181,7 +269,62 @@ async function startStubProvider(
           : null,
       })
 
-      if (req.url === '/v1/messages') {
+      // Native Gemini model actions (passthrough upstream): the gateway forwards
+      // the `models/{model}:{action}` path and `alt=sse` unchanged.
+      const geminiAction = requestPath.match(
+        /^\/v1beta\/models\/([^/]+):(generateContent|streamGenerateContent|countTokens)$/
+      )
+      if (geminiAction) {
+        const action = geminiAction[2]
+        if (action === 'countTokens') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ totalTokens: 7 }))
+          return
+        }
+        if (action === 'generateContent') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({
+            candidates: [{
+              content: { role: 'model', parts: [{ text: 'gemini stub reply' }] },
+              finishReason: 'STOP',
+            }],
+            usageMetadata: {
+              promptTokenCount: 10,
+              candidatesTokenCount: 5,
+              totalTokenCount: 15,
+            },
+          }))
+          return
+        }
+
+        // Gemini SSE has no `[DONE]` sentinel; usage arrives on the final chunk.
+        const chunks = [
+          {
+            candidates: [{ content: { role: 'model', parts: [{ text: 'gemini ' }] } }],
+          },
+          {
+            candidates: [{
+              content: { role: 'model', parts: [{ text: 'stub reply' }] },
+              finishReason: 'STOP',
+            }],
+            usageMetadata: {
+              promptTokenCount: 10,
+              candidatesTokenCount: 5,
+              thoughtsTokenCount: 3,
+              cachedContentTokenCount: 4,
+              totalTokenCount: 18,
+            },
+          },
+        ]
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        for (const chunk of chunks) {
+          res.write(`data: ${JSON.stringify(chunk)}\n\n`)
+        }
+        res.end()
+        return
+      }
+
+      if (requestPath === '/v1/messages') {
         const rawMessages = JSON.stringify(body.messages ?? '')
 
         // Minimal Anthropic Messages surface (native anthropic-endpoint legs).
@@ -241,7 +384,7 @@ async function startStubProvider(
         return
       }
 
-      if (req.url === '/v1/chat/completions') {
+      if (requestPath === '/v1/chat/completions') {
         const message = Array.isArray(body.messages) && body.messages.length > 0
           ? body.messages[body.messages.length - 1]?.content ?? ''
           : ''
@@ -333,7 +476,7 @@ async function startStubProvider(
         return
       }
 
-      if (req.url === '/v1/responses') {
+      if (requestPath === '/v1/responses') {
         const rawBody = JSON.stringify(body)
         const model = body.model ?? 'stub-model'
 
@@ -541,6 +684,9 @@ function writeConfig(
   const configDir = path.join(tempHome, '.cc-gw')
   fs.mkdirSync(configDir, { recursive: true })
   const configPath = path.join(configDir, 'config.json')
+  // Invalid rejection targets are boot-only fixtures; config writes validate.
+  const geminiRejectionFixtures =
+    Boolean(options.geminiFixtures) && (options.geminiRejectionFixtures ?? true)
   const baseDefaults = {
     completion: 'stub-model',
     reasoning: null,
@@ -626,16 +772,86 @@ function writeConfig(
       models: aggregateModels,
     })
   }
+  if (options.geminiFixtures) {
+    providers.push(createGeminiStubProvider(`http://127.0.0.1:${stubPort}`))
+  }
+  if (geminiRejectionFixtures) {
+    // Aggregate provider advertising a native Gemini surface: route resolution
+    // accepts it (the surface speaks Gemini) and the plan-expansion guard then
+    // rejects aggregation. Used by the Gemini passthrough rejection coverage.
+    providers.push({
+      id: 'gemini-agg',
+      label: 'Gemini Aggregate',
+      type: 'aggregate',
+      endpoints: [
+        {
+          id: 'gemini-surface',
+          protocol: 'gemini',
+          baseUrl: `http://127.0.0.1:${stubPort}`,
+        },
+      ],
+      models: [
+        {
+          id: 'agg-gemini-model',
+          label: 'Aggregated Gemini Model',
+          members: [{ target: `${GEMINI_STUB_PROVIDER_ID}:${GEMINI_STUB_MODEL_ID}` }],
+        },
+      ],
+    })
+  }
+
+  const endpointRouting: Record<string, unknown> = {
+    anthropic: { defaults: { ...baseDefaults }, modelRoutes: {} },
+    openai: { defaults: { ...baseDefaults }, modelRoutes: {} },
+  }
+  if (options.geminiFixtures) {
+    endpointRouting.gemini = {
+      defaults: { ...baseDefaults },
+      modelRoutes: {
+        [GEMINI_STUB_MODEL_ID]: `${GEMINI_STUB_PROVIDER_ID}:${GEMINI_STUB_MODEL_ID}`,
+      },
+    }
+    if (geminiRejectionFixtures) {
+      // Deliberately invalid Gemini targets: routing must refuse to convert
+      // to an OpenAI provider, and must refuse aggregate providers.
+      Object.assign((endpointRouting.gemini as { modelRoutes: Record<string, string> }).modelRoutes, {
+        'to-openai': 'stub:stub-model',
+        'to-agg': 'gemini-agg:agg-gemini-model',
+      })
+    }
+  }
+
+  // A unified custom endpoint that serves Gemini next to Anthropic. Gemini is
+  // passthrough-only, so the two families branch through their own route maps;
+  // the console must expose both (route scopes + hit simulator).
+  const customEndpoints: Array<Record<string, unknown>> = []
+  if (options.geminiFixtures) {
+    customEndpoints.push({
+      id: 'gemini-mix',
+      label: 'Gemini Mix',
+      enabled: true,
+      deletable: true,
+      paths: [
+        { path: '/gemini-mix', protocol: 'gemini' },
+        { path: '/gemini-mix', protocol: 'anthropic' },
+      ],
+      routing: {
+        modelRoutes: {},
+        modelRoutesByProtocol: {
+          anthropic: { 'mix-model': 'stub:stub-model' },
+          gemini: { 'mix-model': `${GEMINI_STUB_PROVIDER_ID}:${GEMINI_STUB_MODEL_ID}` },
+        },
+      },
+    })
+  }
 
   const config = {
     host: '127.0.0.1',
     port: gatewayPort,
     providers,
     defaults: { ...baseDefaults },
-    endpointRouting: {
-      anthropic: { defaults: { ...baseDefaults }, modelRoutes: {} },
-      openai: { defaults: { ...baseDefaults }, modelRoutes: {} },
-    },
+    endpointRouting,
+    customEndpoints,
     logRetentionDays: 30,
     modelRoutes: {},
     storeRequestPayloads: true,

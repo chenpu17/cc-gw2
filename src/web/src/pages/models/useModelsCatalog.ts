@@ -22,6 +22,7 @@ const PRIMARY_PROTOCOL: Record<NonNullable<ProviderConfig['type']>, ProviderEndp
   deepseek: 'openai',
   kimi: 'openai',
   huawei: 'openai',
+  gemini: 'gemini',
   custom: 'openai',
   aggregate: 'openai'
 }
@@ -114,6 +115,7 @@ export function rowHasFailures(row: ModelCatalogRow): boolean {
 function rowMatchesProtocol(row: ModelCatalogRow, protocol: ModelFilters['protocol']): boolean {
   if (protocol === 'all') return true
   if (protocol === 'anthropic') return row.protocols.includes('anthropic')
+  if (protocol === 'gemini') return row.protocols.includes('gemini')
   return row.protocols.includes('openai') || row.protocols.includes('openai-responses')
 }
 
@@ -155,7 +157,12 @@ export function buildModelReferences(
 ): ModelRouteReference[] {
   if (!config || !row) return []
 
-  const endpointIds = ['anthropic', 'openai', ...customEndpoints.map((endpoint) => endpoint.id)]
+  const endpointIds = [
+    'anthropic',
+    'openai',
+    'gemini',
+    ...customEndpoints.map((endpoint) => endpoint.id)
+  ]
   const references: ModelRouteReference[] = []
 
   for (const endpoint of endpointIds) {

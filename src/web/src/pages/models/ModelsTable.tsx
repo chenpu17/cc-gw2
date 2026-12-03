@@ -15,7 +15,8 @@ import type { ModelCatalogRow } from './types'
 const PROTOCOL_LABEL_KEYS: Record<ProviderEndpointProtocol, string> = {
   anthropic: 'models.protocols.anthropic',
   openai: 'models.protocols.openai',
-  'openai-responses': 'models.protocols.openaiResponses'
+  'openai-responses': 'models.protocols.openaiResponses',
+  gemini: 'models.protocols.gemini'
 }
 
 interface ModelsTableProps {

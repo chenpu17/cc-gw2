@@ -16,7 +16,8 @@ import { describeAuthMode, providerTypeLabel } from './ProviderDrawerSteps'
 const ENDPOINT_PROTOCOL_SHORT: Record<ProviderEndpointProtocol, string> = {
   anthropic: 'Anthropic',
   openai: 'OpenAI Chat',
-  'openai-responses': 'Responses'
+  'openai-responses': 'Responses',
+  gemini: 'Gemini'
 }
 
 /** One definition row: muted label left, value right. */

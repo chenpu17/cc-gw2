@@ -1013,6 +1013,7 @@ pub(super) async fn api_routing_simulate(
     let endpoint = match endpoint_id {
         "anthropic" => cc_gw_core::routing::GatewayEndpoint::Anthropic,
         "openai" => cc_gw_core::routing::GatewayEndpoint::OpenAi,
+        "gemini" => cc_gw_core::routing::GatewayEndpoint::Gemini,
         other => cc_gw_core::routing::GatewayEndpoint::Custom(other),
     };
     let requested_protocol = payload
@@ -1027,6 +1028,9 @@ pub(super) async fn api_routing_simulate(
         cc_gw_core::routing::GatewayEndpoint::OpenAi => {
             cc_gw_core::provider::ProviderProtocol::OpenAiChatCompletions
         }
+        cc_gw_core::routing::GatewayEndpoint::Gemini => {
+            cc_gw_core::provider::ProviderProtocol::Gemini
+        }
         cc_gw_core::routing::GatewayEndpoint::Custom(id) => {
             // An explicitly requested family wins: a unified endpoint serves
             // both and the simulator must be able to exercise either branch.
@@ -1040,6 +1044,7 @@ pub(super) async fn api_routing_simulate(
                 Some("openai" | "openai-chat") => {
                     cc_gw_core::provider::ProviderProtocol::OpenAiChatCompletions
                 }
+                Some("gemini") => cc_gw_core::provider::ProviderProtocol::Gemini,
                 _ => cc_gw_core::routing::find_custom_endpoint(&config, id)
                     .and_then(|ep| {
                         if !ep.paths.is_empty() {
@@ -1057,6 +1062,7 @@ pub(super) async fn api_routing_simulate(
                             "openai-responses" => {
                                 cc_gw_core::provider::ProviderProtocol::OpenAiResponses
                             }
+                            "gemini" => cc_gw_core::provider::ProviderProtocol::Gemini,
                             _ => cc_gw_core::provider::ProviderProtocol::OpenAiChatCompletions,
                         },
                     ),
@@ -1255,6 +1261,7 @@ pub(super) async fn api_provider_test(
 
     let prefers_anthropic_protocol = provider_prefers_anthropic_protocol(&provider);
     let prefers_openai_responses_protocol = provider_prefers_openai_responses_protocol(&provider);
+    let prefers_gemini_protocol = cc_gw_core::provider::provider_prefers_gemini_protocol(&provider);
     let (protocol, request_body) = if prefers_anthropic_protocol {
         (
             ProviderProtocol::AnthropicMessages,
@@ -1282,6 +1289,18 @@ pub(super) async fn api_provider_test(
                 "input": [{
                     "role": "user",
                     "content": [{ "type": "input_text", "text": "你好，这是一次连接测试。请简短回应以确认服务可用。" }]
+                }]
+            }),
+        )
+    } else if prefers_gemini_protocol {
+        // Gemini has no model/stream fields in the body: the model and action
+        // travel in the upstream URL path.
+        (
+            ProviderProtocol::Gemini,
+            json!({
+                "contents": [{
+                    "role": "user",
+                    "parts": [{ "text": "你好，这是一次连接测试。请简短回应以确认服务可用。" }]
                 }]
             }),
         )
@@ -1316,6 +1335,7 @@ pub(super) async fn api_provider_test(
             incoming_headers: incoming_headers.clone(),
             passthrough_headers: incoming_headers,
             query: request_query.clone(),
+            gemini_action: prefers_gemini_protocol.then(|| "generateContent".to_string()),
         },
         None,
     )
@@ -1655,6 +1675,15 @@ pub(super) async fn api_custom_endpoints_create(
         )
             .into_response();
     };
+    // Built-in endpoints own fixed ingress routes and routing slots; a custom
+    // endpoint with the same id would be unreachable and shadow that slot.
+    if matches!(id, "anthropic" | "openai" | "gemini") {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Endpoint id is reserved for a built-in endpoint" })),
+        )
+            .into_response();
+    }
     let Some(label) = body
         .label
         .as_deref()
@@ -1919,7 +1948,9 @@ pub(super) async fn api_routing_presets_create(
             .into_response();
     };
 
-    if endpoint == "anthropic" || endpoint == "openai" {
+    // Built-in endpoints keep their presets in the top-level map; Gemini is a
+    // built-in endpoint too (its routing lives in `endpoint_routing.gemini`).
+    if matches!(endpoint.as_str(), "anthropic" | "openai" | "gemini") {
         let current_presets = config.routing_presets.entry(endpoint.clone()).or_default();
         if current_presets
             .iter()
@@ -2037,7 +2068,7 @@ pub(super) async fn api_routing_presets_apply(
             .into_response();
     };
 
-    if endpoint == "anthropic" || endpoint == "openai" {
+    if matches!(endpoint.as_str(), "anthropic" | "openai" | "gemini") {
         let preset = config
             .routing_presets
             .get(&endpoint)
@@ -2137,7 +2168,7 @@ pub(super) async fn api_routing_presets_delete(
         )
             .into_response();
     };
-    if endpoint == "anthropic" || endpoint == "openai" {
+    if matches!(endpoint.as_str(), "anthropic" | "openai" | "gemini") {
         let Some(presets) = config.routing_presets.get_mut(&endpoint) else {
             return (
                 StatusCode::NOT_FOUND,

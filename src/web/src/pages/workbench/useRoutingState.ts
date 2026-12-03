@@ -19,8 +19,10 @@ import {
   createEntryId,
   deriveDefaultsFromConfig,
   deriveRoutesFromConfig,
+  getEndpointFamilies,
   getSavedDefaultsFromConfig,
   getSavedRouteMapsFromConfig,
+  isGeminiNativeProvider,
   ROUTE_SCOPES,
   routeTargetMatchesProvider,
   type ModelRouteEntry,
@@ -218,8 +220,30 @@ export function useRoutingState(base: WorkbenchConfigState) {
     return options
   }, [providers, routesByEndpoint, t])
 
+  /** Target options valid for one route scope. Gemini never converts, so
+   * Gemini-scoped rules only accept native Gemini providers (no aggregates).
+   * The shared map of an endpoint that serves a Gemini path is pinned to the
+   * same set by backend validation, because Gemini traffic falls back to it;
+   * other family-scoped rules keep the full list. Existing custom values stay
+   * visible so operators can see and remove invalid drafts. */
+  const targetOptionsForEndpoint = (endpoint: string, scope: RouteScope = 'all') => {
+    const tab = endpointTabs.find((item) => item.key === endpoint)
+    const families = getEndpointFamilies(tab?.protocols)
+    const requiresGeminiNative = scope === 'gemini' || (scope === 'all' && families.gemini)
+    if (!requiresGeminiNative) return providerModelOptions
+    const nativeProviderIds = new Set(
+      providers.filter(isGeminiNativeProvider).map((provider) => provider.id)
+    )
+    return providerModelOptions.filter(
+      (option) =>
+        option.kind === 'custom' ||
+        !option.providerId ||
+        nativeProviderIds.has(option.providerId)
+    )
+  }
+
   const getSavedRoutes = (endpoint: string): ScopedRouteMaps => {
-    if (!config) return { all: {}, anthropic: {}, openai: {} }
+    if (!config) return { all: {}, anthropic: {}, openai: {}, gemini: {} }
     return getSavedRouteMapsFromConfig(config, customEndpoints, endpoint)
   }
 
@@ -364,7 +388,7 @@ export function useRoutingState(base: WorkbenchConfigState) {
     setConfig((previous) => {
       if (!previous) return previous
 
-      if (endpoint === 'anthropic' || endpoint === 'openai') {
+      if (endpoint === 'anthropic' || endpoint === 'openai' || endpoint === 'gemini') {
         return {
           ...previous,
           routingPresets: {
@@ -481,7 +505,7 @@ export function useRoutingState(base: WorkbenchConfigState) {
         getSavedDefaultsFromConfig(updatedConfig, customEndpoints, endpoint)
       )
       setPresetsByEndpoint(buildPresetsMap(updatedConfig, customEndpoints))
-      if (endpoint !== 'anthropic' && endpoint !== 'openai') {
+      if (endpoint !== 'anthropic' && endpoint !== 'openai' && endpoint !== 'gemini') {
         await queryClient.invalidateQueries({ queryKey: queryKeys.customEndpoints.all() })
       }
       pushToast({
@@ -742,8 +766,8 @@ export function useRoutingState(base: WorkbenchConfigState) {
   }
 
   const saveSystemRoutesMutation = useAppMutation<
-    { endpoint: 'anthropic' | 'openai'; nextConfig: GatewayConfig; revision: number },
-    { endpoint: 'anthropic' | 'openai'; nextConfig: GatewayConfig }
+    { endpoint: 'anthropic' | 'openai' | 'gemini'; nextConfig: GatewayConfig; revision: number },
+    { endpoint: 'anthropic' | 'openai' | 'gemini'; nextConfig: GatewayConfig }
   >({
     mutationFn: async (payload) => {
       const revision = await gatewayApi.saveConfig(payload.nextConfig)
@@ -786,7 +810,7 @@ export function useRoutingState(base: WorkbenchConfigState) {
     const currentEntries = routesByEndpoint[endpoint] || []
     // Duplicates are judged per scope: the same source may appear once in the
     // shared map and again in a protocol branch.
-    const scopedRoutes: ScopedRouteMaps = { all: {}, anthropic: {}, openai: {} }
+    const scopedRoutes: ScopedRouteMaps = { all: {}, anthropic: {}, openai: {}, gemini: {} }
     for (const entry of currentEntries) {
       const source = entry.source.trim()
       const target = entry.target.trim()
@@ -820,7 +844,8 @@ export function useRoutingState(base: WorkbenchConfigState) {
     }
     const modelRoutesByProtocol = {
       anthropic: scopedRoutes.anthropic,
-      openai: scopedRoutes.openai
+      openai: scopedRoutes.openai,
+      gemini: scopedRoutes.gemini
     }
 
     setRouteError((previous) => ({ ...previous, [endpoint]: null }))
@@ -865,16 +890,16 @@ export function useRoutingState(base: WorkbenchConfigState) {
           endpointRouting: {
             ...(config!.endpointRouting ?? {}),
             [endpoint]: {
-              defaults: config!.endpointRouting?.[endpoint as 'anthropic' | 'openai']?.defaults ?? config!.defaults,
+              defaults: config!.endpointRouting?.[endpoint as 'anthropic' | 'openai' | 'gemini']?.defaults ?? config!.defaults,
               modelRoutes: scopedRoutes.all,
               modelRoutesByProtocol,
-              compatibility: config!.endpointRouting?.[endpoint as 'anthropic' | 'openai']?.compatibility
+              compatibility: config!.endpointRouting?.[endpoint as 'anthropic' | 'openai' | 'gemini']?.compatibility
             }
           },
           modelRoutes: endpoint === 'anthropic' ? scopedRoutes.all : config!.modelRoutes ?? {}
         }
         const saved = await saveSystemRoutesMutation.mutateAsync({
-          endpoint: endpoint as 'anthropic' | 'openai',
+          endpoint: endpoint as 'anthropic' | 'openai' | 'gemini',
           nextConfig
         })
         setConfig({ ...saved.nextConfig, revision: saved.revision })
@@ -932,6 +957,7 @@ export function useRoutingState(base: WorkbenchConfigState) {
     presetDiffDialog,
     setPresetDiffDialog,
     providerModelOptions,
+    targetOptionsForEndpoint,
     isDirtyByEndpoint,
     defaultsByEndpoint,
     isDefaultsDirtyByEndpoint,

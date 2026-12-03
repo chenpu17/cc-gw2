@@ -60,6 +60,17 @@ export default {
         'Verify configuration:\n```bash\ncodex status  # Check connection status\ncodex ask "Hello, please introduce yourself"  # Test conversation\ncodex chat  # Enter interactive mode\n```\nSuccessful responses indicate proper setup.'
       ]
     },
+    geminiNative: {
+      title: '♊ Native Gemini Passthrough',
+      items: [
+        '🌐 **Gateway URL**: defaults to `http://127.0.0.1:4100` (use the gateway host or domain for remote deployments). The native Gemini ingress lives directly under `/v1beta/...`; no extra endpoint is required.',
+        '📡 **Native ingress paths**:\n```http\nGET  /v1beta/models\nGET  /v1beta/models/{model}\nPOST /v1beta/models/{model}:generateContent\nPOST /v1beta/models/{model}:streamGenerateContent?alt=sse\nPOST /v1beta/models/{model}:countTokens\n```\nIf you need a separate routing workspace, create a custom endpoint with the Gemini protocol on the "Routing" page — for example `/team-gemini` registers `/team-gemini/v1beta/models`.',
+        '🔑 **Authentication**: clients only need a gateway API key, sent via the `x-goog-api-key` header or the `?key=` query parameter (the same conventions native Gemini clients use). When a Google OAuth `Authorization` header is also present, the gateway key wins. The gateway validates the key, replaces it with its own provider credential before forwarding, and never passes the client credential upstream.',
+        '🔀 **Native passthrough only in V1**: the route target must be a native Gemini provider (provider type `gemini`); cross-protocol conversion and aggregate providers are not supported. Requests, responses, and streaming events are forwarded unchanged — map the model name to `providerId:modelId` on the "Routing" page.',
+        '🖥️ **Client setup**: Gemini clients such as Antigravity CLI and Gemini CLI can point their Base URL at the gateway. The gateway does not handle Google OAuth — each client keeps its own sign-in / auth flow, while the gateway only validates the gateway API key and swaps in the provider credential.',
+        '📍 The Routing page and the provider dialog show a persistent notice for the active configuration; this section is the durable documentation.'
+      ]
+    },
     usage: {
       title: '4. Daily Usage',
       items: [

@@ -42,6 +42,7 @@ const MANUAL_TEMPLATE_OPTIONS: Array<{
 }> = [
   { value: 'openai', labelKey: 'providers.presets.manualOpenAiCompatible' },
   { value: 'anthropic', labelKey: 'providers.presets.manualAnthropicCompatible' },
+  { value: 'gemini', labelKey: 'providers.presets.manualGeminiNative' },
   { value: 'aggregate', labelKey: 'providers.aggregate.typeLabel' }
 ]
 
@@ -139,6 +140,7 @@ export function CreateProviderDialog({
     ? (template.slice(MANUAL_PREFIX.length) as ProviderConfig['type'])
     : undefined
   const isAggregate = manualType === 'aggregate'
+  const templateType: ProviderConfig['type'] = selectedPreset?.type ?? manualType
 
   /** The catalog descriptions are zh on the server; EN overrides live in
    * i18n. `i18n.exists` would match fallback keys too, so gate on the
@@ -283,6 +285,16 @@ export function CreateProviderDialog({
               {selectedPreset.noModelProbe
                 ? ` ${t('providers.presets.noModelProbeNote')}`
                 : ''}
+            </p>
+          ) : null}
+
+          {templateType === 'gemini' ? (
+            <p
+              data-testid="gemini-provider-notice"
+              role="note"
+              className="border border-border bg-secondary/50 px-3 py-2 text-xs leading-relaxed text-muted-foreground"
+            >
+              {t('providers.presets.geminiNotice')}
             </p>
           ) : null}
 

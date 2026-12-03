@@ -26,7 +26,7 @@ export function RoutingDefaultsCard({
   const defaultsDirty = routing.isDefaultsDirtyByEndpoint[endpoint] ?? false
   const savingDefaults = routing.savingDefaultsFor === endpoint
   const writing = routing.writingEndpoint === endpoint
-  const options = routing.providerModelOptions
+  const options = routing.targetOptionsForEndpoint(endpoint)
 
   return (
     <Card data-testid="routing-defaults-card" className="border-foreground bg-secondary shadow-none">

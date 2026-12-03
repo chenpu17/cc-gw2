@@ -21,6 +21,7 @@ export default {
     protocolAll: 'All protocols',
     protocolAnthropic: 'Anthropic',
     protocolOpenai: 'OpenAI',
+    protocolGemini: 'Gemini',
     status: 'Observation status',
     statusAll: 'All',
     statusTraffic: 'Has traffic',
@@ -33,7 +34,8 @@ export default {
   protocols: {
     anthropic: 'Anthropic',
     openai: 'OpenAI',
-    openaiResponses: 'Responses'
+    openaiResponses: 'Responses',
+    gemini: 'Gemini'
   },
   table: {
     model: 'Model',
@@ -126,7 +128,8 @@ export default {
       aggregateMembership: 'Member of aggregate model {{model}} (priority {{index}})',
       systemEndpoints: {
         anthropic: 'Anthropic endpoint',
-        openai: 'OpenAI endpoint'
+        openai: 'OpenAI endpoint',
+        gemini: 'Gemini endpoint'
       },
       slots: {
         completion: 'completion',

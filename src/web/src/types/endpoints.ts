@@ -1,4 +1,9 @@
-export type EndpointProtocol = 'anthropic' | 'openai-chat' | 'openai-responses' | 'openai-auto'
+export type EndpointProtocol =
+  | 'anthropic'
+  | 'openai-chat'
+  | 'openai-responses'
+  | 'openai-auto'
+  | 'gemini'
 
 export interface DefaultsConfig {
   completion: string | null
@@ -14,6 +19,7 @@ export interface EndpointCompatibilityConfig {
 export interface ProtocolModelRoutes {
   anthropic?: Record<string, string>
   openai?: Record<string, string>
+  gemini?: Record<string, string>
 }
 
 export interface EndpointRoutingConfig {

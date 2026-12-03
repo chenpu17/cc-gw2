@@ -17,7 +17,14 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { PageState } from '@/components/PageState'
-import { CLAUDE_MODEL_SUGGESTIONS, OPENAI_MODEL_SUGGESTIONS, getEndpointFamilies, type ManagementTab } from './shared'
+import {
+  CLAUDE_MODEL_SUGGESTIONS,
+  GEMINI_MODEL_SUGGESTIONS,
+  OPENAI_MODEL_SUGGESTIONS,
+  getEndpointFamilies,
+  type ManagementTab,
+  type RouteScope
+} from './shared'
 import { RoutingRuleRow } from './RoutingRuleRow'
 import type { RoutingState } from './useRoutingState'
 
@@ -42,7 +49,6 @@ export function RoutingRulesList({
   const savingRoute = routing.savingRouteFor === endpoint
   const isDirty = routing.isDirtyByEndpoint[endpoint] ?? false
   const writing = routing.writingEndpoint === endpoint
-  const options = routing.providerModelOptions
   const sourceListId = `route-source-${endpoint}`
 
   const sensors = useSensors(
@@ -57,15 +63,34 @@ export function RoutingRulesList({
   }
 
   const hasAnthropicProtocol = tabInfo?.protocols?.includes('anthropic') ?? endpoint === 'anthropic'
-  const suggestions = hasAnthropicProtocol ? CLAUDE_MODEL_SUGGESTIONS : OPENAI_MODEL_SUGGESTIONS
   const families = getEndpointFamilies(tabInfo?.protocols)
+  // Suggestions cover every family the endpoint serves; endpoints without
+  // configured paths keep the OpenAI catalog as a generic fallback.
+  const suggestions = [
+    ...(hasAnthropicProtocol ? CLAUDE_MODEL_SUGGESTIONS : []),
+    ...(families.openai ? OPENAI_MODEL_SUGGESTIONS : []),
+    ...(families.gemini ? GEMINI_MODEL_SUGGESTIONS : [])
+  ]
+  if (suggestions.length === 0) suggestions.push(...OPENAI_MODEL_SUGGESTIONS)
   const isSystemEndpoint = endpoint === 'anthropic' || endpoint === 'openai'
-  // Scope selection only makes sense where both protocol families arrive on the
-  // same endpoint. Existing scoped entries keep it visible even if a protocol
-  // was later removed from the path config.
+  // Scope selection only makes sense where more than one protocol family
+  // arrives on the same endpoint (including Gemini, whose rules must stay off
+  // the Anthropic/OpenAI maps). Existing scoped entries keep it visible even
+  // if a protocol was later removed from the path config.
   const hasScopedEntries = routes.some((entry) => (entry.scope ?? 'all') !== 'all')
-  const showScope =
-    !isSystemEndpoint && ((families.anthropic && families.openai) || hasScopedEntries)
+  const familyCount =
+    (families.anthropic ? 1 : 0) + (families.openai ? 1 : 0) + (families.gemini ? 1 : 0)
+  const showScope = !isSystemEndpoint && (familyCount > 1 || hasScopedEntries)
+  // Offer only the families this endpoint actually serves, plus any scope an
+  // existing rule already uses (paths may have been edited since it was saved).
+  const scopeOptions: RouteScope[] = ['all']
+  if (families.anthropic) scopeOptions.push('anthropic')
+  if (families.openai) scopeOptions.push('openai')
+  if (families.gemini) scopeOptions.push('gemini')
+  for (const entry of routes) {
+    const scope = entry.scope ?? 'all'
+    if (!scopeOptions.includes(scope)) scopeOptions.push(scope)
+  }
 
   return (
     <Card data-testid="routing-rules-card" className="shadow-[var(--surface-shadow)]">
@@ -108,9 +133,10 @@ export function RoutingRulesList({
                     entry={entry}
                     index={index}
                     savingRoute={savingRoute}
-                    options={options}
+                    options={routing.targetOptionsForEndpoint(endpoint, entry.scope ?? 'all')}
                     sourceListId={sourceListId}
                     showScope={showScope}
+                    scopeOptions={scopeOptions}
                     onRouteChange={(id, field, value) => routing.handleRouteChange(endpoint, id, field, value)}
                     onScopeChange={(id, scope) => routing.handleRouteScopeChange(endpoint, id, scope)}
                     onRemoveRoute={(id) => routing.handleRemoveRoute(endpoint, id)}

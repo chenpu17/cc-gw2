@@ -10,7 +10,7 @@ Provider 2.0 解决 Provider 管理四类痛点：同一上游多协议端点共
 pub struct ProviderEndpointConfig {
     pub id: String,           // provider 内唯一，UI 行 key
     pub label: Option<String>,
-    pub protocol: String,     // "anthropic" | "openai" | "openai-responses"
+    pub protocol: String,     // "anthropic" | "openai" | "openai-responses" | "gemini"
     pub base_url: String,     // 端点必填 http(s)
 }
 pub struct ProviderKeyConfig {
@@ -72,6 +72,7 @@ fn effective_target(target: RouteTarget, request_protocol: ProviderProtocol) -> 
 
 | id | 协议 | baseUrl | 余额 | 备注 |
 |---|---|---|---|---|
+| openai | openai-responses | `https://api.openai.com/v1` | — | 附带同 Base URL 的 `openai` Chat 端点 |
 | opencode-zen | anthropic | `https://opencode.ai/zen` | — | |
 | volcano-coding | anthropic | `https://ark.cn-beijing.volces.com/api/coding` | — | 火山方舟 Coding Plan |
 | zhipu | anthropic | `https://open.bigmodel.cn/api/anthropic` | — | 智谱 GLM |
@@ -80,13 +81,14 @@ fn effective_target(target: RouteTarget, request_protocol: ProviderProtocol) -> 
 | deepseek | openai | `https://api.deepseek.com/v1` | deepseek | |
 | siliconflow | openai | `https://api.siliconflow.cn/v1` | siliconflow | |
 | openrouter | openai | `https://openrouter.ai/api/v1` | openrouter | |
+| gemini | gemini | `https://generativelanguage.googleapis.com` | — | 原生 Gemini，仅同协议透传 |
 
 ## 6. WebUI 主从布局
 
 `src/web/src/pages/workbench/`：
 
 - **左 rail**（`ProvidersMasterDetail`）：搜索 / 类型筛选 + provider 行（label、类型徽章、`id · N 个模型 · N 个密钥` 摘要）；选中态持久化 localStorage，失效自动清空。
-- **创建对话框**（`CreateProviderDialog`）：模板下拉（8 预设 + 手动类型）+ id/label/baseUrl；创建后自动选中落入右侧面板继续编辑。
+- **创建对话框**（`CreateProviderDialog`）：模板下拉（10 预设 + 手动类型）+ id/label/baseUrl；创建后自动选中落入右侧面板继续编辑。
 - **右详情面板**（`ProviderDetailPanel`）：分区**内联编辑**（基本信息 / 端点表格 / 密钥表格（active 单选、掩码显示）/ 模型 / 高级 / 余额 / 聚合模型特例），脏稿跟踪 + 单一保存按钮 + 放弃。聚合供应商无 baseUrl/密钥区，只有成员链。
 - 旧卡片网格 + 多步向导抽屉已移除；`ProviderDrawerSteps` / `useProviderForm` 保留为 setup 向导与面板共用的表单原语。
 
@@ -102,3 +104,15 @@ key 自动轮换 / 按用量选 key、余额定时轮询与余额告警、端点
 - `replace_config()` 是所有全量配置写入的唯一漏斗；写前调用 `GatewayConfig::merge_redacted_secrets(current)`：省略 / 空串 / 哨兵保留已存值，真实新值覆盖，`clearApiKey: true` 显式删除基础 key，命名密钥按 `id` 匹配（删行即删 key）。新 Provider 或无存储对应项的哨兵不会写回。
 - 连通性测试与模型探测的草稿也走同一 `resolve_incoming_secrets`，因此浏览器只需回传脱敏草稿即可测试。
 - Web 表单：已配置的密钥输入框留空并显示「已配置，留空保留」；输入新值才覆盖；基础 key 提供显式「清除密钥」动作（保存后生效）。命名密钥行删除即删除。
+
+## 9. Gemini 原生协议 Provider（issue #19）
+
+`type: "gemini"` 把 Provider 声明为 Google Generative Language API 上游（Native Gemini），与 Anthropic / OpenAI 协议并列，但只作为**原生透传**目标：
+
+- **协议标记**：`provider_prefers_gemini_protocol()` 只认 `provider_type == "gemini"`。也可以在任意 Provider 的 `endpoints[]` 里增加 `protocol: "gemini"` 的面；请求作用域的 `effective_for_protocol(Gemini)` 会把该面的 `base_url` / `provider_type` 写回，与 Provider 2.0 其他端点选择机制一致。`serves_protocol_natively(Gemini)` 是路由候选过滤依据。
+- **Base URL 与路径**：主端点默认 `https://generativelanguage.googleapis.com`。网关按 `baseUrl + /v1beta` 解析 API root，再拼 `/models/{model}:{action}`；`baseUrl` 已以 `/v1beta` 结尾时不会重复追加，`useAbsoluteUrl: true` 时按原样使用（仍需由该 URL 承担 `/models/...` 后缀）。
+- **认证**：默认认证头是 `x-goog-api-key`（`auth_mode` 缺省或 `apiKey`）。`authToken` / `xAuthToken` 会分别改成 `authorization: Bearer` / `x-auth-token`，非必要不建议改动。网关始终用 Provider 凭据覆盖客户端同名头；客户端的 `?key=` 查询参数会在转发前剥离。
+- **模型**：`models[]` 是 Provider 的模型清单，模型 ID 使用上游名称；拼装上游 URL 时会去掉可选的 `models/` 前缀。`GET /v1beta/models` 的列表来自端点路由面（`modelRoutes` + 默认目标），不是 Provider 全量清单。
+- **仅透传**：Gemini Provider 不参与跨协议转换，请求体不会被注入 `model` / `stream` 字段（动作来自 URL 的 `:action`），响应与 SSE 原样返回；`streamGenerateContent` 强制上游使用 `alt=sse`（客户端传入的 `alt` 会被替换）。
+- **路由面**：内置 `/v1beta` 使用 `endpointRouting.gemini`（旧配置升级时自动补空条目）；协议为 `gemini` 的自定义端点使用自己的 `routing`。两处的显式 `providerId:modelId` 目标都必须是原生 Gemini Provider，保存期即校验；聚合 Provider 作为 Gemini 路由目标时运行期返回 `400`。路由模拟器可传 `endpoint: "gemini"`（内置）或 `protocol: "gemini"`（自定义端点）。
+- **不在范围**：Gemini Provider 只能承担 Gemini 流量，作为聚合 Provider 的非 Gemini 成员会因协议不一致在运行期返回 `400`；Interactions API、Google OAuth、Vertex AI ADC、Live / WebSocket、Files / Cache 管理接口也不支持。接口细节见 `docs/api-compatibility.md` 第 8 节。

@@ -22,7 +22,7 @@ export interface ModelCatalogRow {
   stats: ModelUsageMetric | null
 }
 
-export type ModelProtocolFilter = 'all' | 'anthropic' | 'openai'
+export type ModelProtocolFilter = 'all' | 'anthropic' | 'openai' | 'gemini'
 export type ModelStatusFilter = 'all' | 'traffic' | 'failed'
 
 export interface ModelFilters {

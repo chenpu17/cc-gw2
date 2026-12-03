@@ -440,6 +440,24 @@ fn extract_provider_test_sample(protocol: ProviderProtocol, payload: &Value) -> 
                     .join("\n")
             }),
         ProviderProtocol::OpenAiResponses => extract_openai_responses_sample(payload),
+        ProviderProtocol::Gemini => payload
+            .get("candidates")
+            .and_then(Value::as_array)
+            .and_then(|candidates| candidates.first())
+            .map(|candidate| {
+                candidate
+                    .get("content")
+                    .and_then(|content| content.get("parts"))
+                    .and_then(Value::as_array)
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .filter_map(|part| part.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default()
+            }),
         ProviderProtocol::OpenAiChatCompletions => payload
             .get("choices")
             .and_then(Value::as_array)
@@ -821,6 +839,14 @@ fn build_router(state: AppState) -> Router {
         .route("/openai/v1/responses", post(proxy_routes::openai_responses))
         .route("/openai/responses", post(proxy_routes::openai_responses))
         .route("/v1/responses", post(proxy_routes::openai_responses))
+        .route(
+            "/v1beta/{*path}",
+            get(proxy_routes::gemini_dispatch).post(proxy_routes::gemini_dispatch),
+        )
+        .route(
+            "/gemini/v1beta/{*path}",
+            get(proxy_routes::gemini_dispatch).post(proxy_routes::gemini_dispatch),
+        )
         .route("/ui", get(ui_routes::ui_redirect))
         .route("/ui/", get(ui_routes::ui_index))
         .route("/favicon.ico", get(ui_routes::favicon))
@@ -940,6 +966,18 @@ where
     // blank/sentinel values with the stored config before validating/saving.
     // Mutations derived from `current` are unaffected.
     next.merge_redacted_secrets(&current);
+    // Built-in endpoints always exist. A full-config write that omits the
+    // Gemini slot keeps the stored routing (draft editors only send what they
+    // own); a from-scratch config gets a freshly materialized slot.
+    if !next.endpoint_routing.contains_key("gemini") {
+        match current.endpoint_routing.get("gemini") {
+            Some(existing) => {
+                next.endpoint_routing
+                    .insert("gemini".to_string(), existing.clone());
+            }
+            None => next.ensure_builtin_endpoint_routing(),
+        }
+    }
     next.validate_for_save().map_err(ConfigWriteError::Other)?;
     save_config(&state.paths, &next).map_err(ConfigWriteError::Other)?;
 
@@ -1279,7 +1317,7 @@ fn normalize_path(path: &str) -> String {
 fn validate_endpoint_protocol(protocol: &str) -> bool {
     matches!(
         protocol,
-        "anthropic" | "openai-chat" | "openai-responses" | "openai-auto"
+        "anthropic" | "openai-chat" | "openai-responses" | "openai-auto" | "gemini"
     )
 }
 
@@ -1297,7 +1335,7 @@ fn custom_endpoint_effective_paths(endpoint: &CustomEndpointConfig) -> Vec<Endpo
 }
 
 fn parse_preset_endpoint(config: &GatewayConfig, endpoint: &str) -> Option<String> {
-    if endpoint == "anthropic" || endpoint == "openai" {
+    if matches!(endpoint, "anthropic" | "openai" | "gemini") {
         return Some(endpoint.to_string());
     }
     config
@@ -1314,6 +1352,9 @@ enum CustomRouteMatch {
     OpenAiModels(String, ProviderProtocol),
     OpenAiChat(String),
     OpenAiResponses(String),
+    /// Gemini native ingress path remainder after the custom base path and
+    /// its `/v1beta` version segment (e.g. `models/gemini-2.5-pro:generateContent`).
+    GeminiIngress(String, String),
 }
 
 fn match_custom_route(config: &GatewayConfig, path: &str) -> Option<CustomRouteMatch> {
@@ -1370,6 +1411,20 @@ fn match_custom_route(config: &GatewayConfig, path: &str) -> Option<CustomRouteM
                     }
                     if path == format!("{base}/v1/responses") {
                         return Some(CustomRouteMatch::OpenAiResponses(endpoint.id.clone()));
+                    }
+                }
+                "gemini" => {
+                    // The dispatcher expects the remainder after `/v1beta/`
+                    // (e.g. `models/gemini-2.5-pro:generateContent`), so the
+                    // version segment is stripped here alongside the base path.
+                    let prefix = format!("{base}/v1beta/");
+                    if let Some(rest) = path.strip_prefix(&prefix)
+                        && (rest == "models" || rest.starts_with("models/"))
+                    {
+                        return Some(CustomRouteMatch::GeminiIngress(
+                            endpoint.id.clone(),
+                            rest.to_string(),
+                        ));
                     }
                 }
                 _ => {}
@@ -1470,8 +1525,14 @@ async fn dynamic_fallback(
                 query,
                 gateway_endpoint,
                 protocol,
+                None,
+                None,
             )
             .await
+        }
+        (Method::GET | Method::POST, CustomRouteMatch::GeminiIngress(endpoint_id, rest)) => {
+            proxy_routes::dispatch_gemini_ingress(state, connect_info, endpoint_id, rest, request)
+                .await
         }
         _ => (StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response(),
     }
@@ -1573,7 +1634,9 @@ fn extract_api_key_from_headers(headers: &HeaderMap) -> Option<String> {
             value
         }
     });
-    authorization.or_else(|| header_value(headers, "x-api-key"))
+    authorization
+        .or_else(|| header_value(headers, "x-api-key"))
+        .or_else(|| header_value(headers, "x-goog-api-key"))
 }
 
 fn auth_error_response(error: ApiKeyError) -> Response {
@@ -1798,6 +1861,7 @@ fn infer_client_kind(
         ProviderProtocol::OpenAiChatCompletions | ProviderProtocol::OpenAiResponses => {
             "openai-compatible".to_string()
         }
+        ProviderProtocol::Gemini => "gemini-compatible".to_string(),
     }
 }
 

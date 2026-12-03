@@ -35,15 +35,17 @@ export function RoutingWorkspace({
   onEditEndpoint: (endpoint: CustomEndpoint) => void
   onDeleteEndpoint: (endpoint: CustomEndpoint) => void
 }) {
-  useTranslation()
+  const { t } = useTranslation()
   const endpoint = selectedEndpointId ?? routing.endpointTabs[0]?.key ?? 'anthropic'
   const tabInfo = routing.endpointTabs.find((tab) => tab.key === endpoint)
+  const isGeminiSurface = tabInfo?.protocols?.includes('gemini') ?? false
   const hasUnsavedChanges =
     Boolean(routing.isDirtyByEndpoint[endpoint]) || Boolean(routing.isDefaultsDirtyByEndpoint[endpoint])
 
   const endpointPath = (() => {
     if (endpoint === 'anthropic') return '/anthropic'
     if (endpoint === 'openai') return '/openai'
+    if (endpoint === 'gemini') return '/v1beta'
     const custom = customEndpoints.find((item) => item.id === endpoint)
     if (custom?.paths?.length) return custom.paths[0].path
     if (custom?.path) return custom.path
@@ -53,6 +55,15 @@ export function RoutingWorkspace({
   return (
     <div data-testid="routing-workspace" className="flex flex-col gap-3.5">
       <RoutingTopology routing={routing} endpoint={endpoint} endpointPath={endpointPath} config={config} />
+      {isGeminiSurface ? (
+        <p
+          data-testid="gemini-routing-notice"
+          role="note"
+          className="border border-border bg-secondary/50 px-3 py-2 text-xs leading-relaxed text-muted-foreground"
+        >
+          {t('workbench.routing.geminiNotice')}
+        </p>
+      ) : null}
       <div className="grid items-start gap-3.5 lg:grid-cols-[210px_minmax(0,2fr)_minmax(0,1fr)]">
         <RoutingEndpointRail
           tabs={routing.endpointTabs}

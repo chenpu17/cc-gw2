@@ -20,12 +20,24 @@ pub struct ModelEntry {
 }
 
 pub fn build_models_response(config: &GatewayConfig, endpoint_id: &str) -> Vec<ModelEntry> {
-    let endpoint = match endpoint_id {
-        "anthropic" => GatewayEndpoint::Anthropic,
-        "openai" => GatewayEndpoint::OpenAi,
-        id => GatewayEndpoint::Custom(id),
+    let (endpoint, protocol) = match endpoint_id {
+        "anthropic" => (
+            GatewayEndpoint::Anthropic,
+            ProviderProtocol::OpenAiChatCompletions,
+        ),
+        "openai" => (
+            GatewayEndpoint::OpenAi,
+            ProviderProtocol::OpenAiChatCompletions,
+        ),
+        // Gemini's listing is served from its own protocol-family map, so use
+        // the native protocol rather than the OpenAI-chat surface.
+        "gemini" => (GatewayEndpoint::Gemini, ProviderProtocol::Gemini),
+        id => (
+            GatewayEndpoint::Custom(id),
+            ProviderProtocol::OpenAiChatCompletions,
+        ),
     };
-    build_models_response_for_endpoint(config, endpoint, ProviderProtocol::OpenAiChatCompletions)
+    build_models_response_for_endpoint(config, endpoint, protocol)
 }
 
 pub fn build_models_response_for_endpoint(
@@ -68,8 +80,13 @@ pub fn build_models_response_for_endpoint(
             // Resolve through the same lookup routing uses so the listing
             // reflects what the endpoint would actually forward to. Wildcard
             // targets (`provider:*`) have no concrete model without a
-            // requested-model context and resolve to None here.
-            if let Some(target) = resolve_by_identifier(default, &config.providers, None, None) {
+            // requested-model context and resolve to None here. Gemini has no
+            // conversion path, so its listing only resolves native providers.
+            let protocol_pref =
+                (protocol == ProviderProtocol::Gemini).then_some(ProviderProtocol::Gemini);
+            if let Some(target) =
+                resolve_by_identifier(default, &config.providers, None, protocol_pref)
+            {
                 models
                     .entry(target.model_id.clone())
                     .or_default()
@@ -138,6 +155,30 @@ mod tests {
 
         // The anthropic endpoint shares none of the openai routing.
         assert!(build_models_response(&config, "anthropic").is_empty());
+    }
+
+    #[test]
+    fn gemini_listing_uses_its_protocol_family_map() {
+        let mut config = GatewayConfig::default();
+        let mut gemini_provider = provider("g", "gemini-2.5-pro");
+        gemini_provider.provider_type = Some("gemini".to_string());
+        config.providers = vec![gemini_provider];
+        let gemini = config.endpoint_routing.get_mut("gemini").unwrap();
+        gemini
+            .model_routes
+            .insert("shared".to_string(), "g:gemini-2.5-pro".to_string());
+        gemini
+            .model_routes_by_protocol
+            .gemini
+            .insert("native".to_string(), "g:gemini-2.5-pro".to_string());
+        // A route scoped to another family is not part of the Gemini surface.
+        gemini
+            .model_routes_by_protocol
+            .openai
+            .insert("openai-only".to_string(), "g:gemini-2.5-pro".to_string());
+
+        let entries = build_models_response(&config, "gemini");
+        assert_eq!(entry_ids(&entries), vec!["native", "shared"]);
     }
 
     #[test]

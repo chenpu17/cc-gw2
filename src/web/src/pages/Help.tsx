@@ -38,6 +38,11 @@ export default function HelpPage(): JSX.Element {
         items: t('help.sections.codexConfig.items', { returnObjects: true }) as string[]
       },
       {
+        id: 'gemini',
+        title: t('help.sections.geminiNative.title'),
+        items: t('help.sections.geminiNative.items', { returnObjects: true }) as string[]
+      },
+      {
         id: 'usage',
         title: t('help.sections.usage.title'),
         items: t('help.sections.usage.items', { returnObjects: true }) as string[]
@@ -50,11 +55,18 @@ export default function HelpPage(): JSX.Element {
     ]
   }, [t])
 
+  const sectionById = useMemo(
+    () => new Map(sections.map((entry) => [entry.id, entry])),
+    [sections]
+  )
+  const section = (id: string): HelpSection =>
+    sectionById.get(id) ?? { id, title: '', items: [] }
+
   const faqItems = t('help.faq.items', { returnObjects: true }) as Array<{ q: string; a: string }>
 
   const tocEntries = useMemo(
     () => [
-      ...sections.map((section) => ({ id: section.id, title: section.title })),
+      ...sections.map((entry) => ({ id: entry.id, title: entry.title })),
       { id: 'faq', title: t('help.faq.title') }
     ],
     [sections, t]
@@ -99,43 +111,50 @@ export default function HelpPage(): JSX.Element {
         <div className="min-w-0 space-y-5">
           {/* Console Tour */}
           <div id="help-tour">
-            <PageSection title={sections[0].title}>
-              <StepList items={sections[0].items} compact />
+            <PageSection title={section('tour').title}>
+              <StepList items={section('tour').items} compact />
             </PageSection>
           </div>
 
           {/* Initial Setup */}
           <div id="help-configuration">
-            <PageSection title={sections[1].title}>
-              <StepList items={sections[1].items} />
+            <PageSection title={section('configuration').title}>
+              <StepList items={section('configuration').items} />
             </PageSection>
           </div>
 
           {/* Client config: Claude + Codex side-by-side */}
           <div className="grid gap-5 lg:grid-cols-2">
             <div id="help-claude">
-              <PageSection title={sections[2].title} description={t('help.meta.claudeWorkflow')}>
-                <StepList items={sections[2].items} />
+              <PageSection title={section('claude').title} description={t('help.meta.claudeWorkflow')}>
+                <StepList items={section('claude').items} />
               </PageSection>
             </div>
             <div id="help-codex">
-              <PageSection title={sections[3].title} description={t('help.meta.codexWorkflow')}>
-                <StepList items={sections[3].items} />
+              <PageSection title={section('codex').title} description={t('help.meta.codexWorkflow')}>
+                <StepList items={section('codex').items} />
               </PageSection>
             </div>
           </div>
 
+          {/* Native Gemini passthrough */}
+          <div id="help-gemini">
+            <PageSection title={section('gemini').title}>
+              <StepList items={section('gemini').items} />
+            </PageSection>
+          </div>
+
           {/* Daily Usage */}
           <div id="help-usage">
-            <PageSection title={sections[4].title}>
-              <StepList items={sections[4].items} />
+            <PageSection title={section('usage').title}>
+              <StepList items={section('usage').items} />
             </PageSection>
           </div>
 
           {/* Tips */}
           <div id="help-tips">
-            <PageSection title={sections[5].title}>
-              <StepList items={sections[5].items} />
+            <PageSection title={section('tips').title}>
+              <StepList items={section('tips').items} />
             </PageSection>
           </div>
 

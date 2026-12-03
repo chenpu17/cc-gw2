@@ -91,6 +91,8 @@ export default {
     scopeAll: '全部协议',
     scopeAnthropic: 'Anthropic',
     scopeOpenai: 'OpenAI',
+    scopeGemini: 'Gemini',
+    geminiNotice: 'Gemini 端点仅支持原生透传：路由目标必须是原生 Gemini Provider，不支持跨协议转换，也不能使用聚合 Provider。',
     dragHandle: '拖动排序',
     sourceLabel: '客户端请求的模型',
     targetLabel: '转发到（provider:model）',

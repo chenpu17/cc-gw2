@@ -179,6 +179,17 @@ static PRESETS: &[ProviderPreset] = &[
         no_model_probe: false,
         default_models: &[],
     },
+    ProviderPreset {
+        id: "gemini",
+        label: "Google Gemini",
+        description: "Google Gemini 原生协议（generateContent / streamGenerateContent），仅同协议透传，不做跨协议转换",
+        provider_type: "gemini",
+        base_url: "https://generativelanguage.googleapis.com",
+        endpoints: &[],
+        balance_adapter: None,
+        no_model_probe: false,
+        default_models: &[],
+    },
 ];
 
 #[cfg(test)]
@@ -188,14 +199,14 @@ mod tests {
     #[test]
     fn preset_catalog_is_well_formed() {
         let presets = provider_presets();
-        assert_eq!(presets.len(), 9, "catalog size pinned");
+        assert_eq!(presets.len(), 10, "catalog size pinned");
         for preset in &presets {
             assert!(!preset.id.is_empty() && !preset.label.is_empty());
             assert!(preset.base_url.starts_with("https://"));
             assert!(
                 matches!(
                     preset.provider_type,
-                    "anthropic" | "openai" | "openai-responses"
+                    "anthropic" | "openai" | "openai-responses" | "gemini"
                 ),
                 "{} has unexpected type {}",
                 preset.id,

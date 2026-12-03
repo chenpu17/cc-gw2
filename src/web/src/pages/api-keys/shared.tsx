@@ -20,7 +20,8 @@ export const RANGE_OPTIONS = [
 export function useAvailableEndpoints(): EndpointOption[] {
   const builtIn: EndpointOption[] = [
     { id: 'anthropic', label: 'Anthropic' },
-    { id: 'openai', label: 'OpenAI' }
+    { id: 'openai', label: 'OpenAI' },
+    { id: 'gemini', label: 'Gemini' }
   ]
 
   const customEndpointsQuery = useApiQuery<CustomEndpointsResponse, ApiError>(

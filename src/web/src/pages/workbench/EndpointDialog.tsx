@@ -24,7 +24,7 @@ import { Switch } from '@/components/ui/switch'
 import { queryKeys } from '@/services/queryKeys'
 import type { CustomEndpoint, EndpointPathConfig, EndpointProtocol } from '@/types/endpoints'
 
-type OpenAiMode = Exclude<EndpointProtocol, 'anthropic'>
+type OpenAiMode = Exclude<EndpointProtocol, 'anthropic' | 'gemini'>
 
 /** OpenAI families. `openai-auto` registers chat + responses + models. */
 const OPENAI_MODES: OpenAiMode[] = ['openai-auto', 'openai-chat', 'openai-responses']
@@ -40,6 +40,7 @@ interface PathRow {
   anthropic: boolean
   openai: boolean
   openaiMode: OpenAiMode
+  gemini: boolean
 }
 
 let pathRowSequence = 0
@@ -52,6 +53,7 @@ function createPathRow(overrides: Partial<Omit<PathRow, 'key'>> = {}): PathRow {
     anthropic: false,
     openai: true,
     openaiMode: 'openai-auto',
+    gemini: false,
     ...overrides
   }
 }
@@ -83,7 +85,9 @@ function endpointToRows(endpoint?: CustomEndpoint): PathRow[] {
   }
 
   return [...grouped.entries()].map(([path, protocols]) => {
-    const openaiProtocols = protocols.filter((protocol): protocol is OpenAiMode => protocol !== 'anthropic')
+    const openaiProtocols = protocols.filter(
+      (protocol): protocol is OpenAiMode => protocol !== 'anthropic' && protocol !== 'gemini'
+    )
     const openaiMode: OpenAiMode =
       openaiProtocols.includes('openai-auto') || openaiProtocols.length > 1
         ? 'openai-auto'
@@ -92,7 +96,8 @@ function endpointToRows(endpoint?: CustomEndpoint): PathRow[] {
       path,
       anthropic: protocols.includes('anthropic'),
       openai: openaiProtocols.length > 0,
-      openaiMode
+      openaiMode,
+      gemini: protocols.includes('gemini')
     })
   })
 }
@@ -104,6 +109,7 @@ function rowsToPaths(rows: PathRow[]): EndpointPathConfig[] {
     const path = row.path.trim()
     if (row.anthropic) paths.push({ path, protocol: 'anthropic' })
     if (row.openai) paths.push({ path, protocol: row.openaiMode })
+    if (row.gemini) paths.push({ path, protocol: 'gemini' })
   }
   return paths
 }
@@ -122,6 +128,12 @@ function rowResolvedPaths(row: PathRow): string[] {
     if (row.openaiMode !== 'openai-responses') resolved.push(`${base}/v1/chat/completions`)
     if (row.openaiMode !== 'openai-chat') resolved.push(`${base}/v1/responses`)
     resolved.push(`${base}/v1/models`)
+  }
+  if (row.gemini) {
+    resolved.push(`${base}/v1beta/models`)
+    resolved.push(`${base}/v1beta/models/{model}:generateContent`)
+    resolved.push(`${base}/v1beta/models/{model}:streamGenerateContent`)
+    resolved.push(`${base}/v1beta/models/{model}:countTokens`)
   }
   return resolved
 }
@@ -232,7 +244,7 @@ export function EndpointDialog({
     }
 
     for (const pathItem of formData.paths) {
-      if (!pathItem.path.trim() || (!pathItem.anthropic && !pathItem.openai)) {
+      if (!pathItem.path.trim() || (!pathItem.anthropic && !pathItem.openai && !pathItem.gemini)) {
         return
       }
     }
@@ -263,7 +275,7 @@ export function EndpointDialog({
   }
 
   const hasProtocolError = formData.paths.some(
-    (pathItem) => pathItem.path.trim() && !pathItem.anthropic && !pathItem.openai
+    (pathItem) => pathItem.path.trim() && !pathItem.anthropic && !pathItem.openai && !pathItem.gemini
   )
   const isSubmitting = createMutation.isPending || updateMutation.isPending
   const validationError =
@@ -368,6 +380,15 @@ export function EndpointDialog({
                               onClick={() => updateRow(index, { openai: !pathItem.openai })}
                             >
                               {t('modelManagement.protocolOpenAI')}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant={pathItem.gemini ? 'default' : 'outline'}
+                              aria-pressed={pathItem.gemini}
+                              onClick={() => updateRow(index, { gemini: !pathItem.gemini })}
+                            >
+                              {t('modelManagement.protocolGemini')}
                             </Button>
                             {pathItem.openai ? (
                               <Select

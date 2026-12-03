@@ -18,6 +18,8 @@ export default {
     anthropicDesc: '管理 /anthropic 端点的模型映射和默认配置。',
     openai: 'OpenAI 路由',
     openaiDesc: '管理 /openai 端点的模型映射和默认配置。',
+    gemini: 'Gemini 路由',
+    geminiDesc: '管理 /v1beta 原生 Gemini 端点的模型映射；仅支持同协议透传。',
     customEndpoint: '自定义端点'
   },
   addEndpoint: '添加端点',
@@ -52,6 +54,7 @@ export default {
   removePath: '删除路径',
   protocolAnthropic: 'Anthropic',
   protocolOpenAI: 'OpenAI',
+  protocolGemini: 'Gemini',
   openAiMode: 'OpenAI 模式',
   openAiModeAuto: 'Chat + Responses',
   protocolOpenAIChat: '仅 Chat Completions',
