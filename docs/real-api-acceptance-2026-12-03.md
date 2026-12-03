@@ -9,7 +9,7 @@
 - Claude Code：2.1.321
 - OS / 架构：macOS darwin arm64
 - 目标模型：`gpt-6.2-sol`
-- Provider：第三方 Responses 中转（转发官方 GPT-6.2；host 不入库）
+- Provider：cc-gw2 OpenAI 原生透传中转（转发官方 GPT-6.2，请求接近原样；host 不入库）
 - effective reasoning effort：上游默认（响应显示 `medium`）
 - streaming：L1 首轮 stream，次轮 non-stream；Claude Code 全部 stream
 - 预算上限：L1 $0.05、缓存探针 $0.2、Claude Code $0.15
@@ -51,7 +51,7 @@
 | `input` 首项 `developer` message | 12020 | 12017（30m） | 第二次 12017 |
 | 顶层 `instructions` | 5020 | 0 | 0 |
 
-这组 A/B 支持 #10 Phase A 的判断：GPT-6.2 下顶层 instructions 不进入可缓存前缀；第三方中转需显式 `CC_GW_RESPONSES_DEVELOPER_INSTRUCTIONS_FORCE=1` 才能验证新策略。
+这组 A/B 支持 #10 Phase A 的判断：GPT-6.2 下顶层 instructions 不进入可缓存前缀。中转是 cc-gw2 的 OpenAI 原生透传模式，请求基本原样到达官方上游，因此该结果可视为官方缓存行为的有效证据；但本网关仍按“第三方基址”默认保持 instructions，需显式 `CC_GW_RESPONSES_DEVELOPER_INSTRUCTIONS_FORCE=1` 才能验证/启用新策略。
 
 ## Claude Code E2E 结果
 
@@ -73,7 +73,7 @@
 
 ## 未验证 / 风险
 
-- 未直连官方 `api.openai.com`；本轮中转自身也是网关，不能替代官方端点验收。
+- 未直连官方 `api.openai.com`；中转为 cc-gw2 OpenAI 透传，请求接近原样，但仍多一跳，官方端点复测仍需执行。
 - 未跑 128K/256K、`/compact`、Subagent、失败重试专项。
 - reasoning tokens 本轮为 0；未构造长推理任务验证非零路径。
 - 费用为估算；未与官方账单/额度对账。
