@@ -1456,7 +1456,16 @@ async fn billing_overrides_flow_into_logs_and_stats() {
                 "usage": {
                     "prompt_tokens": 1_000_000,
                     "completion_tokens": 500_000,
-                    "total_tokens": 1_500_000
+                    "total_tokens": 1_500_000,
+                    "prompt_tokens_details": {
+                        "cached_tokens": 200_000,
+                        "cache_write_tokens": 300_000,
+                        "cache_write_tokens_details": {
+                            "ttl_30m_tokens": 200_000,
+                            "ttl_12h_tokens": 100_000
+                        }
+                    },
+                    "completion_tokens_details": { "reasoning_tokens": 100_000 }
                 }
             }))
         }),
@@ -1485,8 +1494,10 @@ async fn billing_overrides_flow_into_logs_and_stats() {
             currency: "CNY".to_string(),
             input: 1.0,
             output: 2.0,
-            cache_read: 0.0,
-            cache_creation: 0.0,
+            cache_read: 0.5,
+            cache_creation: 0.75,
+            cache_write_30m: Some(1.5),
+            cache_write_12h: Some(3.0),
             label: Some("集成测试价".to_string()),
         },
     );
@@ -1521,9 +1532,18 @@ async fn billing_overrides_flow_into_logs_and_stats() {
         .as_array()
         .and_then(|items| items.first())
         .expect("log item");
-    assert_eq!(item["cost"].as_f64(), Some(2.0));
-    assert_eq!(item["cost_breakdown"]["input"].as_f64(), Some(1.0));
+    // 可计费输入 = 1M − 200k read − 300k write = 500k；TTL 分档是写总量的
+    // 拆分，不得再按 legacy 写价重复计价。
+    assert_eq!(item["cache_write_30m_tokens"].as_i64(), Some(200_000));
+    assert_eq!(item["cache_write_12h_tokens"].as_i64(), Some(100_000));
+    assert_eq!(item["reasoning_tokens"].as_i64(), Some(100_000));
+    assert_eq!(item["cost"].as_f64(), Some(2.2));
+    assert_eq!(item["cost_breakdown"]["input"].as_f64(), Some(0.5));
     assert_eq!(item["cost_breakdown"]["output"].as_f64(), Some(1.0));
+    assert_eq!(item["cost_breakdown"]["cacheRead"].as_f64(), Some(0.1));
+    assert_eq!(item["cost_breakdown"]["cacheCreation"].as_f64(), Some(0.0));
+    assert_eq!(item["cost_breakdown"]["cacheWrite30m"].as_f64(), Some(0.3));
+    assert_eq!(item["cost_breakdown"]["cacheWrite12h"].as_f64(), Some(0.3));
     let log_id = item["id"].as_i64().expect("log id");
 
     let detail: Value = client
@@ -1534,7 +1554,7 @@ async fn billing_overrides_flow_into_logs_and_stats() {
         .json()
         .await
         .expect("decode log detail");
-    assert_eq!(detail["cost"].as_f64(), Some(2.0));
+    assert_eq!(detail["cost"].as_f64(), Some(2.2));
     assert_eq!(detail["cost_currency"], "CNY");
 
     let overview: Value = client
@@ -1546,7 +1566,19 @@ async fn billing_overrides_flow_into_logs_and_stats() {
         .await
         .expect("decode overview");
     assert_eq!(overview["costCurrency"], "CNY");
-    assert_eq!(overview["totals"]["cost"].as_f64(), Some(2.0));
+    assert_eq!(overview["totals"]["cost"].as_f64(), Some(2.2));
+    assert_eq!(
+        overview["totals"]["cacheWrite30mTokens"].as_i64(),
+        Some(200_000)
+    );
+    assert_eq!(
+        overview["totals"]["cacheWrite12hTokens"].as_i64(),
+        Some(100_000)
+    );
+    assert_eq!(
+        overview["totals"]["reasoningTokens"].as_i64(),
+        Some(100_000)
+    );
     assert_eq!(overview["totals"]["unpricedRequests"].as_i64(), Some(0));
 
     let providers: Value = client
@@ -1558,7 +1590,7 @@ async fn billing_overrides_flow_into_logs_and_stats() {
         .await
         .expect("decode provider stats");
     assert_eq!(providers[0]["key"], "mock-openai");
-    assert_eq!(providers[0]["cost"].as_f64(), Some(2.0));
+    assert_eq!(providers[0]["cost"].as_f64(), Some(2.2));
     assert_eq!(providers[0]["unpricedRequests"].as_i64(), Some(0));
 
     let models: Value = client
@@ -1570,7 +1602,7 @@ async fn billing_overrides_flow_into_logs_and_stats() {
         .await
         .expect("decode model stats");
     assert_eq!(models[0]["model"], "gpt-test");
-    assert_eq!(models[0]["cost"].as_f64(), Some(2.0));
+    assert_eq!(models[0]["cost"].as_f64(), Some(2.2));
     for key in [
         "okRequests",
         "rateLimitedRequests",

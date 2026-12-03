@@ -2422,6 +2422,13 @@ pub(super) async fn proxy_standard_request(
                     cached_tokens: usage.as_ref().map(|stats| stats.cached_tokens),
                     cache_read_tokens: usage.as_ref().map(|stats| stats.cache_read_tokens),
                     cache_creation_tokens: usage.as_ref().map(|stats| stats.cache_creation_tokens),
+                    cache_write_30m_tokens: usage
+                        .as_ref()
+                        .and_then(|stats| stats.cache_write_30m_tokens),
+                    cache_write_12h_tokens: usage
+                        .as_ref()
+                        .and_then(|stats| stats.cache_write_12h_tokens),
+                    reasoning_tokens: usage.as_ref().and_then(|stats| stats.reasoning_tokens),
                     ttft_ms,
                     tpot_ms: compute_tpot_ms(
                         latency_ms,
@@ -2521,6 +2528,13 @@ pub(super) async fn proxy_standard_request(
                     cached_tokens: usage.as_ref().map(|stats| stats.cached_tokens),
                     cache_read_tokens: usage.as_ref().map(|stats| stats.cache_read_tokens),
                     cache_creation_tokens: usage.as_ref().map(|stats| stats.cache_creation_tokens),
+                    cache_write_30m_tokens: usage
+                        .as_ref()
+                        .and_then(|stats| stats.cache_write_30m_tokens),
+                    cache_write_12h_tokens: usage
+                        .as_ref()
+                        .and_then(|stats| stats.cache_write_12h_tokens),
+                    reasoning_tokens: usage.as_ref().and_then(|stats| stats.reasoning_tokens),
                     provider: Some(candidate.provider_id.clone()),
                     model: Some(candidate.model_id.clone()),
                     ..RequestLogUpdate::default()
@@ -2579,6 +2593,13 @@ pub(super) async fn proxy_standard_request(
                     cached_tokens: usage.as_ref().map(|stats| stats.cached_tokens),
                     cache_read_tokens: usage.as_ref().map(|stats| stats.cache_read_tokens),
                     cache_creation_tokens: usage.as_ref().map(|stats| stats.cache_creation_tokens),
+                    cache_write_30m_tokens: usage
+                        .as_ref()
+                        .and_then(|stats| stats.cache_write_30m_tokens),
+                    cache_write_12h_tokens: usage
+                        .as_ref()
+                        .and_then(|stats| stats.cache_write_12h_tokens),
+                    reasoning_tokens: usage.as_ref().and_then(|stats| stats.reasoning_tokens),
                     provider: Some(candidate.provider_id.clone()),
                     model: Some(candidate.model_id.clone()),
                     ..RequestLogUpdate::default()
@@ -4128,6 +4149,13 @@ fn finalize_stream_logging(
         cached_tokens: usage.as_ref().map(|stats| stats.cached_tokens),
         cache_read_tokens: usage.as_ref().map(|stats| stats.cache_read_tokens),
         cache_creation_tokens: usage.as_ref().map(|stats| stats.cache_creation_tokens),
+        cache_write_30m_tokens: usage
+            .as_ref()
+            .and_then(|stats| stats.cache_write_30m_tokens),
+        cache_write_12h_tokens: usage
+            .as_ref()
+            .and_then(|stats| stats.cache_write_12h_tokens),
+        reasoning_tokens: usage.as_ref().and_then(|stats| stats.reasoning_tokens),
         ttft_ms,
         tpot_ms: compute_tpot_ms(
             latency_ms,

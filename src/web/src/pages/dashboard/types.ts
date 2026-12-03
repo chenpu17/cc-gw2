@@ -20,6 +20,9 @@ export type OverviewStatsSection = {
   cachedTokens: number
   cacheReadTokens: number
   cacheCreationTokens: number
+  cacheWrite30mTokens?: number
+  cacheWrite12hTokens?: number
+  reasoningTokens?: number
   avgLatencyMs: number
   errorCount: number
 } & OverviewCostFields
@@ -32,6 +35,9 @@ export interface DailyMetric {
   cachedTokens: number
   cacheReadTokens: number
   cacheCreationTokens: number
+  cacheWrite30mTokens?: number
+  cacheWrite12hTokens?: number
+  reasoningTokens?: number
   avgLatencyMs: number
   /** Sum of priced requests' cost (display currency); null = nothing priced (v0.16). */
   cost: number | null

@@ -13,6 +13,12 @@ struct UsageState {
     cached_tokens: i64,
     cache_read_tokens: i64,
     cache_creation_tokens: i64,
+    /// New OpenAI cache-write TTL split. `None` means the upstream did not
+    /// report the detail, which is different from a reported zero.
+    cache_write_30m_tokens: Option<i64>,
+    cache_write_12h_tokens: Option<i64>,
+    /// Reasoning subset of `output_tokens` (already billed as output).
+    reasoning_tokens: Option<i64>,
     anthropic_input_tokens: i64,
     /// Whether any usage object carrying at least one known token field was
     /// seen. Distinguishes "upstream reported zero tokens" from "upstream
@@ -27,6 +33,9 @@ struct NormalizedUsage {
     output_tokens: i64,
     cache_read_tokens: i64,
     cache_creation_tokens: i64,
+    cache_write_30m_tokens: Option<i64>,
+    cache_write_12h_tokens: Option<i64>,
+    reasoning_tokens: Option<i64>,
 }
 
 fn resolve_usage_payload(payload: &Value) -> &Value {
@@ -64,11 +73,40 @@ fn normalize_usage(usage: &Value) -> NormalizedUsage {
         })
         .and_then(Value::as_i64)
         .unwrap_or(0);
+    let input_details = usage
+        .get("input_tokens_details")
+        .or_else(|| usage.get("prompt_tokens_details"));
+    let cache_write_details =
+        input_details.and_then(|details| details.get("cache_write_tokens_details"));
+    let cache_write_30m_tokens = cache_write_details
+        .and_then(|details| details.get("ttl_30m_tokens"))
+        .and_then(Value::as_i64);
+    let cache_write_12h_tokens = cache_write_details
+        .and_then(|details| details.get("ttl_12h_tokens"))
+        .and_then(Value::as_i64);
+    // New OpenAI usage reports the write total separately from its TTL split.
+    // Keep `cache_creation_tokens` as the canonical total (existing rows and
+    // billing already use it); fall back to the reported TTL sum when the
+    // total field itself is absent, never adding the two together.
+    let cache_write_total = input_details
+        .and_then(|details| details.get("cache_write_tokens"))
+        .or_else(|| usage.get("cache_write_tokens"))
+        .and_then(Value::as_i64)
+        .or_else(|| match (cache_write_30m_tokens, cache_write_12h_tokens) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+        });
     let cache_creation_tokens = usage
         .get("cache_creation_input_tokens")
         .or_else(|| usage.get("cache_creation_tokens"))
         .and_then(Value::as_i64)
+        .or(cache_write_total)
         .unwrap_or(0);
+    let reasoning_tokens = usage
+        .get("output_tokens_details")
+        .or_else(|| usage.get("completion_tokens_details"))
+        .and_then(|details| details.get("reasoning_tokens"))
+        .and_then(Value::as_i64);
     let has_anthropic_cache_fields = usage.get("cache_read_input_tokens").is_some()
         || usage.get("cache_creation_input_tokens").is_some();
     let has_openai_usage_markers = usage.get("prompt_tokens").is_some()
@@ -76,6 +114,7 @@ fn normalize_usage(usage: &Value) -> NormalizedUsage {
         || usage.get("cached_tokens").is_some()
         || usage.get("cache_read_tokens").is_some()
         || usage.get("cache_creation_tokens").is_some()
+        || usage.get("cache_write_tokens").is_some()
         || usage.get("prompt_tokens_details").is_some()
         || usage.get("input_tokens_details").is_some();
     let input_tokens = if has_anthropic_cache_fields && !has_openai_usage_markers {
@@ -93,6 +132,9 @@ fn normalize_usage(usage: &Value) -> NormalizedUsage {
         output_tokens,
         cache_read_tokens,
         cache_creation_tokens,
+        cache_write_30m_tokens,
+        cache_write_12h_tokens,
+        reasoning_tokens,
     }
 }
 
@@ -109,8 +151,11 @@ fn usage_object_has_token_fields(usage: &Value) -> bool {
         "cached_tokens",
         "cache_creation_input_tokens",
         "cache_creation_tokens",
+        "cache_write_tokens",
         "prompt_tokens_details",
         "input_tokens_details",
+        "output_tokens_details",
+        "completion_tokens_details",
     ]
     .into_iter()
     .any(|field| usage.get(field).is_some())
@@ -124,6 +169,9 @@ pub fn usage_stats_from_payload(payload: &Value) -> UsageStats {
         cached_tokens: normalized.cache_read_tokens,
         cache_read_tokens: normalized.cache_read_tokens,
         cache_creation_tokens: normalized.cache_creation_tokens,
+        cache_write_30m_tokens: normalized.cache_write_30m_tokens,
+        cache_write_12h_tokens: normalized.cache_write_12h_tokens,
+        reasoning_tokens: normalized.reasoning_tokens,
     }
 }
 
@@ -147,6 +195,9 @@ impl UsageState {
         self.output_tokens = normalized.output_tokens;
         self.cache_read_tokens = normalized.cache_read_tokens;
         self.cache_creation_tokens = normalized.cache_creation_tokens;
+        self.cache_write_30m_tokens = normalized.cache_write_30m_tokens;
+        self.cache_write_12h_tokens = normalized.cache_write_12h_tokens;
+        self.reasoning_tokens = normalized.reasoning_tokens;
         self.cached_tokens = normalized.cache_read_tokens;
         self.anthropic_input_tokens = normalized.anthropic_input_tokens;
     }
@@ -172,6 +223,11 @@ impl UsageState {
         self.input_tokens =
             self.anthropic_input_tokens + self.cache_read_tokens + self.cache_creation_tokens;
         self.cached_tokens = self.cache_read_tokens;
+        // Anthropic usage has no cache-write TTL split or separate reasoning
+        // subset; clear any stale OpenAI detail from an earlier event.
+        self.cache_write_30m_tokens = None;
+        self.cache_write_12h_tokens = None;
+        self.reasoning_tokens = None;
     }
 
     fn to_usage_stats(&self) -> UsageStats {
@@ -181,6 +237,9 @@ impl UsageState {
             cached_tokens: self.cached_tokens,
             cache_read_tokens: self.cache_read_tokens,
             cache_creation_tokens: self.cache_creation_tokens,
+            cache_write_30m_tokens: self.cache_write_30m_tokens,
+            cache_write_12h_tokens: self.cache_write_12h_tokens,
+            reasoning_tokens: self.reasoning_tokens,
         }
     }
 
@@ -4040,6 +4099,70 @@ mod tests {
         // Usage object without any known token field → still None
         let empty_usage = usage_stats_option_from_payload(&json!({"usage": {}}));
         assert!(empty_usage.is_none());
+    }
+
+    #[test]
+    fn usage_stats_reads_tiered_cache_writes_and_reasoning_tokens() {
+        let stats = usage_stats_option_from_payload(&json!({
+            "usage": {
+                "input_tokens": 20_000,
+                "output_tokens": 1_000,
+                "input_tokens_details": {
+                    "cached_tokens": 12_000,
+                    "cache_write_tokens": 6_000,
+                    "cache_write_tokens_details": {
+                        "ttl_30m_tokens": 4_000,
+                        "ttl_12h_tokens": 2_000
+                    }
+                },
+                "output_tokens_details": {"reasoning_tokens": 700}
+            }
+        }))
+        .expect("usage present");
+        assert_eq!(stats.input_tokens, 20_000);
+        assert_eq!(stats.cache_read_tokens, 12_000);
+        assert_eq!(stats.cache_creation_tokens, 6_000);
+        assert_eq!(stats.cache_write_30m_tokens, Some(4_000));
+        assert_eq!(stats.cache_write_12h_tokens, Some(2_000));
+        assert_eq!(stats.reasoning_tokens, Some(700));
+    }
+
+    #[test]
+    fn chat_usage_reads_nested_details_and_derives_missing_write_total() {
+        let stats = usage_stats_option_from_payload(&json!({
+            "usage": {
+                "prompt_tokens": 9_000,
+                "completion_tokens": 500,
+                "prompt_tokens_details": {
+                    "cached_tokens": 1_000,
+                    "cache_write_tokens_details": {"ttl_12h_tokens": 3_000}
+                },
+                "completion_tokens_details": {"reasoning_tokens": 200}
+            }
+        }))
+        .expect("usage present");
+        // 只报了 TTL 拆分时，写总量按分档之和推导，不丢弃。
+        assert_eq!(stats.cache_creation_tokens, 3_000);
+        assert_eq!(stats.cache_write_30m_tokens, None);
+        assert_eq!(stats.cache_write_12h_tokens, Some(3_000));
+        assert_eq!(stats.reasoning_tokens, Some(200));
+    }
+
+    #[test]
+    fn anthropic_usage_has_no_ttl_or_reasoning_split() {
+        let stats = usage_stats_option_from_payload(&json!({
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 4,
+                "cache_read_input_tokens": 3,
+                "cache_creation_input_tokens": 2
+            }
+        }))
+        .expect("usage present");
+        assert_eq!(stats.cache_creation_tokens, 2);
+        assert_eq!(stats.cache_write_30m_tokens, None);
+        assert_eq!(stats.cache_write_12h_tokens, None);
+        assert_eq!(stats.reasoning_tokens, None);
     }
 
     #[test]

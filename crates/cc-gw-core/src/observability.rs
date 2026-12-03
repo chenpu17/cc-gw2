@@ -43,6 +43,9 @@ pub struct RequestLogUpdate {
     pub cached_tokens: Option<i64>,
     pub cache_read_tokens: Option<i64>,
     pub cache_creation_tokens: Option<i64>,
+    pub cache_write_30m_tokens: Option<i64>,
+    pub cache_write_12h_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
     pub ttft_ms: Option<i64>,
     pub tpot_ms: Option<f64>,
     pub error: Option<String>,
@@ -78,6 +81,9 @@ pub struct LogRecord {
     pub cached_tokens: Option<i64>,
     pub cache_read_tokens: Option<i64>,
     pub cache_creation_tokens: Option<i64>,
+    pub cache_write_30m_tokens: Option<i64>,
+    pub cache_write_12h_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
     pub ttft_ms: Option<i64>,
     pub tpot_ms: Option<f64>,
     pub error: Option<String>,
@@ -158,6 +164,9 @@ pub struct MetricsOverviewSection {
     pub cached_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_creation_tokens: i64,
+    pub cache_write_30m_tokens: i64,
+    pub cache_write_12h_tokens: i64,
+    pub reasoning_tokens: i64,
     pub avg_latency_ms: i64,
     pub error_count: i64,
     /// 范围内已计价请求的成本和（展示货币）；无任何已计价请求时为 null。
@@ -187,6 +196,9 @@ pub struct DailyMetric {
     pub cached_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_creation_tokens: i64,
+    pub cache_write_30m_tokens: i64,
+    pub cache_write_12h_tokens: i64,
+    pub reasoning_tokens: i64,
     pub avg_latency_ms: i64,
     /// 当日已计价请求的成本和（展示货币）；全未计价为 null。
     pub cost: Option<f64>,
@@ -370,6 +382,11 @@ pub struct UsageStats {
     pub cached_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_creation_tokens: i64,
+    /// OpenAI GPT-5.6+/GPT-6 cache-write TTL split. `None` = not reported.
+    pub cache_write_30m_tokens: Option<i64>,
+    pub cache_write_12h_tokens: Option<i64>,
+    /// Reasoning subset of `output_tokens`; never billed separately.
+    pub reasoning_tokens: Option<i64>,
 }
 
 fn compress_payload(value: &str) -> Result<Vec<u8>> {
@@ -495,13 +512,16 @@ pub fn finalize_request_log(db_path: &Path, id: i64, update: &RequestLogUpdate) 
              cached_tokens = ?6,
              cache_read_tokens = ?7,
              cache_creation_tokens = ?8,
-             ttft_ms = ?9,
-             tpot_ms = ?10,
-             error = ?11,
-             error_source = ?12,
-             provider = COALESCE(?13, provider),
-             model = COALESCE(?14, model),
-             error_detail = ?15
+             cache_write_30m_tokens = ?9,
+             cache_write_12h_tokens = ?10,
+             reasoning_tokens = ?11,
+             ttft_ms = ?12,
+             tpot_ms = ?13,
+             error = ?14,
+             error_source = ?15,
+             provider = COALESCE(?16, provider),
+             model = COALESCE(?17, model),
+             error_detail = ?18
          WHERE id = ?1",
         params![
             id,
@@ -512,6 +532,9 @@ pub fn finalize_request_log(db_path: &Path, id: i64, update: &RequestLogUpdate) 
             update.cached_tokens,
             update.cache_read_tokens,
             update.cache_creation_tokens,
+            update.cache_write_30m_tokens,
+            update.cache_write_12h_tokens,
+            update.reasoning_tokens,
             update.ttft_ms,
             update.tpot_ms,
             update.error,
@@ -687,8 +710,10 @@ pub fn increment_daily_metrics(
     conn.execute(
         "INSERT INTO daily_metrics (
            date, endpoint, request_count, total_input_tokens, total_output_tokens,
-           total_cached_tokens, total_cache_read_tokens, total_cache_creation_tokens, total_latency_ms
-         ) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8)
+           total_cached_tokens, total_cache_read_tokens, total_cache_creation_tokens,
+           total_cache_write_30m_tokens, total_cache_write_12h_tokens, total_reasoning_tokens,
+           total_latency_ms
+         ) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(date, endpoint) DO UPDATE SET
            request_count = daily_metrics.request_count + 1,
            total_input_tokens = daily_metrics.total_input_tokens + excluded.total_input_tokens,
@@ -696,6 +721,9 @@ pub fn increment_daily_metrics(
            total_cached_tokens = daily_metrics.total_cached_tokens + excluded.total_cached_tokens,
            total_cache_read_tokens = daily_metrics.total_cache_read_tokens + excluded.total_cache_read_tokens,
            total_cache_creation_tokens = daily_metrics.total_cache_creation_tokens + excluded.total_cache_creation_tokens,
+           total_cache_write_30m_tokens = daily_metrics.total_cache_write_30m_tokens + excluded.total_cache_write_30m_tokens,
+           total_cache_write_12h_tokens = daily_metrics.total_cache_write_12h_tokens + excluded.total_cache_write_12h_tokens,
+           total_reasoning_tokens = daily_metrics.total_reasoning_tokens + excluded.total_reasoning_tokens,
            total_latency_ms = daily_metrics.total_latency_ms + excluded.total_latency_ms",
         params![
             date,
@@ -705,6 +733,9 @@ pub fn increment_daily_metrics(
             usage.cached_tokens,
             usage.cache_read_tokens,
             usage.cache_creation_tokens,
+            usage.cache_write_30m_tokens.unwrap_or(0),
+            usage.cache_write_12h_tokens.unwrap_or(0),
+            usage.reasoning_tokens.unwrap_or(0),
             latency_ms
         ],
     )?;
@@ -838,16 +869,19 @@ fn bind_strings<'a>(
             cached_tokens: row.get(12)?,
             cache_read_tokens: row.get(13)?,
             cache_creation_tokens: row.get(14)?,
-            ttft_ms: row.get(15)?,
-            tpot_ms: row.get(16)?,
-            error: row.get(17)?,
-            error_source: row.get(18)?,
-            error_detail: row.get(19)?,
-            api_key_id: row.get(20)?,
-            api_key_name: row.get(21)?,
-            api_key_value: row.get(22)?,
-            client_kind: row.get(23)?,
-            user_agent: row.get(24)?,
+            cache_write_30m_tokens: row.get(15)?,
+            cache_write_12h_tokens: row.get(16)?,
+            reasoning_tokens: row.get(17)?,
+            ttft_ms: row.get(18)?,
+            tpot_ms: row.get(19)?,
+            error: row.get(20)?,
+            error_source: row.get(21)?,
+            error_detail: row.get(22)?,
+            api_key_id: row.get(23)?,
+            api_key_name: row.get(24)?,
+            api_key_value: row.get(25)?,
+            client_kind: row.get(26)?,
+            user_agent: row.get(27)?,
         })
     })?;
 
@@ -905,7 +939,9 @@ pub fn query_logs(db_path: &Path, query: &LogQuery) -> Result<LogListResult> {
     let sql = format!(
         "SELECT id, timestamp, session_id, endpoint, provider, model, client_model,
                 stream, latency_ms, status_code, input_tokens, output_tokens,
-                cached_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, tpot_ms,
+                cached_tokens, cache_read_tokens, cache_creation_tokens,
+                cache_write_30m_tokens, cache_write_12h_tokens, reasoning_tokens,
+                ttft_ms, tpot_ms,
                 error, error_source, error_detail, api_key_id, api_key_name, api_key_value,
                 client_kind, user_agent
          FROM request_logs
@@ -938,7 +974,9 @@ pub fn get_log_detail(db_path: &Path, id: i64) -> Result<Option<LogDetail>> {
     let mut stmt = conn.prepare(
         "SELECT id, timestamp, session_id, endpoint, provider, model, client_model,
                 stream, latency_ms, status_code, input_tokens, output_tokens,
-                cached_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, tpot_ms,
+                cached_tokens, cache_read_tokens, cache_creation_tokens,
+                cache_write_30m_tokens, cache_write_12h_tokens, reasoning_tokens,
+                ttft_ms, tpot_ms,
                 error, error_source, error_detail, api_key_id, api_key_name, api_key_value,
                 client_kind, user_agent
          FROM request_logs WHERE id = ?1",
@@ -961,16 +999,19 @@ pub fn get_log_detail(db_path: &Path, id: i64) -> Result<Option<LogDetail>> {
                 cached_tokens: row.get(12)?,
                 cache_read_tokens: row.get(13)?,
                 cache_creation_tokens: row.get(14)?,
-                ttft_ms: row.get(15)?,
-                tpot_ms: row.get(16)?,
-                error: row.get(17)?,
-                error_source: row.get(18)?,
-                error_detail: row.get(19)?,
-                api_key_id: row.get(20)?,
-                api_key_name: row.get(21)?,
-                api_key_value: row.get(22)?,
-                client_kind: row.get(23)?,
-                user_agent: row.get(24)?,
+                cache_write_30m_tokens: row.get(15)?,
+                cache_write_12h_tokens: row.get(16)?,
+                reasoning_tokens: row.get(17)?,
+                ttft_ms: row.get(18)?,
+                tpot_ms: row.get(19)?,
+                error: row.get(20)?,
+                error_source: row.get(21)?,
+                error_detail: row.get(22)?,
+                api_key_id: row.get(23)?,
+                api_key_name: row.get(24)?,
+                api_key_value: row.get(25)?,
+                client_kind: row.get(26)?,
+                user_agent: row.get(27)?,
             })
         })
         .optional()?;
@@ -1007,7 +1048,9 @@ pub fn export_logs(db_path: &Path, query: &LogQuery) -> Result<Vec<ExportLogReco
     let sql = format!(
         "SELECT l.id, l.timestamp, l.session_id, l.endpoint, l.provider, l.model, l.client_model,
                 l.stream, l.latency_ms, l.status_code, l.input_tokens, l.output_tokens,
-                l.cached_tokens, l.cache_read_tokens, l.cache_creation_tokens, l.ttft_ms, l.tpot_ms,
+                l.cached_tokens, l.cache_read_tokens, l.cache_creation_tokens,
+                l.cache_write_30m_tokens, l.cache_write_12h_tokens, l.reasoning_tokens,
+                l.ttft_ms, l.tpot_ms,
                 l.error, l.error_source, l.error_detail, l.api_key_id, l.api_key_name, l.api_key_value,
                 l.client_kind, l.user_agent,
                 p.prompt, p.response, p.client_request, p.upstream_request, p.upstream_response, p.client_response
@@ -1042,24 +1085,27 @@ pub fn export_logs(db_path: &Path, query: &LogQuery) -> Result<Vec<ExportLogReco
                 cached_tokens: row.get(12)?,
                 cache_read_tokens: row.get(13)?,
                 cache_creation_tokens: row.get(14)?,
-                ttft_ms: row.get(15)?,
-                tpot_ms: row.get(16)?,
-                error: row.get(17)?,
-                error_source: row.get(18)?,
-                error_detail: row.get(19)?,
-                api_key_id: row.get(20)?,
-                api_key_name: row.get(21)?,
-                api_key_value: row.get(22)?,
-                client_kind: row.get(23)?,
-                user_agent: row.get(24)?,
+                cache_write_30m_tokens: row.get(15)?,
+                cache_write_12h_tokens: row.get(16)?,
+                reasoning_tokens: row.get(17)?,
+                ttft_ms: row.get(18)?,
+                tpot_ms: row.get(19)?,
+                error: row.get(20)?,
+                error_source: row.get(21)?,
+                error_detail: row.get(22)?,
+                api_key_id: row.get(23)?,
+                api_key_name: row.get(24)?,
+                api_key_value: row.get(25)?,
+                client_kind: row.get(26)?,
+                user_agent: row.get(27)?,
             },
             payload: build_log_payload(
-                row.get::<_, Option<Vec<u8>>>(25)?,
-                row.get::<_, Option<Vec<u8>>>(26)?,
-                row.get::<_, Option<Vec<u8>>>(27)?,
                 row.get::<_, Option<Vec<u8>>>(28)?,
                 row.get::<_, Option<Vec<u8>>>(29)?,
                 row.get::<_, Option<Vec<u8>>>(30)?,
+                row.get::<_, Option<Vec<u8>>>(31)?,
+                row.get::<_, Option<Vec<u8>>>(32)?,
+                row.get::<_, Option<Vec<u8>>>(33)?,
             ),
         })
     })?;
@@ -1083,6 +1129,9 @@ fn request_log_metrics_section(
        COALESCE(SUM(COALESCE(cached_tokens, 0)), 0),
        COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
        COALESCE(SUM(COALESCE(cache_creation_tokens, 0)), 0),
+       COALESCE(SUM(COALESCE(cache_write_30m_tokens, 0)), 0),
+       COALESCE(SUM(COALESCE(cache_write_12h_tokens, 0)), 0),
+       COALESCE(SUM(COALESCE(reasoning_tokens, 0)), 0),
        COALESCE(SUM(COALESCE(latency_ms, 0)), 0),
        COUNT(latency_ms),
        COALESCE(SUM(CASE WHEN (error IS NOT NULL OR status_code >= 400) THEN 1 ELSE 0 END), 0)
@@ -1098,6 +1147,9 @@ fn request_log_metrics_section(
             row.get::<_, i64>(6)?,
             row.get::<_, i64>(7)?,
             row.get::<_, i64>(8)?,
+            row.get::<_, i64>(9)?,
+            row.get::<_, i64>(10)?,
+            row.get::<_, i64>(11)?,
         ))
     };
     let row = match (range, endpoint) {
@@ -1127,8 +1179,11 @@ fn request_log_metrics_section(
         cached_tokens: row.3,
         cache_read_tokens: row.4,
         cache_creation_tokens: row.5,
-        avg_latency_ms: if row.7 > 0 { row.6 / row.7 } else { 0 },
-        error_count: row.8,
+        cache_write_30m_tokens: row.6,
+        cache_write_12h_tokens: row.7,
+        reasoning_tokens: row.8,
+        avg_latency_ms: if row.10 > 0 { row.9 / row.10 } else { 0 },
+        error_count: row.11,
         cost,
         unpriced_requests,
     })
@@ -1149,10 +1204,13 @@ fn request_log_metrics_section_cost(
     let select = format!(
         "SELECT model, provider, COUNT(*),
        SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), SUM(cache_creation_tokens),
+       SUM(cache_write_30m_tokens), SUM(cache_write_12h_tokens),
        SUM(CASE WHEN input_tokens IS NULL THEN 1 ELSE 0 END),
+       {},
        {}
      FROM request_logs",
-        crate::billing::BILLABLE_INPUT_SUM_SQL
+        crate::billing::BILLABLE_INPUT_SUM_SQL,
+        crate::billing::LEGACY_WRITE_SUM_SQL
     );
     let group_by = " GROUP BY model, provider";
     let (sql, param_values): (String, Vec<Box<dyn rusqlite::ToSql>>) = match (range, endpoint) {
@@ -1190,10 +1248,13 @@ fn request_log_metrics_section_cost(
             output: row.get(4)?,
             cache_read: row.get(5)?,
             cache_creation: row.get(6)?,
+            cache_write_30m: row.get(7)?,
+            cache_write_12h: row.get(8)?,
+            legacy_write: row.get(11)?,
             // 逐行钳零后的可计费输入之和（异常 cache>input 不抵扣他行）
-            billable_input: row.get(8)?,
+            billable_input: row.get(10)?,
         };
-        let unknown_usage: i64 = row.get(7)?;
+        let unknown_usage: i64 = row.get(9)?;
         fold.add(
             pricing.compute(&model, Some(&provider), &usage),
             requests,
@@ -1256,6 +1317,9 @@ pub fn get_daily_metrics(
            COALESCE(SUM(COALESCE(cached_tokens, 0)), 0),
            COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
            COALESCE(SUM(COALESCE(cache_creation_tokens, 0)), 0),
+           COALESCE(SUM(COALESCE(cache_write_30m_tokens, 0)), 0),
+           COALESCE(SUM(COALESCE(cache_write_12h_tokens, 0)), 0),
+           COALESCE(SUM(COALESCE(reasoning_tokens, 0)), 0),
            COALESCE(SUM(COALESCE(latency_ms, 0)), 0),
            COUNT(latency_ms)
          FROM request_logs
@@ -1272,6 +1336,9 @@ pub fn get_daily_metrics(
            COALESCE(SUM(COALESCE(cached_tokens, 0)), 0),
            COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
            COALESCE(SUM(COALESCE(cache_creation_tokens, 0)), 0),
+           COALESCE(SUM(COALESCE(cache_write_30m_tokens, 0)), 0),
+           COALESCE(SUM(COALESCE(cache_write_12h_tokens, 0)), 0),
+           COALESCE(SUM(COALESCE(reasoning_tokens, 0)), 0),
            COALESCE(SUM(COALESCE(latency_ms, 0)), 0),
            COUNT(latency_ms)
          FROM request_logs
@@ -1290,8 +1357,8 @@ pub fn get_daily_metrics(
     let cost_by_date = daily_cost_by_date(&conn, since, endpoint, pricing)?;
     while let Some(row) = rows.next()? {
         let request_count: i64 = row.get(1)?;
-        let total_latency: i64 = row.get(7)?;
-        let latency_count: i64 = row.get(8)?;
+        let total_latency: i64 = row.get(10)?;
+        let latency_count: i64 = row.get(11)?;
         let date: String = row.get(0)?;
         let (cost, unpriced_requests) = cost_by_date.get(&date).copied().unwrap_or((None, 0));
         items.push(DailyMetric {
@@ -1302,6 +1369,9 @@ pub fn get_daily_metrics(
             cached_tokens: row.get(4)?,
             cache_read_tokens: row.get(5)?,
             cache_creation_tokens: row.get(6)?,
+            cache_write_30m_tokens: row.get(7)?,
+            cache_write_12h_tokens: row.get(8)?,
+            reasoning_tokens: row.get(9)?,
             avg_latency_ms: if latency_count > 0 {
                 total_latency / latency_count
             } else {
@@ -1327,10 +1397,13 @@ fn daily_cost_by_date(
         "SELECT strftime('%Y-%m-%d', timestamp / 1000, 'unixepoch', 'localtime') AS date,
            model, provider, COUNT(*),
            SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), SUM(cache_creation_tokens),
+           SUM(cache_write_30m_tokens), SUM(cache_write_12h_tokens),
            SUM(CASE WHEN input_tokens IS NULL THEN 1 ELSE 0 END),
+           {},
            {}
      FROM request_logs",
-        crate::billing::BILLABLE_INPUT_SUM_SQL
+        crate::billing::BILLABLE_INPUT_SUM_SQL,
+        crate::billing::LEGACY_WRITE_SUM_SQL
     );
     let (sql, params_vec): (String, Vec<Box<dyn rusqlite::ToSql>>) = match endpoint {
         Some(endpoint) => (
@@ -1359,10 +1432,13 @@ fn daily_cost_by_date(
             output: row.get(5)?,
             cache_read: row.get(6)?,
             cache_creation: row.get(7)?,
+            cache_write_30m: row.get(8)?,
+            cache_write_12h: row.get(9)?,
+            legacy_write: row.get(12)?,
             // 逐行钳零后的可计费输入之和（异常 cache>input 不抵扣他行）
-            billable_input: row.get(9)?,
+            billable_input: row.get(11)?,
         };
-        let unknown_usage: i64 = row.get(8)?;
+        let unknown_usage: i64 = row.get(10)?;
         folds.entry(date).or_default().add(
             pricing.compute(&model, Some(&provider), &usage),
             requests,
@@ -1391,15 +1467,18 @@ pub fn get_model_usage_metrics(
     let columns = format!(
         "SELECT model, provider, COUNT(*), SUM(input_tokens), SUM(output_tokens),
                 SUM(cache_read_tokens), SUM(cache_creation_tokens),
+                SUM(cache_write_30m_tokens), SUM(cache_write_12h_tokens),
                 COALESCE(SUM(latency_ms), 0), AVG(ttft_ms), AVG(tpot_ms),
                 SUM(CASE WHEN input_tokens IS NULL THEN 1 ELSE 0 END), {},
+                {},
                 SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END),
                 SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END),
                 SUM(CASE WHEN (status_code >= 400 AND status_code != 429)
                           OR (status_code IS NULL AND error IS NOT NULL)
                     THEN 1 ELSE 0 END)
      FROM request_logs",
-        crate::billing::BILLABLE_INPUT_SUM_SQL
+        crate::billing::BILLABLE_INPUT_SUM_SQL,
+        crate::billing::LEGACY_WRITE_SUM_SQL
     );
     let sql = if endpoint.is_some() {
         format!(
@@ -1427,27 +1506,30 @@ pub fn get_model_usage_metrics(
     let mut items = Vec::new();
     while let Some(row) = rows.next()? {
         let requests: i64 = row.get(2)?;
-        let total_latency: i64 = row.get(7)?;
+        let total_latency: i64 = row.get(9)?;
         let usage = UsageTotals {
             input: row.get(3)?,
             output: row.get(4)?,
             cache_read: row.get(5)?,
             cache_creation: row.get(6)?,
+            cache_write_30m: row.get(7)?,
+            cache_write_12h: row.get(8)?,
+            legacy_write: row.get(14)?,
             // 逐行钳零后的可计费输入之和（异常 cache>input 不抵扣他行）
-            billable_input: row.get(11)?,
+            billable_input: row.get(13)?,
         };
         let model: String = row.get(0)?;
         let provider: String = row.get(1)?;
-        let unknown_usage: i64 = row.get(10)?;
+        let unknown_usage: i64 = row.get(12)?;
         let breakdown = pricing.compute(&model, Some(&provider), &usage);
         let (cost, unpriced_requests) = match breakdown {
             // 已计价行仍可能有缺 usage 的请求（SQL SUM 忽略 NULL）
             Some(breakdown) => (Some(breakdown.total), unknown_usage),
             None => (None, requests),
         };
-        let ok_requests: i64 = row.get(12)?;
-        let rate_limited_requests: i64 = row.get(13)?;
-        let failed_requests: i64 = row.get(14)?;
+        let ok_requests: i64 = row.get(15)?;
+        let rate_limited_requests: i64 = row.get(16)?;
+        let failed_requests: i64 = row.get(17)?;
         // 三类互斥：2xx / 429 / 其余失败；剩余即无状态码且无 error 的进行中请求。
         let pending_requests =
             (requests - ok_requests - rate_limited_requests - failed_requests).max(0);
@@ -1462,8 +1544,8 @@ pub fn get_model_usage_metrics(
             } else {
                 0
             },
-            avg_ttft_ms: row.get(8)?,
-            avg_tpot_ms: row.get(9)?,
+            avg_ttft_ms: row.get(10)?,
+            avg_tpot_ms: row.get(11)?,
             cost,
             unpriced_requests,
             ok_requests,
@@ -1591,10 +1673,13 @@ fn dimension_cost_by_key(
     let select = format!(
         "SELECT {group}, model, provider, COUNT(*),
                 SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), SUM(cache_creation_tokens),
+                SUM(cache_write_30m_tokens), SUM(cache_write_12h_tokens),
                 SUM(CASE WHEN input_tokens IS NULL THEN 1 ELSE 0 END),
+                {},
                 {}
          FROM request_logs",
-        crate::billing::BILLABLE_INPUT_SUM_SQL
+        crate::billing::BILLABLE_INPUT_SUM_SQL,
+        crate::billing::LEGACY_WRITE_SUM_SQL
     );
     let (sql, params_vec): (String, Vec<Box<dyn rusqlite::ToSql>>) = match endpoint {
         Some(endpoint) => (
@@ -1623,10 +1708,13 @@ fn dimension_cost_by_key(
             output: row.get(5)?,
             cache_read: row.get(6)?,
             cache_creation: row.get(7)?,
+            cache_write_30m: row.get(8)?,
+            cache_write_12h: row.get(9)?,
+            legacy_write: row.get(12)?,
             // 逐行钳零后的可计费输入之和（异常 cache>input 不抵扣他行）
-            billable_input: row.get(9)?,
+            billable_input: row.get(11)?,
         };
-        let unknown_usage: i64 = row.get(8)?;
+        let unknown_usage: i64 = row.get(10)?;
         folds.entry(key).or_default().add(
             pricing.compute(&model, Some(&provider), &usage),
             requests,
@@ -2149,6 +2237,8 @@ mod tests {
                 output: 2.0,
                 cache_read: 0.5,
                 cache_creation: 0.0,
+                cache_write_30m: None,
+                cache_write_12h: None,
                 label: None,
             },
         );
@@ -2160,6 +2250,8 @@ mod tests {
                 output: 8.0,
                 cache_read: 1.0,
                 cache_creation: 4.0,
+                cache_write_30m: None,
+                cache_write_12h: None,
                 label: None,
             },
         );
@@ -2266,6 +2358,8 @@ mod tests {
                 output: 1.0,
                 cache_read: 0.0,
                 cache_creation: 0.0,
+                cache_write_30m: None,
+                cache_write_12h: None,
                 label: None,
             },
         );
@@ -2373,6 +2467,8 @@ mod tests {
                 output: 0.0,
                 cache_read: 100_000.0,
                 cache_creation: 0.0,
+                cache_write_30m: None,
+                cache_write_12h: None,
                 label: None,
             },
         );

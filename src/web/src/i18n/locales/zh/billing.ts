@@ -30,7 +30,9 @@ export default {
       input: '输入价',
       output: '输出价',
       cacheRead: '缓存读',
-      cacheCreation: '缓存写'
+      cacheCreation: '缓存写',
+      cacheWrite30m: '缓存写 30 分钟',
+      cacheWrite12h: '缓存写 12 小时',
     }
   },
   validation: {

@@ -183,7 +183,25 @@ export function LogDetailsDrawer({
                   <DetailStatCard label={t('logs.detail.info.inputTokens')} value={formatNumber(record.input_tokens)} />
                   <DetailStatCard label={t('logs.detail.info.cacheReadTokens')} value={formatNumber(record.cache_read_tokens)} />
                   <DetailStatCard label={t('logs.detail.info.cacheCreationTokens')} value={formatNumber(record.cache_creation_tokens)} />
+                  {record.cache_write_30m_tokens != null ? (
+                    <DetailStatCard
+                      label={t('logs.detail.info.cacheWrite30mTokens')}
+                      value={formatNumber(record.cache_write_30m_tokens)}
+                    />
+                  ) : null}
+                  {record.cache_write_12h_tokens != null ? (
+                    <DetailStatCard
+                      label={t('logs.detail.info.cacheWrite12hTokens')}
+                      value={formatNumber(record.cache_write_12h_tokens)}
+                    />
+                  ) : null}
                   <DetailStatCard label={t('logs.detail.info.outputTokens')} value={formatNumber(record.output_tokens)} />
+                  {record.reasoning_tokens != null ? (
+                    <DetailStatCard
+                      label={t('logs.detail.info.reasoningTokens')}
+                      value={formatNumber(record.reasoning_tokens)}
+                    />
+                  ) : null}
                 </div>
 
                 {/* Cost breakdown (billing, v0.16): total + four components in
@@ -213,6 +231,18 @@ export function LogDetailsDrawer({
                         label={t('logs.detail.cost.cacheCreation')}
                         value={formatCost(record.cost_breakdown?.cacheCreation ?? null, record.cost_currency)}
                       />
+                      {record.cost_breakdown?.cacheWrite30m ? (
+                        <DetailStatCard
+                          label={t('logs.detail.cost.cacheWrite30m')}
+                          value={formatCost(record.cost_breakdown.cacheWrite30m, record.cost_currency)}
+                        />
+                      ) : null}
+                      {record.cost_breakdown?.cacheWrite12h ? (
+                        <DetailStatCard
+                          label={t('logs.detail.cost.cacheWrite12h')}
+                          value={formatCost(record.cost_breakdown.cacheWrite12h, record.cost_currency)}
+                        />
+                      ) : null}
                     </>
                   ) : null}
                 </div>

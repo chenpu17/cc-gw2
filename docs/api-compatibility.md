@@ -68,9 +68,11 @@
 | `/api/stats/providers` | `GET` | 新增 | 按 provider 聚合用量（`?days=1-90&limit=1-50&endpoint=`） |
 | `/api/stats/endpoints` | `GET` | 新增 | 按端点聚合用量（参数同上） |
 | `/api/stats/clients` | `GET` | 新增 | 按 agent 客户端类型聚合用量（参数同上；历史无 `client_kind` 的行归入 `unknown`） |
-| `/api/billing/prices` | `GET` | 新增 | 计费价格表合并视图 `{ displayCurrency, entries: [{ key, source: "builtin"\|"override", scopedProvider?, currency, input, output, cacheRead, cacheCreation, label? }] }`（内置段与覆盖段各按 key 排序；价格为每 1M tokens 原币） |
+| `/api/billing/prices` | `GET` | 新增 | 计费价格表合并视图 `{ displayCurrency, entries: [{ key, source: "builtin"\|"override", scopedProvider?, currency, input, output, cacheRead, cacheCreation, cacheWrite30m, cacheWrite12h, label? }] }`（内置段与覆盖段各按 key 排序；价格为每 1M tokens 原币；覆盖未配 TTL 价时两列回填 `cacheCreation`） |
 
 三条维度统计路由返回相同形状的数组：`[{ key, requests, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, avgLatencyMs, cost, unpricedRequests }]`，按 requests 降序；`cost` 为已计价部分之和（展示货币），全未计价为 `null`。
+
+用量口径（additive nullable）：`/api/logs` 每条日志新增 `cache_write_30m_tokens` / `cache_write_12h_tokens` / `reasoning_tokens`；`/api/stats/overview` 三段与 `/api/stats/daily` 每行新增 `cacheWrite30mTokens` / `cacheWrite12hTokens` / `reasoningTokens`。`cache_creation_tokens` 仍是缓存写入总量，TTL 两列是其拆分，二者不得相加；`reasoning_tokens` 是 `output_tokens` 的子集，不单独计费。见 `docs/billing.md`。
 
 `/api/stats/model` 的每行（以及 Dashboard `modelStats` 中的同一个数组）additive 新增四个窗口观测计数字段：`okRequests`（2xx）、`rateLimitedRequests`（429）、`failedRequests`（除 429 外的 4xx/5xx，或无状态码但有 error）、`pendingRequests`（无状态码且无 error，视为仍在进行/未回写，由 `requests` 减去前三者推导）。这四个字段基于查询窗口内 `request_logs` 的 `status_code` / `error` 统计，属于真实流量的观测结果而非主动健康探测；429 单独计数，且不与失败重复计数。
 

@@ -166,6 +166,9 @@ export default {
       inputTokens: 'Input Tokens',
       cacheReadTokens: 'Cache Read',
       cacheCreationTokens: 'Cache Creation',
+      cacheWrite30mTokens: 'Cache Write (30m)',
+      cacheWrite12hTokens: 'Cache Write (12h)',
+      reasoningTokens: 'Reasoning Tokens',
       outputTokens: 'Output Tokens',
       ttft: 'TTFT (first token latency)',
       tpot: 'TPOT (avg ms/token)',
@@ -258,6 +261,8 @@ export default {
       output: 'Cost · output',
       cacheRead: 'Cost · cache read',
       cacheCreation: 'Cost · cache write',
+      cacheWrite30m: 'Cost · cache write 30m',
+      cacheWrite12h: 'Cost · cache write 12h',
       unpricedHint: 'No price matched this model (shown as —). Add a price override under Settings → Billing.'
     }
   }

@@ -30,7 +30,9 @@ export default {
       input: 'Input',
       output: 'Output',
       cacheRead: 'Cache read',
-      cacheCreation: 'Cache write'
+      cacheCreation: 'Cache write',
+      cacheWrite30m: 'Cache write 30m',
+      cacheWrite12h: 'Cache write 12h',
     }
   },
   validation: {

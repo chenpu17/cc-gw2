@@ -457,6 +457,12 @@ pub struct ModelPriceOverride {
     pub output: f64,
     pub cache_read: f64,
     pub cache_creation: f64,
+    /// 30 分钟 TTL 缓存写价；缺省时沿用 `cache_creation`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_30m: Option<f64>,
+    /// 12 小时 TTL 缓存写价；缺省时沿用 `cache_creation`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_12h: Option<f64>,
     /// 展示用备注（如"企业协议价"），可空。
     pub label: Option<String>,
 }
@@ -721,6 +727,16 @@ impl GatewayConfig {
             ] {
                 if !value.is_finite() || value < 0.0 || value > MAX_PRICE {
                     bail!("价格覆盖 {key} 的{field}必须在 [0, {MAX_PRICE}] 区间内: {value}");
+                }
+            }
+            for (field, value) in [
+                ("缓存写 30 分钟价", price.cache_write_30m),
+                ("缓存写 12 小时价", price.cache_write_12h),
+            ] {
+                if let Some(value) = value {
+                    if !value.is_finite() || value < 0.0 || value > MAX_PRICE {
+                        bail!("价格覆盖 {key} 的{field}必须在 [0, {MAX_PRICE}] 区间内: {value}");
+                    }
                 }
             }
         }
@@ -1266,6 +1282,8 @@ mod tests {
                 output: 0.0,
                 cache_read: 0.2,
                 cache_creation: 0.0,
+                cache_write_30m: None,
+                cache_write_12h: None,
                 label: None,
             },
         );
@@ -1326,6 +1344,8 @@ mod tests {
                 output: 1.0,
                 cache_read: 0.0,
                 cache_creation: 0.0,
+                cache_write_30m: None,
+                cache_write_12h: None,
                 label: None,
             },
         );
@@ -1346,6 +1366,8 @@ mod tests {
                 output: 1.0,
                 cache_read: 0.0,
                 cache_creation: 0.0,
+                cache_write_30m: None,
+                cache_write_12h: None,
                 label: None,
             },
         );
@@ -1366,6 +1388,8 @@ mod tests {
                 output: 1.0,
                 cache_read: 0.0,
                 cache_creation: 0.0,
+                cache_write_30m: None,
+                cache_write_12h: None,
                 label: None,
             },
         );
@@ -1375,6 +1399,28 @@ mod tests {
                 .expect_err("negative price")
                 .to_string()
                 .contains("输入价")
+        );
+
+        let mut config = GatewayConfig::default();
+        config.billing.model_prices.insert(
+            "stub-model".to_string(),
+            ModelPriceOverride {
+                currency: "USD".to_string(),
+                input: 1.0,
+                output: 1.0,
+                cache_read: 0.0,
+                cache_creation: 0.0,
+                cache_write_30m: Some(-1.0),
+                cache_write_12h: None,
+                label: None,
+            },
+        );
+        assert!(
+            config
+                .validate_for_save()
+                .expect_err("negative tier price")
+                .to_string()
+                .contains("30 分钟")
         );
     }
 

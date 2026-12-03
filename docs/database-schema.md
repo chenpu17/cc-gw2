@@ -66,7 +66,10 @@
 - `output_tokens`
 - `cached_tokens`
 - `cache_read_tokens`
-- `cache_creation_tokens`
+- `cache_creation_tokens`（缓存写入总量）
+- `cache_write_30m_tokens`（其中 30 分钟 TTL 档，可空）
+- `cache_write_12h_tokens`（其中 12 小时 TTL 档，可空）
+- `reasoning_tokens`（输出中的推理 token，可空，不单独计费）
 - `ttft_ms`
 - `tpot_ms`
 - `error`
@@ -125,6 +128,9 @@
 - `total_cached_tokens`
 - `total_cache_read_tokens`
 - `total_cache_creation_tokens`
+- `total_cache_write_30m_tokens`
+- `total_cache_write_12h_tokens`
+- `total_reasoning_tokens`
 - `total_latency_ms`
 
 说明：

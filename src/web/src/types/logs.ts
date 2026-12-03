@@ -16,6 +16,11 @@ export interface LogRecord {
   cached_tokens: number | null
   cache_read_tokens: number | null
   cache_creation_tokens: number | null
+  /** TTL split of the cache-write total (OpenAI GPT-5.6+/GPT-6); null = not reported. */
+  cache_write_30m_tokens?: number | null
+  cache_write_12h_tokens?: number | null
+  /** Reasoning tokens, a subset of output_tokens (never billed twice). */
+  reasoning_tokens?: number | null
   ttft_ms: number | null
   tpot_ms: number | null
   error: string | null
@@ -37,6 +42,9 @@ export interface CostBreakdown {
   output: number
   cacheRead: number
   cacheCreation: number
+  /** Tiered cache-write components (OpenAI GPT-5.6+/GPT-6). */
+  cacheWrite30m?: number
+  cacheWrite12h?: number
   total: number
 }
 

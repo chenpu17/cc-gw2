@@ -13,6 +13,9 @@ export interface BillingPriceEntry {
   output: number
   cacheRead: number
   cacheCreation: number
+  /** Tiered cache-write prices (per 1M tokens); 0 when the model has no split. */
+  cacheWrite30m: number
+  cacheWrite12h: number
   label?: string | null
 }
 

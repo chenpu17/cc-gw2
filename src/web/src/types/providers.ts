@@ -247,6 +247,10 @@ export interface ModelPriceOverride {
   output: number
   cacheRead: number
   cacheCreation: number
+  /** Optional tiered cache-write prices (per 1M tokens); omit to fall back to
+   * `cacheCreation` for writes whose TTL split was reported. */
+  cacheWrite30m?: number
+  cacheWrite12h?: number
   /** Optional display note (e.g. enterprise agreement price). */
   label?: string
 }

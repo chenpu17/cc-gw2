@@ -164,6 +164,9 @@ export default {
       inputTokens: '输入 Tokens',
       cacheReadTokens: '缓存读取',
       cacheCreationTokens: '缓存写入',
+      cacheWrite30mTokens: '缓存写入（30 分钟）',
+      cacheWrite12hTokens: '缓存写入（12 小时）',
+      reasoningTokens: '推理 Tokens',
       outputTokens: '输出 Tokens',
       ttft: 'TTFT (首 Token 耗时)',
       tpot: 'TPOT (平均 ms/Token)',
@@ -255,6 +258,8 @@ export default {
       output: '成本·输出',
       cacheRead: '成本·缓存读',
       cacheCreation: '成本·缓存写',
+      cacheWrite30m: '成本·缓存写 30 分钟',
+      cacheWrite12h: '成本·缓存写 12 小时',
       unpricedHint: '该请求的模型未匹配到价格（显示 —）。可在 设置 → 计费 中添加价格覆盖。'
     }
   }

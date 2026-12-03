@@ -6,7 +6,7 @@
 //! - **价格来源三级**：`providerId:modelId` 范围覆盖 → 全局模型覆盖 → 内置表。
 //!   覆盖只做精确匹配（键即所写）；内置表带模糊候选匹配（见
 //!   [`price_lookup_candidates`]），无价时返回 None（UI 显示 `—`，绝不以 0 冒充）。
-//! - **计费公式两方言统一**：`billable_input = max(0, input − cache_read − cache_creation)`。
+//! - **计费公式两方言统一**：`billable_input = max(0, input − cache_read − max(cache_creation, write_30m + write_12h))`。
 //!   Anthropic 方言归一化后 input 已含 cache 读/写（stream.rs `normalize_usage`），
 //!   OpenAI 方言 prompt_tokens 同样含 cached tokens，因此同一公式对两边都成立。
 //! - **价格快照，估算用途非账单**：内置表为编写时的官方标价（不含折扣档），
@@ -25,7 +25,12 @@ pub const DEFAULT_USD_CNY_RATE: f64 = 7.20;
 /// SQL 片段：逐行钳零后的可计费输入之和（标量 `MAX(a, b)` 逐行求值，
 /// 再 SUM）。钳零必须在行内做 —— 见 [`UsageTotals::billable_input`]：
 /// 聚合后钳零会让异常 `cache_read > input` 行抵扣同组正常行的输入费用。
-pub const BILLABLE_INPUT_SUM_SQL: &str = "SUM(MAX(input_tokens - COALESCE(cache_read_tokens, 0) - COALESCE(cache_creation_tokens, 0), 0))";
+pub const BILLABLE_INPUT_SUM_SQL: &str = "SUM(MAX(input_tokens - COALESCE(cache_read_tokens, 0) - MAX(COALESCE(cache_creation_tokens, 0), COALESCE(cache_write_30m_tokens, 0) + COALESCE(cache_write_12h_tokens, 0)), 0))";
+
+/// SQL 片段：逐行钳零后的 legacy 缓存写余量之和。写入总量是 TTL 拆分
+/// 的超集，但两者是**同一批 token**：逐行相减后再 SUM，避免混合上报行
+/// （有的只报总量、有的只报 TTL）在聚合口径下相互抵扣。
+pub const LEGACY_WRITE_SUM_SQL: &str = "SUM(MAX(COALESCE(cache_creation_tokens, 0) - (COALESCE(cache_write_30m_tokens, 0) + COALESCE(cache_write_12h_tokens, 0)), 0))";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Currency {
@@ -58,7 +63,13 @@ pub struct ModelPrice {
     pub input: f64,
     pub output: f64,
     pub cache_read: f64,
+    /// Legacy/single cache-write price (Anthropic cache creation, or the
+    /// fallback for writes that were not split by TTL).
     pub cache_creation: f64,
+    /// OpenAI GPT-5.6+/GPT-6 tiered cache-write prices. Zero means the model
+    /// does not report/charge this tier.
+    pub cache_write_30m: f64,
+    pub cache_write_12h: f64,
 }
 
 struct BuiltinPriceEntry {
@@ -73,6 +84,8 @@ const fn usd(input: f64, output: f64, cache_read: f64, cache_creation: f64) -> M
         output,
         cache_read,
         cache_creation,
+        cache_write_30m: 0.0,
+        cache_write_12h: 0.0,
     }
 }
 
@@ -83,6 +96,29 @@ const fn cny(input: f64, output: f64, cache_read: f64, cache_creation: f64) -> M
         output,
         cache_read,
         cache_creation,
+        cache_write_30m: 0.0,
+        cache_write_12h: 0.0,
+    }
+}
+
+/// USD price with the OpenAI tiered cache-write schedule. The legacy
+/// `cache_creation` price falls back to the 30-minute write tier for writes
+/// whose TTL split was not reported.
+const fn usd_tiers(
+    input: f64,
+    output: f64,
+    cache_read: f64,
+    cache_write_30m: f64,
+    cache_write_12h: f64,
+) -> ModelPrice {
+    ModelPrice {
+        currency: Currency::Usd,
+        input,
+        output,
+        cache_read,
+        cache_creation: cache_write_30m,
+        cache_write_30m,
+        cache_write_12h,
     }
 }
 
@@ -101,9 +137,14 @@ static BUILTIN_PRICES: &[BuiltinPriceEntry] = &[
     entry("claude-3-7-sonnet", usd(3.0, 15.0, 0.3, 3.75)),
     entry("claude-haiku-4-5", usd(1.0, 5.0, 0.1, 1.25)),
     entry("claude-3-5-haiku", usd(0.8, 4.0, 0.08, 1.0)),
-    // OpenAI — USD；无单独 cache 写计价
+    // OpenAI — USD。GPT-6 起缓存写入按 TTL 分档计价；旧模型仍无单独
+    // cache 写计价。
     // 快照核对：developers.openai.com/api/docs/pricing，2026-10-13；
     // gpt-5.2 为 $1.75/$14（gpt-5.1/5 才是 $1.25/$10），曾误沿用后者。
+    entry("gpt-6.2-astra", usd_tiers(8.0, 40.0, 0.4, 10.0, 20.0)),
+    entry("gpt-6.2-sol", usd_tiers(2.0, 10.0, 0.1, 2.5, 5.0)),
+    entry("gpt-6.1-terra", usd_tiers(1.0, 5.0, 0.05, 1.25, 2.5)),
+    entry("gpt-6-luna", usd_tiers(0.1, 0.5, 0.01, 0.125, 0.25)),
     entry("gpt-5.2", usd(1.75, 14.0, 0.175, 0.0)),
     entry("gpt-5.1", usd(1.25, 10.0, 0.125, 0.0)),
     entry("gpt-5", usd(1.25, 10.0, 0.125, 0.0)),
@@ -297,9 +338,45 @@ pub struct UsageTotals {
     pub input: Option<i64>,
     pub output: Option<i64>,
     pub cache_read: Option<i64>,
+    /// Canonical cache-write total (Anthropic cache creation, or the OpenAI
+    /// `cache_write_tokens` total).
     pub cache_creation: Option<i64>,
+    /// TTL split of the write total. `None` = not reported; never added on
+    /// top of `cache_creation`.
+    pub cache_write_30m: Option<i64>,
+    pub cache_write_12h: Option<i64>,
+    /// Per-row cache-write remainder not covered by the TTL split. Aggregate
+    /// callers must sum this per row (see [`LEGACY_WRITE_SUM_SQL`]) instead of
+    /// deriving it from the aggregated total, or mixed-reporting rows would
+    /// cancel each other out.
+    pub legacy_write: Option<i64>,
     /// 已逐行钳零的可计费输入；None（input 未知）→ 整体未计价。
     pub billable_input: Option<i64>,
+}
+
+/// Input that is neither a discounted cache read nor a cache write. The write
+/// total and its TTL split describe the same tokens, so subtract the larger of
+/// the two rather than their sum.
+fn billable_input(
+    input: i64,
+    cache_read: Option<i64>,
+    cache_creation: Option<i64>,
+    cache_write_30m: Option<i64>,
+    cache_write_12h: Option<i64>,
+) -> i64 {
+    let tiered_write = cache_write_30m.unwrap_or(0) + cache_write_12h.unwrap_or(0);
+    let total_write = cache_creation.unwrap_or(0).max(tiered_write);
+    (input - cache_read.unwrap_or(0) - total_write).max(0)
+}
+
+/// Cache-write tokens whose TTL tier was not reported, clamped per row.
+fn legacy_write(
+    cache_creation: Option<i64>,
+    cache_write_30m: Option<i64>,
+    cache_write_12h: Option<i64>,
+) -> i64 {
+    (cache_creation.unwrap_or(0) - (cache_write_30m.unwrap_or(0) + cache_write_12h.unwrap_or(0)))
+        .max(0)
 }
 
 impl UsageTotals {
@@ -312,13 +389,29 @@ impl UsageTotals {
         let input = get("input_tokens");
         let cache_read = get("cache_read_tokens");
         let cache_creation = get("cache_creation_tokens");
-        let billable_input = input
-            .map(|input| (input - cache_read.unwrap_or(0) - cache_creation.unwrap_or(0)).max(0));
+        let cache_write_30m = get("cache_write_30m_tokens");
+        let cache_write_12h = get("cache_write_12h_tokens");
+        let billable_input = input.map(|input| {
+            billable_input(
+                input,
+                cache_read,
+                cache_creation,
+                cache_write_30m,
+                cache_write_12h,
+            )
+        });
         Self {
             input,
             output: get("output_tokens"),
             cache_read,
             cache_creation,
+            cache_write_30m,
+            cache_write_12h,
+            legacy_write: Some(legacy_write(
+                cache_creation,
+                cache_write_30m,
+                cache_write_12h,
+            )),
             billable_input,
         }
     }
@@ -330,13 +423,39 @@ impl UsageTotals {
         cache_read: Option<i64>,
         cache_creation: Option<i64>,
     ) -> Self {
-        let billable_input = input
-            .map(|input| (input - cache_read.unwrap_or(0) - cache_creation.unwrap_or(0)).max(0));
+        Self::from_raw_tiered(input, output, cache_read, cache_creation, None, None)
+    }
+
+    /// Tiered variant used by tests and callers that have the TTL split.
+    pub fn from_raw_tiered(
+        input: Option<i64>,
+        output: Option<i64>,
+        cache_read: Option<i64>,
+        cache_creation: Option<i64>,
+        cache_write_30m: Option<i64>,
+        cache_write_12h: Option<i64>,
+    ) -> Self {
+        let billable_input = input.map(|input| {
+            billable_input(
+                input,
+                cache_read,
+                cache_creation,
+                cache_write_30m,
+                cache_write_12h,
+            )
+        });
         Self {
             input,
             output,
             cache_read,
             cache_creation,
+            cache_write_30m,
+            cache_write_12h,
+            legacy_write: Some(legacy_write(
+                cache_creation,
+                cache_write_30m,
+                cache_write_12h,
+            )),
             billable_input,
         }
     }
@@ -350,6 +469,8 @@ pub struct CostBreakdown {
     pub output: f64,
     pub cache_read: f64,
     pub cache_creation: f64,
+    pub cache_write_30m: f64,
+    pub cache_write_12h: f64,
     pub total: f64,
 }
 
@@ -479,6 +600,9 @@ impl PricingEngine {
                     output: over.output,
                     cache_read: over.cache_read,
                     cache_creation: over.cache_creation,
+                    // 未单独设置 TTL 价时沿用旧的缓存写价，避免漏计。
+                    cache_write_30m: over.cache_write_30m.unwrap_or(over.cache_creation),
+                    cache_write_12h: over.cache_write_12h.unwrap_or(over.cache_creation),
                 },
                 label: over.label.clone(),
             })
@@ -514,6 +638,14 @@ impl PricingEngine {
         let output = usage.output.unwrap_or(0);
         let cache_read = usage.cache_read.unwrap_or(0);
         let cache_creation = usage.cache_creation.unwrap_or(0);
+        let cache_write_30m = usage.cache_write_30m.unwrap_or(0);
+        let cache_write_12h = usage.cache_write_12h.unwrap_or(0);
+        // `cache_creation` is the write total and the TTL fields are its split;
+        // price only the remainder at the legacy single-write price. Aggregate
+        // callers pass the per-row remainder so mixed-reporting rows stay exact.
+        let legacy_write = usage
+            .legacy_write
+            .unwrap_or_else(|| (cache_creation - (cache_write_30m + cache_write_12h)).max(0));
 
         let price = priced.price;
         let per_million = |tokens: i64| tokens as f64 / 1_000_000.0;
@@ -524,13 +656,24 @@ impl PricingEngine {
         let input_cost = cost(price.input, billable_input);
         let output_cost = cost(price.output, output);
         let cache_read_cost = cost(price.cache_read, cache_read);
-        let cache_creation_cost = cost(price.cache_creation, cache_creation);
+        let cache_creation_cost = cost(price.cache_creation, legacy_write);
+        let cache_write_30m_cost = cost(price.cache_write_30m, cache_write_30m);
+        let cache_write_12h_cost = cost(price.cache_write_12h, cache_write_12h);
         Some(CostBreakdown {
             input: input_cost,
             output: output_cost,
             cache_read: cache_read_cost,
             cache_creation: cache_creation_cost,
-            total: round6(input_cost + output_cost + cache_read_cost + cache_creation_cost),
+            cache_write_30m: cache_write_30m_cost,
+            cache_write_12h: cache_write_12h_cost,
+            total: round6(
+                input_cost
+                    + output_cost
+                    + cache_read_cost
+                    + cache_creation_cost
+                    + cache_write_30m_cost
+                    + cache_write_12h_cost,
+            ),
         })
     }
 
@@ -547,6 +690,8 @@ impl PricingEngine {
                 output: e.price.output,
                 cache_read: e.price.cache_read,
                 cache_creation: e.price.cache_creation,
+                cache_write_30m: e.price.cache_write_30m,
+                cache_write_12h: e.price.cache_write_12h,
                 label: None,
             })
             .collect();
@@ -566,6 +711,8 @@ impl PricingEngine {
                     output: over.output,
                     cache_read: over.cache_read,
                     cache_creation: over.cache_creation,
+                    cache_write_30m: over.cache_write_30m.unwrap_or(over.cache_creation),
+                    cache_write_12h: over.cache_write_12h.unwrap_or(over.cache_creation),
                     label: over.label.clone(),
                 })
             })
@@ -588,6 +735,8 @@ pub struct MergedPriceRow {
     pub output: f64,
     pub cache_read: f64,
     pub cache_creation: f64,
+    pub cache_write_30m: f64,
+    pub cache_write_12h: f64,
     pub label: Option<String>,
 }
 
@@ -871,6 +1020,8 @@ mod tests {
                 output: 2.0,
                 cache_read: 0.0,
                 cache_creation: 0.0,
+                cache_write_30m: None,
+                cache_write_12h: None,
                 label: Some("global".to_string()),
             },
         );
@@ -882,6 +1033,8 @@ mod tests {
                 output: 20.0,
                 cache_read: 0.0,
                 cache_creation: 0.0,
+                cache_write_30m: None,
+                cache_write_12h: None,
                 label: Some("scoped".to_string()),
             },
         );
@@ -938,6 +1091,216 @@ mod tests {
     }
 
     #[test]
+    fn compute_gpt_6_2_tiered_cache_writes_match_official_fixture() {
+        let engine = engine(Some("USD"), &[]);
+        // 官方 GPT-6.2 Sol：$2 in / $10 out / $0.1 read / $2.5 30m / $5 12h。
+        // input 是含缓存的总量：20000 − 12000 read − 6000 write = 2000 计费输入。
+        let breakdown = engine
+            .compute(
+                "gpt-6.2-sol",
+                None,
+                &UsageTotals::from_raw_tiered(
+                    Some(20_000),
+                    Some(1_000),
+                    Some(12_000),
+                    Some(6_000),
+                    Some(4_000),
+                    Some(2_000),
+                ),
+            )
+            .unwrap();
+        assert!((breakdown.input - 0.004).abs() < 1e-9);
+        assert!((breakdown.cache_read - 0.0012).abs() < 1e-9);
+        assert!((breakdown.cache_write_30m - 0.01).abs() < 1e-9);
+        assert!((breakdown.cache_write_12h - 0.01).abs() < 1e-9);
+        assert!((breakdown.output - 0.01).abs() < 1e-9);
+        // TTL 分档是写入总量的拆分，不得再按 legacy 单价重复计价。
+        assert!((breakdown.cache_creation - 0.0).abs() < 1e-9);
+        assert!((breakdown.total - 0.0352).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compute_gpt_6_2_ttl_only_and_no_cache_fixtures() {
+        let engine = engine(Some("USD"), &[]);
+        // Sol Standard short，仅 30 分钟写：4k × $2.5/M。
+        let only_30m = engine
+            .compute(
+                "gpt-6.2-sol",
+                None,
+                &UsageTotals::from_raw_tiered(
+                    Some(4_000),
+                    Some(0),
+                    Some(0),
+                    Some(4_000),
+                    Some(4_000),
+                    Some(0),
+                ),
+            )
+            .unwrap();
+        assert_eq!(only_30m.input, 0.0);
+        assert!((only_30m.cache_write_30m - 0.01).abs() < 1e-9);
+        assert!((only_30m.total - 0.01).abs() < 1e-9);
+
+        // 仅 12 小时写：2k × $5/M。
+        let only_12h = engine
+            .compute(
+                "gpt-6.2-sol",
+                None,
+                &UsageTotals::from_raw_tiered(
+                    Some(2_000),
+                    Some(0),
+                    Some(0),
+                    Some(2_000),
+                    Some(0),
+                    Some(2_000),
+                ),
+            )
+            .unwrap();
+        assert_eq!(only_12h.input, 0.0);
+        assert!((only_12h.cache_write_12h - 0.01).abs() < 1e-9);
+        assert!((only_12h.total - 0.01).abs() < 1e-9);
+
+        // 无缓存：2k in × $2 + 1k out × $10。
+        let no_cache = engine
+            .compute("gpt-6.2-sol", None, &usage(2_000, 1_000, 0, 0))
+            .unwrap();
+        assert!((no_cache.input - 0.004).abs() < 1e-9);
+        assert!((no_cache.output - 0.01).abs() < 1e-9);
+        assert_eq!(no_cache.cache_creation, 0.0);
+        assert!((no_cache.total - 0.014).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compute_tiered_writes_without_a_reported_total_still_subtract_once() {
+        let engine = engine(Some("USD"), &[]);
+        let breakdown = engine
+            .compute(
+                "gpt-6.2-sol",
+                None,
+                &UsageTotals::from_raw_tiered(
+                    Some(6_000),
+                    Some(0),
+                    Some(0),
+                    None,
+                    Some(4_000),
+                    Some(2_000),
+                ),
+            )
+            .unwrap();
+        assert_eq!(breakdown.input, 0.0);
+        assert!((breakdown.cache_write_30m - 0.01).abs() < 1e-9);
+        assert!((breakdown.cache_write_12h - 0.01).abs() < 1e-9);
+        assert!((breakdown.total - 0.02).abs() < 1e-9);
+    }
+
+    #[test]
+    fn override_without_ttl_prices_falls_back_to_cache_creation() {
+        let mut config = BillingConfig::default();
+        config.display_currency = Some("USD".to_string());
+        config.model_prices.insert(
+            "stub-model".to_string(),
+            crate::config::ModelPriceOverride {
+                currency: "USD".to_string(),
+                input: 1.0,
+                output: 1.0,
+                cache_read: 0.0,
+                cache_creation: 3.0,
+                cache_write_30m: None,
+                cache_write_12h: None,
+                label: None,
+            },
+        );
+        let engine = PricingEngine::from_config(&config);
+        let breakdown = engine
+            .compute(
+                "stub-model",
+                None,
+                &UsageTotals::from_raw_tiered(
+                    Some(1_000_000),
+                    Some(0),
+                    Some(0),
+                    Some(0),
+                    Some(1_000_000),
+                    Some(0),
+                ),
+            )
+            .unwrap();
+        assert!((breakdown.cache_write_30m - 3.0).abs() < 1e-9);
+        assert!((breakdown.total - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn aggregate_costs_use_per_row_legacy_and_tiered_writes() {
+        let mut config = BillingConfig::default();
+        config.display_currency = Some("USD".to_string());
+        config.model_prices.insert(
+            "stub-model".to_string(),
+            crate::config::ModelPriceOverride {
+                currency: "USD".to_string(),
+                input: 0.0,
+                output: 0.0,
+                cache_read: 0.0,
+                cache_creation: 1.0,
+                cache_write_30m: Some(10.0),
+                cache_write_12h: Some(10.0),
+                label: None,
+            },
+        );
+        let engine = PricingEngine::from_config(&config);
+        // 聚合行混报：A 行只报总量 1000（legacy），B 行只报 TTL 500。
+        // 若用「聚合总量 − 聚合 TTL」会算成 legacy 500，少计 A 行。
+        let breakdown = engine
+            .compute(
+                "stub-model",
+                None,
+                &UsageTotals {
+                    input: Some(2_000),
+                    output: Some(0),
+                    cache_read: Some(0),
+                    cache_creation: Some(1_000),
+                    cache_write_30m: Some(500),
+                    cache_write_12h: Some(0),
+                    legacy_write: Some(1_000),
+                    billable_input: Some(500),
+                },
+            )
+            .unwrap();
+        assert!((breakdown.cache_creation - 0.001).abs() < 1e-9);
+        assert!((breakdown.cache_write_30m - 0.005).abs() < 1e-9);
+        assert!((breakdown.total - 0.006).abs() < 1e-9);
+    }
+
+    #[test]
+    fn legacy_write_sql_clamps_and_sums_per_row() {
+        let conn = rusqlite::Connection::open_in_memory().expect("memory database");
+        conn.execute_batch(
+            "CREATE TABLE request_logs (
+               input_tokens INTEGER,
+               cache_read_tokens INTEGER,
+               cache_creation_tokens INTEGER,
+               cache_write_30m_tokens INTEGER,
+               cache_write_12h_tokens INTEGER
+             );
+             INSERT INTO request_logs VALUES (1000, 0, 1000, NULL, NULL);
+             INSERT INTO request_logs VALUES (1000, 0, NULL, 500, NULL);
+             INSERT INTO request_logs VALUES (1000, 0, 100, 200, 200);",
+        )
+        .expect("seed rows");
+        let (billable, legacy): (i64, i64) = conn
+            .query_row(
+                &format!(
+                    "SELECT {BILLABLE_INPUT_SUM_SQL}, {LEGACY_WRITE_SUM_SQL} FROM request_logs"
+                ),
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("aggregate");
+        // 行内钳零：A 0、B 500、C 600；legacy 余量按行求和 A 1000、B 0、C 0。
+        assert_eq!(billable, 1_100);
+        assert_eq!(legacy, 1_000);
+    }
+
+    #[test]
     fn compute_cache_never_inflates_billable_below_zero() {
         let engine = engine(None, &[]);
         // 异常数据：cache 之和超过 input，billable 钳到 0
@@ -975,6 +1338,9 @@ mod tests {
                         output: Some(100),
                         cache_read: None,
                         cache_creation: None,
+                        cache_write_30m: None,
+                        cache_write_12h: None,
+                        legacy_write: None,
                         billable_input: None,
                     }
                 )
@@ -1079,6 +1445,8 @@ mod tests {
                 output: 1.0,
                 cache_read: 0.0,
                 cache_creation: 0.0,
+                cache_write_30m: None,
+                cache_write_12h: None,
                 label: None,
             },
         );

@@ -143,6 +143,15 @@ export function LogInlineDetail({ logId, providerLabelMap, apiKeyMap }: LogInlin
     { label: t('logs.detail.info.outputTokens'), value: formatNumber(record.output_tokens) },
     { label: t('logs.detail.info.cacheReadTokens'), value: formatNumber(record.cache_read_tokens ?? record.cached_tokens) },
     { label: t('logs.detail.info.cacheCreationTokens'), value: formatNumber(record.cache_creation_tokens) },
+    ...(record.cache_write_30m_tokens != null
+      ? [{ label: t('logs.detail.info.cacheWrite30mTokens'), value: formatNumber(record.cache_write_30m_tokens) }]
+      : []),
+    ...(record.cache_write_12h_tokens != null
+      ? [{ label: t('logs.detail.info.cacheWrite12hTokens'), value: formatNumber(record.cache_write_12h_tokens) }]
+      : []),
+    ...(record.reasoning_tokens != null
+      ? [{ label: t('logs.detail.info.reasoningTokens'), value: formatNumber(record.reasoning_tokens) }]
+      : []),
     { label: t('logs.detail.info.cost'), value: formatCost(record.cost, record.cost_currency) }
   ]
   const hasTtft = record.ttft_ms != null

@@ -1030,14 +1030,17 @@ fn api_key_cost_by_key(
     endpoint: Option<&str>,
     pricing: &crate::billing::PricingEngine,
 ) -> Result<HashMap<(Option<i64>, Option<String>), (Option<f64>, i64)>> {
-    use crate::billing::{BILLABLE_INPUT_SUM_SQL, CostFold, UsageTotals};
+    use crate::billing::{BILLABLE_INPUT_SUM_SQL, CostFold, LEGACY_WRITE_SUM_SQL, UsageTotals};
     let select = format!(
         "SELECT api_key_id, api_key_name, model, provider, COUNT(*),
            SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), SUM(cache_creation_tokens),
+           SUM(cache_write_30m_tokens), SUM(cache_write_12h_tokens),
            SUM(CASE WHEN input_tokens IS NULL THEN 1 ELSE 0 END),
+           {},
            {}
      FROM request_logs",
-        BILLABLE_INPUT_SUM_SQL
+        BILLABLE_INPUT_SUM_SQL,
+        LEGACY_WRITE_SUM_SQL
     );
     let (sql, params_vec): (String, Vec<Box<dyn rusqlite::ToSql>>) = match endpoint {
         Some(endpoint) => (
@@ -1073,10 +1076,13 @@ fn api_key_cost_by_key(
             output: row.get(6)?,
             cache_read: row.get(7)?,
             cache_creation: row.get(8)?,
+            cache_write_30m: row.get(9)?,
+            cache_write_12h: row.get(10)?,
+            legacy_write: row.get(13)?,
             // 逐行钳零后的可计费输入之和（异常 cache>input 不抵扣他行）
-            billable_input: row.get(10)?,
+            billable_input: row.get(12)?,
         };
-        let unknown_usage: i64 = row.get(9)?;
+        let unknown_usage: i64 = row.get(11)?;
         folds.entry((api_key_id, api_key_name)).or_default().add(
             pricing.compute(&model, Some(&provider), &usage),
             requests,

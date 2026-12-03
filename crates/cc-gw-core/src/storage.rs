@@ -95,6 +95,9 @@ mod tests {
             "cached_tokens",
             "cache_read_tokens",
             "cache_creation_tokens",
+            "cache_write_30m_tokens",
+            "cache_write_12h_tokens",
+            "reasoning_tokens",
             "ttft_ms",
             "tpot_ms",
             "stream",
@@ -200,6 +203,30 @@ fn migrate_daily_metrics_table(conn: &Connection) -> Result<()> {
         } else {
             "0"
         };
+        let cache_write_30m_selector = if columns
+            .iter()
+            .any(|(name, _)| name == "total_cache_write_30m_tokens")
+        {
+            "COALESCE(total_cache_write_30m_tokens, 0)"
+        } else {
+            "0"
+        };
+        let cache_write_12h_selector = if columns
+            .iter()
+            .any(|(name, _)| name == "total_cache_write_12h_tokens")
+        {
+            "COALESCE(total_cache_write_12h_tokens, 0)"
+        } else {
+            "0"
+        };
+        let reasoning_selector = if columns
+            .iter()
+            .any(|(name, _)| name == "total_reasoning_tokens")
+        {
+            "COALESCE(total_reasoning_tokens, 0)"
+        } else {
+            "0"
+        };
         let endpoint_selector = if has_endpoint_column {
             "COALESCE(endpoint, 'anthropic')"
         } else {
@@ -218,6 +245,9 @@ fn migrate_daily_metrics_table(conn: &Connection) -> Result<()> {
               total_cached_tokens INTEGER DEFAULT 0,
               total_cache_read_tokens INTEGER DEFAULT 0,
               total_cache_creation_tokens INTEGER DEFAULT 0,
+              total_cache_write_30m_tokens INTEGER DEFAULT 0,
+              total_cache_write_12h_tokens INTEGER DEFAULT 0,
+              total_reasoning_tokens INTEGER DEFAULT 0,
               total_latency_ms INTEGER DEFAULT 0,
               PRIMARY KEY (date, endpoint)
             );
@@ -230,6 +260,9 @@ fn migrate_daily_metrics_table(conn: &Connection) -> Result<()> {
               total_cached_tokens,
               total_cache_read_tokens,
               total_cache_creation_tokens,
+              total_cache_write_30m_tokens,
+              total_cache_write_12h_tokens,
+              total_reasoning_tokens,
               total_latency_ms
             )
             SELECT
@@ -241,6 +274,9 @@ fn migrate_daily_metrics_table(conn: &Connection) -> Result<()> {
               {cached_tokens_selector},
               {cache_read_selector},
               {cache_creation_selector},
+              {cache_write_30m_selector},
+              {cache_write_12h_selector},
+              {reasoning_selector},
               total_latency_ms
             FROM daily_metrics_old;
             DROP TABLE daily_metrics_old;
@@ -317,6 +353,9 @@ pub fn initialize_database(path: &Path) -> Result<()> {
           total_cached_tokens INTEGER DEFAULT 0,
           total_cache_read_tokens INTEGER DEFAULT 0,
           total_cache_creation_tokens INTEGER DEFAULT 0,
+          total_cache_write_30m_tokens INTEGER DEFAULT 0,
+          total_cache_write_12h_tokens INTEGER DEFAULT 0,
+          total_reasoning_tokens INTEGER DEFAULT 0,
           total_latency_ms INTEGER DEFAULT 0,
           PRIMARY KEY (date, endpoint)
         );
@@ -393,6 +432,9 @@ pub fn initialize_database(path: &Path) -> Result<()> {
         "cache_creation_tokens",
         "INTEGER DEFAULT 0",
     )?;
+    maybe_add_column(&conn, "request_logs", "cache_write_30m_tokens", "INTEGER")?;
+    maybe_add_column(&conn, "request_logs", "cache_write_12h_tokens", "INTEGER")?;
+    maybe_add_column(&conn, "request_logs", "reasoning_tokens", "INTEGER")?;
     maybe_add_column(&conn, "request_logs", "ttft_ms", "INTEGER")?;
     maybe_add_column(&conn, "request_logs", "tpot_ms", "REAL")?;
     maybe_add_column(&conn, "request_logs", "error_source", "TEXT")?;
@@ -449,6 +491,24 @@ pub fn initialize_database(path: &Path) -> Result<()> {
         &conn,
         "daily_metrics",
         "total_cache_creation_tokens",
+        "INTEGER DEFAULT 0",
+    )?;
+    maybe_add_column(
+        &conn,
+        "daily_metrics",
+        "total_cache_write_30m_tokens",
+        "INTEGER DEFAULT 0",
+    )?;
+    maybe_add_column(
+        &conn,
+        "daily_metrics",
+        "total_cache_write_12h_tokens",
+        "INTEGER DEFAULT 0",
+    )?;
+    maybe_add_column(
+        &conn,
+        "daily_metrics",
+        "total_reasoning_tokens",
         "INTEGER DEFAULT 0",
     )?;
 

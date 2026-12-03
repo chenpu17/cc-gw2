@@ -643,6 +643,8 @@ export function BillingSection({
                       <th className="px-3 py-2 text-right font-semibold">{t('billing.builtin.columns.output')}</th>
                       <th className="px-3 py-2 text-right font-semibold">{t('billing.builtin.columns.cacheRead')}</th>
                       <th className="px-3 py-2 text-right font-semibold">{t('billing.builtin.columns.cacheCreation')}</th>
+                      <th className="px-3 py-2 text-right font-semibold">{t('billing.builtin.columns.cacheWrite30m')}</th>
+                      <th className="px-3 py-2 text-right font-semibold">{t('billing.builtin.columns.cacheWrite12h')}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border/60">
@@ -658,11 +660,13 @@ export function BillingSection({
                         <td className="px-3 py-1.5 text-right">{priceCell(entry.output)}</td>
                         <td className="px-3 py-1.5 text-right">{priceCell(entry.cacheRead)}</td>
                         <td className="px-3 py-1.5 text-right">{priceCell(entry.cacheCreation)}</td>
+                        <td className="px-3 py-1.5 text-right">{priceCell(entry.cacheWrite30m)}</td>
+                        <td className="px-3 py-1.5 text-right">{priceCell(entry.cacheWrite12h)}</td>
                       </tr>
                     ))}
                     {builtinEntries.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="px-3 py-4 text-center text-muted-foreground">
+                        <td colSpan={8} className="px-3 py-4 text-center text-muted-foreground">
                           {t('billing.builtin.empty')}
                         </td>
                       </tr>

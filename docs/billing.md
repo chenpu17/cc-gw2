@@ -4,16 +4,22 @@ v0.16 补上 token → 货币的整条链路：内置价格表 + 用户覆盖 + 
 
 ## 1. 计费公式（两方言统一）
 
-价格条目为五元组（每 1M tokens，**原币**计）：`input / output / cache_read / cache_creation`，`0.0` 合法（免费档）。
+价格条目为七元组（每 1M tokens，**原币**计）：`input / output / cache_read / cache_creation / cache_write_30m / cache_write_12h`，`0.0` 合法（免费档）。后两项只对 OpenAI GPT-5.6+/GPT-6 生效；`cache_write_30m` 同时充当 legacy 写价兜底。
 
 ```
-billable_input = max(0, input − cache_read − cache_creation)
+写总量        = max(cache_creation, cache_write_30m + cache_write_12h)   # TTL 拆分是总量的子集，不加倍
+billable_input = max(0, input − cache_read − 写总量)
+legacy_write   = max(0, cache_creation − (cache_write_30m + cache_write_12h))
 分项成本      = tokens / 1e6 × 对应单价 → 按汇率换算为展示货币 → 四舍五入 6 位小数
-total         = 四分项之和，再取 6 位小数
+total         = 六个分项之和（input/output/cache_read/cache_creation/cache_write_30m/cache_write_12h），再取 6 位小数
 ```
+
+- 未上报 TTL 拆分的旧行：`cache_write_30m/12h` 为 NULL，写总量退回 `cache_creation`，按 legacy 单价计价 —— 行为与 v0.16 一致。
+- `reasoning_tokens` 是 `output_tokens` 的子集，只做展示/观测，**不**单独计价，避免重复计费。
+- 内置 tiered 价目把 `cache_creation` 指向 30 分钟档，作为无 TTL 明细时的兜底。
 
 - Anthropic 方言归一化后 `input_tokens` 已含 cache 读/写（`stream.rs` `normalize_usage`），OpenAI 方言 `prompt_tokens` 同样含 cached tokens，因此同一公式对两边都成立。
-- cache 之和超过 input 的异常数据把 billable 钳到 0，不会出现负输入。
+- cache 读/写之和超过 input 的异常数据把 billable 钳到 0，不会出现负输入。
 - `input` 未知（NULL）或模型无价 → 整条返回 `None`（未计价），**绝不以 0 冒充**；UI 显示 `—`。
 
 ## 2. 价格解析三级与模型名匹配
@@ -52,6 +58,8 @@ total         = 四分项之和，再取 6 位小数
 
 内置表是编写时的官方标价快照（不含折扣档、企业协议价），**估算用途非账单**；需要精确口径时在设置页为模型加覆盖（可附 `label` 备注）。
 
+尚未内置的计价维度（明确为估算边界，不静默套用）：长上下文档位、batch/flex 等服务档、缓存留存升级的特殊计费。当前对这些流量仍按标准短上下文 / 实际 usage 报出的 TTL 分类估算；需要精确口径时用 `providerId:modelId` 覆盖。
+
 ## 5. 历史行与 `cached_tokens` 口径
 
 v0.14 之前的历史行只有 `cached_tokens`（无 cache_read/cache_creation 拆分）。这些行**不并入 cache_read** —— 按普通输入计价（略高于真实成本），不做数据迁移。升级后新写入的行均为四项拆分口径。
@@ -67,18 +75,19 @@ v0.14 之前的历史行只有 `cached_tokens`（无 cache_read/cache_creation �
     "rates": { "USD": 7.2 },
     "modelPrices": {
       "my-internal-model": { "currency": "CNY", "input": 4, "output": 16, "cacheRead": 1, "cacheCreation": 4, "label": "企业协议价" },
-      "my-provider:their-model": { "currency": "USD", "input": 1, "output": 5, "cacheRead": 0.1, "cacheCreation": 1.25 }
+      "my-provider:their-model": { "currency": "USD", "input": 1, "output": 5, "cacheRead": 0.1, "cacheCreation": 1.25, "cacheWrite30m": 1.5, "cacheWrite12h": 3.0 }
     }
   }
 }
 ```
 
-校验（`validate_for_save`）：`displayCurrency` 枚举合法；`rates` 键非空、值 ∈ (0, 10000] 且非 NaN；覆盖键非空、`currency` 合法、四价 ∈ [0, 1e6]（每 1M tokens）。
+校验（`validate_for_save`）：`displayCurrency` 枚举合法；`rates` 键非空、值 ∈ (0, 10000] 且非 NaN；覆盖键非空、`currency` 合法、价格 ∈ [0, 1e6]（每 1M tokens）。`cacheWrite30m` / `cacheWrite12h` 可省略；省略时该档写价回落为 `cacheCreation`（additive，旧配置无需迁移）。
 
 ## 7. API 出口
 
-- **新** `GET /api/billing/prices` → `{ displayCurrency, entries: [{ key, source: "builtin" | "override", scopedProvider?, currency, input, output, cacheRead, cacheCreation, label? }] }`（内置段 + 覆盖段各按 key 排序）
-- 成本字段（全部 additive）：`/api/stats/overview` 三段各 + `cost` / `unpricedRequests`、顶层 + `costCurrency`；`/api/stats/daily|model|providers|endpoints|clients`、`/api/stats/api-keys/usage` 每行 + 同名字段；`/api/logs`（列表/详情/导出）顶层 + `cost_currency`（snake_case 随日志惯例）、每条 + `cost` / `cost_breakdown`（camelCase 分项）；`/api/dashboard/summary` 随各段携带，`recentRequests` 每条 + `cost`。
+- **新** `GET /api/billing/prices` → `{ displayCurrency, entries: [{ key, source: "builtin" | "override", scopedProvider?, currency, input, output, cacheRead, cacheCreation, cacheWrite30m, cacheWrite12h, label? }] }`（内置段 + 覆盖段各按 key 排序；覆盖未单独配置 TTL 价时两列回填 `cacheCreation`）
+- 成本字段（全部 additive）：`/api/stats/overview` 三段各 + `cost` / `unpricedRequests`、顶层 + `costCurrency`；`/api/stats/daily|model|providers|endpoints|clients`、`/api/stats/api-keys/usage` 每行 + 同名字段；`/api/logs`（列表/详情/导出）顶层 + `cost_currency`（snake_case 随日志惯例）、每条 + `cost` / `cost_breakdown`（camelCase 分项，含 `cacheWrite30m` / `cacheWrite12h`）；`/api/dashboard/summary` 随各段携带，`recentRequests` 每条 + `cost`。
+- 用量字段（additive nullable）：日志行 + `cache_write_30m_tokens` / `cache_write_12h_tokens` / `reasoning_tokens`；overview 段 / 日指标聚合 + `cacheWrite30mTokens` / `cacheWrite12hTokens` / `reasoningTokens`。`cache_creation_tokens` 仍是写总量，TTL 两列是其拆分，**不得相加**。
 
 ## 8. 内置价格快照（每 1M tokens，原币）
 
@@ -93,7 +102,11 @@ v0.14 之前的历史行只有 `cached_tokens`（无 cache_read/cache_creation �
 | | claude-sonnet-4-5 / 4-1 / claude-3-7-sonnet | USD | 3.0 | 15.0 | 0.3 | 3.75 |
 | | claude-haiku-4-5 | USD | 1.0 | 5.0 | 0.1 | 1.25 |
 | | claude-3-5-haiku | USD | 0.8 | 4.0 | 0.08 | 1.0 |
-| OpenAI | gpt-5.2 | USD | 1.75 | 14.0 | 0.175 | — |
+| OpenAI | gpt-6.2-astra | USD | 8.0 | 40.0 | 0.4 | 10.0 / 20.0 |
+| | gpt-6.2-sol | USD | 2.0 | 10.0 | 0.1 | 2.5 / 5.0 |
+| | gpt-6.1-terra | USD | 1.0 | 5.0 | 0.05 | 1.25 / 2.5 |
+| | gpt-6-luna | USD | 0.1 | 0.5 | 0.01 | 0.125 / 0.25 |
+| | gpt-5.2 | USD | 1.75 | 14.0 | 0.175 | — |
 | | gpt-5.1 / gpt-5 | USD | 1.25 | 10.0 | 0.125 | — |
 | | gpt-5-mini / gpt-5-nano | USD | 0.25 / 0.05 | 2.0 / 0.4 | 0.025 / 0.005 | — |
 | | gpt-4.1 / gpt-4.1-mini | USD | 2.0 / 0.4 | 8.0 / 1.6 | 0.5 / 0.1 | — |
@@ -115,10 +128,10 @@ v0.14 之前的历史行只有 `cached_tokens`（无 cache_read/cache_creation �
 | | qwen-plus / qwen3-coder-plus | CNY | 0.8 / 1.5 | 2.0 / 6.0 | 0.16 / 0.3 | 0.8 / 1.5 |
 | | qwen-turbo | CNY | 0.3 | 0.6 | 0.06 | 0.3 |
 
-家族口径备注：Anthropic cache 写 = 1.25× input、读 = 0.1× input；OpenAI 无单独 cache 写计价；Gemini cache 存储费不计；DeepSeek cache 写按 input 价；Qwen cache 命中价按官方口径 0.2× input 估算。
+家族口径备注：Anthropic cache 写 = 1.25× input、读 = 0.1× input；OpenAI GPT-6 起 cache 写按 TTL 分档（表中「缓存写」列依次为 30 分钟 / 12 小时），旧模型无单独 cache 写计价；Gemini cache 存储费不计；DeepSeek cache 写按 input 价；Qwen cache 命中价按官方口径 0.2× input 估算。
 
 ## 9. 测试
 
-- 单元：`billing.rs` 内嵌（候选生成/边界负例/三级解析/公式含钳零与免费模型/汇率默认与兜底/attach_log_costs 列表与详情/旧行 cached_tokens 口径/内置表无重复键且数值合法）
+- 单元：`billing.rs` 内嵌（候选生成/边界负例/三级解析/公式含钳零与免费模型/汇率默认与兜底/attach_log_costs 列表与详情/旧行 cached_tokens 口径/内置表无重复键且数值合法/GPT-6.2 Sol 分档 fixture = $0.0352、TTL 不重复计价、覆盖缺省回落）；`stream.rs` 覆盖两种方言的 TTL/reasoning 嵌套字段解析
 - 集成：`cc-gw-server` tests（override 整数价 → overview/logs/维度数值断言；未配置 → 全 null）
 - E2E：`tests/playwright/billing.spec.ts`（未计价 `—` 口径、覆盖价格手算数值、改汇率重算与移除还原、设置分区 UI 编辑保存）
