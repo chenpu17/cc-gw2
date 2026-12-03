@@ -719,7 +719,7 @@ async function runClaudeCode({ baseUrl, apiKey, model, timeoutMs, budgetUsd }) {
   }
 }
 
-async function runCacheProbe({ baseUrl, apiKey, model, timeoutMs, budgetUsd }) {
+async function runCacheProbe({ baseUrl, apiKey, model, timeoutMs, budgetUsd, fillerRepeats }) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-gw-cache-probe-'))
   const port = await getFreePort()
   const { child, tail } = startGateway({ home, port, baseUrl, apiKey, model })
@@ -728,7 +728,8 @@ async function runCacheProbe({ baseUrl, apiKey, model, timeoutMs, budgetUsd }) {
   try {
     await waitForHealth(port)
     // Long enough to clear the provider's prompt-cache minimum (~1K tokens).
-    const filler = 'The quick brown fox jumps over the lazy dog. '.repeat(500)
+    // Each repeat is ~10 tokens; 500 ≈ 5K, 3000 ≈ 30K, 12000 ≈ 120K.
+    const filler = 'The quick brown fox jumps over the lazy dog. '.repeat(fillerRepeats)
     const system = [{ type: 'text', text: `Stable instructions for cache test. ${filler}` }]
     const body = {
       model,
@@ -755,6 +756,8 @@ async function runCacheProbe({ baseUrl, apiKey, model, timeoutMs, budgetUsd }) {
     }
     return {
       requests: logs,
+      fillerRepeats,
+      approxPrefixTokens: fillerRepeats * 10,
       cacheWriteObserved: true,
       cacheReadObserved: true,
       ttlSplitObserved: writes.some(
@@ -787,6 +790,10 @@ async function main() {
   const limit = numberFromEnv('CC_GW_REAL_MAX_COST_USD', 0.05, { min: 0, max: 1 })
   const claudeBudget = numberFromEnv('CC_GW_REAL_CC_BUDGET_USD', 0.25, { min: 0.01, max: 2 })
   const cacheBudget = numberFromEnv('CC_GW_REAL_CACHE_BUDGET_USD', 0.2, { min: 0.01, max: 2 })
+  const fillerRepeats = numberFromEnv('CC_GW_REAL_CACHE_FILLER_REPEATS', 500, {
+    min: 50,
+    max: 20_000,
+  })
   const model = process.env.CC_GW_REAL_MODEL?.trim() || 'gpt-6.2-sol'
   const baseUrl = process.env.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1'
   const apiKey = process.env.OPENAI_API_KEY?.trim() || ''
@@ -818,6 +825,7 @@ async function main() {
           mode: claudeCode ? 'claude-code' : cacheProbe ? 'cache-probe' : 'l1-smoke',
           claudeBudgetUsd: claudeCode ? claudeBudget : undefined,
           cacheBudgetUsd: cacheProbe ? cacheBudget : undefined,
+          cacheFillerRepeats: cacheProbe ? fillerRepeats : undefined,
         },
         null,
         2
@@ -828,7 +836,7 @@ async function main() {
 
   const upstream = new URL(baseUrl).host
   if (cacheProbe) {
-    const result = await runCacheProbe({ baseUrl, apiKey, model, timeoutMs, budgetUsd: cacheBudget })
+    const result = await runCacheProbe({ baseUrl, apiKey, model, timeoutMs, budgetUsd: cacheBudget, fillerRepeats })
     const output = { status: 'pass', mode: 'cache-probe', model, upstream, ...result }
     console.log(
       json
