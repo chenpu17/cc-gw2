@@ -22,6 +22,7 @@ fn upstream_stream_idle_timeout(state: &AppState) -> std::time::Duration {
         .config
         .read()
         .expect("config lock poisoned")
+        .config
         .upstream_stream_idle_timeout_seconds;
     std::time::Duration::from_secs(
         configured.unwrap_or(DEFAULT_UPSTREAM_STREAM_IDLE_TIMEOUT_SECONDS),
@@ -4276,7 +4277,11 @@ mod tests {
         ));
         let log_dir = home_dir.join("logs");
         AppState {
-            config: Arc::new(RwLock::new(GatewayConfig::default())),
+            config: Arc::new(RwLock::new(ConfigState {
+                config: GatewayConfig::default(),
+                revision: 1,
+            })),
+            config_write_lock: Arc::new(Mutex::new(())),
             paths: Arc::new(GatewayPaths {
                 home_dir: home_dir.clone(),
                 db_path: home_dir.join("test.db"),

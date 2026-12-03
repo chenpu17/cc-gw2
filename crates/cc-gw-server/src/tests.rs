@@ -342,7 +342,11 @@ fn build_test_state(
 ) -> AppState {
     let upgrade = UpgradeContext::disabled(&paths.home_dir, &paths.log_dir);
     AppState {
-        config: Arc::new(RwLock::new(config)),
+        config: Arc::new(RwLock::new(ConfigState {
+            config,
+            revision: 1,
+        })),
+        config_write_lock: Arc::new(Mutex::new(())),
         paths: Arc::new(paths),
         reasoning_signature_key: Arc::new([7_u8; 32]),
         ui_root: ui_root.map(Arc::new),
@@ -12059,4 +12063,176 @@ async fn provider_presets_route_serves_complete_catalog() {
 
     gateway_handle.abort();
     let _ = stdfs::remove_dir_all(home_dir);
+}
+
+async fn config_revision(client: &reqwest::Client, addr: SocketAddr) -> u64 {
+    let response = client
+        .get(format!("http://{addr}/api/config"))
+        .send()
+        .await
+        .expect("send config request");
+    let etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let body: Value = response.json().await.expect("decode config response");
+    let revision = body["revision"].as_u64().expect("config revision");
+    if let Some(etag) = etag {
+        assert_eq!(etag, format!("\"{revision}\""));
+    }
+    revision
+}
+
+#[tokio::test]
+async fn config_update_with_matching_revision_succeeds() {
+    let paths = test_paths("config-cas-match");
+    let state = build_test_state(GatewayConfig::default(), paths.clone(), None);
+    let (addr, gateway_handle) = spawn_router(build_router(state)).await;
+    let client = reqwest::Client::new();
+
+    let revision = config_revision(&client, addr).await;
+    let mut payload: Value = client
+        .get(format!("http://{addr}/api/config"))
+        .send()
+        .await
+        .expect("send config request")
+        .json()
+        .await
+        .expect("decode config response");
+    payload["logRetentionDays"] = json!(11);
+
+    let response = client
+        .put(format!("http://{addr}/api/config"))
+        .header(reqwest::header::IF_MATCH, format!("\"{revision}\""))
+        .json(&payload)
+        .send()
+        .await
+        .expect("send config update");
+    assert_eq!(response.status(), StatusCode::OK);
+    let response_etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    assert_eq!(response_etag, Some(format!("\"{}\"", revision + 1)));
+    let body: Value = response.json().await.expect("decode update response");
+    assert_eq!(body["success"].as_bool(), Some(true));
+    assert_eq!(body["revision"].as_u64(), Some(revision + 1));
+
+    let after: Value = client
+        .get(format!("http://{addr}/api/config"))
+        .send()
+        .await
+        .expect("send config request")
+        .json()
+        .await
+        .expect("decode config response");
+    assert_eq!(after["revision"].as_u64(), Some(revision + 1));
+    assert_eq!(after["logRetentionDays"].as_u64(), Some(11));
+
+    gateway_handle.abort();
+    let _ = stdfs::remove_dir_all(&paths.home_dir);
+}
+
+#[tokio::test]
+async fn config_update_with_stale_revision_conflicts_without_writing() {
+    let paths = test_paths("config-cas-conflict");
+    let state = build_test_state(GatewayConfig::default(), paths.clone(), None);
+    let (addr, gateway_handle) = spawn_router(build_router(state)).await;
+    let client = reqwest::Client::new();
+
+    let mut payload: Value = client
+        .get(format!("http://{addr}/api/config"))
+        .send()
+        .await
+        .expect("send config request")
+        .json()
+        .await
+        .expect("decode config response");
+    let base_revision = payload["revision"].as_u64().expect("config revision");
+
+    payload["logRetentionDays"] = json!(7);
+    let first = client
+        .put(format!("http://{addr}/api/config"))
+        .header(reqwest::header::IF_MATCH, format!("\"{base_revision}\""))
+        .json(&payload)
+        .send()
+        .await
+        .expect("send first config update");
+    assert_eq!(first.status(), StatusCode::OK);
+    let first_body: Value = first.json().await.expect("decode first response");
+    let latest_revision = first_body["revision"].as_u64().expect("new revision");
+    assert_eq!(latest_revision, base_revision + 1);
+
+    payload["logRetentionDays"] = json!(99);
+    payload["expectedRevision"] = json!(base_revision);
+    let stale = client
+        .put(format!("http://{addr}/api/config"))
+        .json(&payload)
+        .send()
+        .await
+        .expect("send stale config update");
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let stale_body: Value = stale.json().await.expect("decode conflict response");
+    assert_eq!(stale_body["revision"].as_u64(), Some(latest_revision));
+
+    let after: Value = client
+        .get(format!("http://{addr}/api/config"))
+        .send()
+        .await
+        .expect("send config request")
+        .json()
+        .await
+        .expect("decode config response");
+    assert_eq!(after["revision"].as_u64(), Some(latest_revision));
+    assert_eq!(after["logRetentionDays"].as_u64(), Some(7));
+
+    let disk: Value =
+        serde_json::from_str(&stdfs::read_to_string(&paths.config_path).expect("read config file"))
+            .expect("parse config file");
+    assert_eq!(disk["logRetentionDays"].as_u64(), Some(7));
+
+    gateway_handle.abort();
+    let _ = stdfs::remove_dir_all(&paths.home_dir);
+}
+
+#[tokio::test]
+async fn config_update_without_revision_still_overwrites() {
+    let paths = test_paths("config-legacy-write");
+    let state = build_test_state(GatewayConfig::default(), paths.clone(), None);
+    let (addr, gateway_handle) = spawn_router(build_router(state)).await;
+    let client = reqwest::Client::new();
+
+    let revision = config_revision(&client, addr).await;
+    let mut payload: Value = client
+        .get(format!("http://{addr}/api/config"))
+        .send()
+        .await
+        .expect("send config request")
+        .json()
+        .await
+        .expect("decode config response");
+    // Simulate an older client that never saw the additive revision field.
+    payload
+        .as_object_mut()
+        .expect("config object")
+        .remove("revision");
+    payload["logRetentionDays"] = json!(3);
+
+    let response = client
+        .put(format!("http://{addr}/api/config"))
+        .json(&payload)
+        .send()
+        .await
+        .expect("send legacy config update");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.expect("decode update response");
+    assert_eq!(body["revision"].as_u64(), Some(revision + 1));
+
+    let after = config_revision(&client, addr).await;
+    assert_eq!(after, revision + 1);
+
+    gateway_handle.abort();
+    let _ = stdfs::remove_dir_all(&paths.home_dir);
 }

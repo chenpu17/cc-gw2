@@ -91,8 +91,8 @@ export function useProvidersState(base: WorkbenchConfigState) {
       ...config,
       providers: [...providers, payload]
     }
-    await gatewayApi.saveConfig(nextConfig)
-    setConfig(nextConfig)
+    const revision = await gatewayApi.saveConfig(nextConfig)
+    setConfig({ ...nextConfig, revision })
     void configQuery.refetch()
     pushToast({
       title: t('providers.toast.createSuccess', { name: payload.label || payload.id }),
@@ -108,8 +108,8 @@ export function useProvidersState(base: WorkbenchConfigState) {
       ...config,
       providers: providers.map((item) => (item.id === payload.id ? payload : item))
     }
-    await gatewayApi.saveConfig(nextConfig)
-    setConfig(nextConfig)
+    const revision = await gatewayApi.saveConfig(nextConfig)
+    setConfig({ ...nextConfig, revision })
     void configQuery.refetch()
     pushToast({
       title: t('providers.toast.updateSuccess', { name: payload.label || payload.id }),
@@ -408,8 +408,8 @@ export function useProvidersState(base: WorkbenchConfigState) {
     }
 
     try {
-      await gatewayApi.saveConfig(nextConfig)
-      setConfig(nextConfig)
+      const revision = await gatewayApi.saveConfig(nextConfig)
+      setConfig({ ...nextConfig, revision })
       pushToast({
         title: t('providers.toast.deleteSuccess', { name: provider.label || provider.id }),
         variant: 'success'

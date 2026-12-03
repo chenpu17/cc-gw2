@@ -85,8 +85,20 @@ mod ui_routes;
 mod web_middleware;
 
 #[derive(Clone)]
+struct ConfigState {
+    config: GatewayConfig,
+    /// Monotonic revision bumped on every successful config write. It is
+    /// process-local (not persisted) and is the CAS token exposed to clients.
+    revision: u64,
+}
+
+#[derive(Clone)]
 struct AppState {
-    config: Arc<RwLock<GatewayConfig>>,
+    config: Arc<RwLock<ConfigState>>,
+    /// Serializes config writers so read-current → validate → persist →
+    /// publish is one critical section. A plain std mutex is enough: no
+    /// `.await` is held across the guard.
+    config_write_lock: Arc<Mutex<()>>,
     paths: Arc<GatewayPaths>,
     /// HMAC key authenticating `ccgw-r2.` reasoning-state envelopes. Loaded
     /// from `~/.cc-gw/reasoning.key` (or ephemeral if that fails).
@@ -243,8 +255,9 @@ struct StatusResponse {
 
 #[derive(Serialize)]
 struct ConfigInfoResponse {
-    config: GatewayConfig,
+    config: ConfigWebResponse,
     path: String,
+    revision: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -291,7 +304,7 @@ struct PresetNameBody {
 #[derive(Debug, Serialize)]
 struct ApplyPresetResponse {
     success: bool,
-    config: GatewayConfig,
+    config: ConfigWebResponse,
 }
 
 #[derive(Debug, Deserialize)]
@@ -491,7 +504,11 @@ async fn main() -> Result<()> {
         };
 
     let state = AppState {
-        config: Arc::new(RwLock::new(config.clone())),
+        config: Arc::new(RwLock::new(ConfigState {
+            config: config.clone(),
+            revision: 1,
+        })),
+        config_write_lock: Arc::new(Mutex::new(())),
         paths: Arc::new(paths),
         reasoning_signature_key,
         ui_root,
@@ -779,7 +796,131 @@ fn socket_addr(host: Option<&str>, port: u16) -> Result<SocketAddr> {
 }
 
 fn config_snapshot(state: &AppState) -> GatewayConfig {
-    state.config.read().expect("config lock poisoned").clone()
+    state
+        .config
+        .read()
+        .expect("config lock poisoned")
+        .config
+        .clone()
+}
+
+/// Reads the config and its revision under one guard so callers never pair a
+/// config snapshot with a revision that belongs to a different write.
+fn config_snapshot_with_revision(state: &AppState) -> (GatewayConfig, u64) {
+    let guard = state.config.read().expect("config lock poisoned");
+    (guard.config.clone(), guard.revision)
+}
+
+/// Web-safe config plus the revision token. `flatten` keeps the existing
+/// top-level camelCase contract (and modelRoutes key order) while adding the
+/// additive `revision` field existing clients ignore.
+#[derive(Debug, Serialize)]
+struct ConfigWebResponse {
+    #[serde(flatten)]
+    config: GatewayConfig,
+    revision: u64,
+}
+
+impl ConfigWebResponse {
+    fn new(config: GatewayConfig, revision: u64) -> Self {
+        Self {
+            config: config.sanitize_for_web(),
+            revision,
+        }
+    }
+}
+
+/// A config write either applied (new revision) or was rejected because the
+/// caller's expected revision no longer matches.
+enum ConfigWriteError {
+    Conflict { current_revision: u64 },
+    Other(anyhow::Error),
+}
+
+impl ConfigWriteError {
+    fn into_response(self) -> Response {
+        match self {
+            ConfigWriteError::Conflict { current_revision } => (
+                StatusCode::CONFLICT,
+                [(header::ETAG, format!("\"{current_revision}\""))],
+                Json(json!({
+                    "error": "配置已被其他会话修改，请刷新后重试",
+                    "revision": current_revision,
+                })),
+            )
+                .into_response(),
+            ConfigWriteError::Other(error) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": error.to_string() })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+/// Single transaction entry for config writes: takes the write gate, checks
+/// the caller's revision against the live one, applies `mutate`, validates,
+/// persists atomically, and only then publishes the new in-memory snapshot.
+fn write_config<F>(
+    state: &AppState,
+    expected_revision: Option<u64>,
+    mutate: F,
+) -> Result<u64, ConfigWriteError>
+where
+    F: FnOnce(&GatewayConfig) -> Result<GatewayConfig>,
+{
+    let _gate = state
+        .config_write_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let (current, revision) = {
+        let guard = state.config.read().expect("config lock poisoned");
+        (guard.config.clone(), guard.revision)
+    };
+
+    if let Some(expected) = expected_revision {
+        if expected != revision {
+            return Err(ConfigWriteError::Conflict {
+                current_revision: revision,
+            });
+        }
+    }
+
+    let next = mutate(&current).map_err(ConfigWriteError::Other)?;
+    next.validate_for_save().map_err(ConfigWriteError::Other)?;
+    save_config(&state.paths, &next).map_err(ConfigWriteError::Other)?;
+
+    let new_revision = revision.wrapping_add(1);
+    {
+        let mut guard = state.config.write().expect("config lock poisoned");
+        guard.config = next;
+        guard.revision = new_revision;
+    }
+    Ok(new_revision)
+}
+
+/// CAS config write used by the full-config endpoint and by handlers that
+/// captured a base revision alongside their snapshot.
+fn replace_config_cas(
+    state: &AppState,
+    config: GatewayConfig,
+    expected_revision: Option<u64>,
+) -> Result<u64, ConfigWriteError> {
+    write_config(state, expected_revision, |_| Ok(config))
+}
+
+/// Like `replace_config_cas` but maps a conflict/validation failure directly
+/// to the HTTP response handlers return, so internal CRUD endpoints cannot
+/// silently overwrite a concurrent change.
+fn replace_config_at_revision(
+    state: &AppState,
+    config: GatewayConfig,
+    revision: u64,
+) -> Result<(), Response> {
+    replace_config_cas(state, config, Some(revision))
+        .map(|_| ())
+        .map_err(ConfigWriteError::into_response)
 }
 
 /// Random per-process identifier written into upgrade state so a helper run can
@@ -903,13 +1044,6 @@ fn draining_response() -> Response {
         })),
     )
         .into_response()
-}
-
-fn replace_config(state: &AppState, config: GatewayConfig) -> Result<()> {
-    config.validate_for_save()?;
-    save_config(&state.paths, &config)?;
-    *state.config.write().expect("config lock poisoned") = config;
-    Ok(())
 }
 
 fn effective_body_limit(config: &GatewayConfig) -> usize {

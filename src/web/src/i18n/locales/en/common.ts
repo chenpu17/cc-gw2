@@ -77,6 +77,7 @@ export default {
   noMatches: 'No matches',
   unknownError: 'Unknown error',
   requestFailed: 'Request failed, please try again later',
+  configConflict: 'Configuration was changed by another window. Refresh and try again.',
   errorBoundary: {
     title: 'Something went wrong',
     description: 'The interface hit an unhandled problem. Reloading usually recovers; check the browser console if it keeps happening.',

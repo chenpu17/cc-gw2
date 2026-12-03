@@ -77,6 +77,7 @@ export default {
   noMatches: '无匹配项',
   unknownError: '未知错误',
   requestFailed: '请求失败，请稍后再试',
+  configConflict: '配置已被其他窗口修改，请刷新后重试',
   errorBoundary: {
     title: '页面渲染出错',
     description: '界面遇到了未处理的问题。刷新页面通常可以恢复；如果反复出现，请查看浏览器控制台。',

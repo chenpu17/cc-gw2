@@ -75,8 +75,8 @@ export function useSetupState() {
 
     setSavingProvider(true)
     try {
-      await gatewayApi.saveConfig(nextConfig)
-      setConfig(nextConfig)
+      const revision = await gatewayApi.saveConfig(nextConfig)
+      setConfig({ ...nextConfig, revision })
       void configQuery.refetch()
       setSetupProviderId(payload.id)
       pushToast({
@@ -123,8 +123,8 @@ export function useSetupState() {
 
     setSavingRoute(true)
     try {
-      await gatewayApi.saveConfig(nextConfig)
-      setConfig(nextConfig)
+      const revision = await gatewayApi.saveConfig(nextConfig)
+      setConfig({ ...nextConfig, revision })
       void configQuery.refetch()
       pushToast({ title: t('modelManagement.toast.routesSaved'), variant: 'success' })
     } catch (error) {

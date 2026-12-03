@@ -203,6 +203,9 @@ export interface CustomEndpointConfig {
 }
 
 export interface GatewayConfig {
+  /** Optimistic-concurrency token from GET /api/config. Sent back as
+   * `If-Match` on save; omitted by older clients (unconditional write). */
+  revision?: number
   // 新格式: HTTP/HTTPS 独立配置
   http?: HttpConfig
   https?: HttpsConfig
@@ -260,6 +263,7 @@ export interface ModelPriceOverride {
 export interface ConfigInfoResponse {
   config: GatewayConfig
   path: string
+  revision?: number
 }
 
 export interface WebAuthConfig {

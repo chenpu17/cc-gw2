@@ -330,8 +330,8 @@ export function useRoutingState(base: WorkbenchConfigState) {
             }
           }
         }
-        await gatewayApi.saveConfig(nextConfig)
-        setConfig(nextConfig)
+        const revision = await gatewayApi.saveConfig(nextConfig)
+        setConfig({ ...nextConfig, revision })
       }
 
       setDefaultsByEndpoint((previous) => ({
@@ -602,8 +602,8 @@ export function useRoutingState(base: WorkbenchConfigState) {
           }
         }
 
-        await gatewayApi.saveConfig(nextConfig)
-        setConfig(nextConfig)
+        const revision = await gatewayApi.saveConfig(nextConfig)
+        setConfig({ ...nextConfig, revision })
       } else {
         const nextEndpoints = [...(config!.customEndpoints ?? [])]
         const endpointIndex = nextEndpoints.findIndex((item) => item.id === endpoint)
@@ -633,8 +633,8 @@ export function useRoutingState(base: WorkbenchConfigState) {
           customEndpoints: nextEndpoints
         }
 
-        await gatewayApi.saveConfig(nextConfig)
-        setConfig(nextConfig)
+        const revision = await gatewayApi.saveConfig(nextConfig)
+        setConfig({ ...nextConfig, revision })
       }
 
       pushToast({
@@ -742,12 +742,12 @@ export function useRoutingState(base: WorkbenchConfigState) {
   }
 
   const saveSystemRoutesMutation = useAppMutation<
-    { endpoint: 'anthropic' | 'openai'; nextConfig: GatewayConfig },
+    { endpoint: 'anthropic' | 'openai'; nextConfig: GatewayConfig; revision: number },
     { endpoint: 'anthropic' | 'openai'; nextConfig: GatewayConfig }
   >({
     mutationFn: async (payload) => {
-      await gatewayApi.saveConfig(payload.nextConfig)
-      return payload
+      const revision = await gatewayApi.saveConfig(payload.nextConfig)
+      return { ...payload, revision }
     }
   })
 
@@ -873,11 +873,11 @@ export function useRoutingState(base: WorkbenchConfigState) {
           },
           modelRoutes: endpoint === 'anthropic' ? scopedRoutes.all : config!.modelRoutes ?? {}
         }
-        await saveSystemRoutesMutation.mutateAsync({
+        const saved = await saveSystemRoutesMutation.mutateAsync({
           endpoint: endpoint as 'anthropic' | 'openai',
           nextConfig
         })
-        setConfig(nextConfig)
+        setConfig({ ...saved.nextConfig, revision: saved.revision })
       }
 
       setRoutesByEndpoint((previous) => {

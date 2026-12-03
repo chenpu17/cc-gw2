@@ -853,8 +853,13 @@ pub(super) fn build_status_response(state: &AppState, endpoint: Option<&str>) ->
     }
 }
 
-pub(super) async fn api_config(State(state): State<AppState>) -> Json<GatewayConfig> {
-    Json(config_snapshot(&state).sanitize_for_web())
+pub(super) async fn api_config(State(state): State<AppState>) -> Response {
+    let (config, revision) = config_snapshot_with_revision(&state);
+    let mut response = Json(ConfigWebResponse::new(config, revision)).into_response();
+    if let Ok(etag) = HeaderValue::from_str(&format!("\"{revision}\"")) {
+        response.headers_mut().insert(header::ETAG, etag);
+    }
+    response
 }
 
 #[derive(Debug, Deserialize)]
@@ -1035,10 +1040,11 @@ pub(super) async fn api_backends_health(
 }
 
 pub(super) async fn api_config_info(State(state): State<AppState>) -> Json<ConfigInfoResponse> {
-    let config = config_snapshot(&state).sanitize_for_web();
+    let (config, revision) = config_snapshot_with_revision(&state);
     Json(ConfigInfoResponse {
-        config,
+        config: ConfigWebResponse::new(config, revision),
         path: state.paths.config_path.display().to_string(),
+        revision,
     })
 }
 
@@ -1401,48 +1407,97 @@ pub(super) async fn api_provider_models_probe(
     }
 }
 
+fn bad_request(message: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": message.into() })),
+    )
+        .into_response()
+}
+
+/// Resolves the optimistic-concurrency token from `If-Match` (preferred) or
+/// the body's `expectedRevision` field. An absent/`*`/null token means the
+/// caller is an older client: apply unconditionally.
+fn expected_revision_from_request(
+    headers: &HeaderMap,
+    body: &Value,
+) -> Result<Option<u64>, Response> {
+    if let Some(raw) = headers.get(header::IF_MATCH) {
+        let raw = raw
+            .to_str()
+            .map_err(|_| bad_request("Invalid If-Match header"))?
+            .trim();
+        if raw == "*" {
+            return Ok(None);
+        }
+        let token = raw.strip_prefix("W/").unwrap_or(raw).trim_matches('"');
+        return token
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| bad_request("Invalid If-Match revision"));
+    }
+
+    let Some(value) = body.get("expectedRevision") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let parsed = value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()));
+    parsed
+        .map(Some)
+        .ok_or_else(|| bad_request("Invalid expectedRevision"))
+}
+
 pub(super) async fn api_config_update(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let current = config_snapshot(&state);
+    let expected_revision = match expected_revision_from_request(&headers, &body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+
     let mut next: GatewayConfig = match serde_json::from_value(body.clone()) {
         Ok(value) => value,
         Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("Invalid config payload: {error}") })),
-            )
-                .into_response();
+            return bad_request(format!("Invalid config payload: {error}"));
         }
     };
 
-    if !body
-        .as_object()
-        .is_some_and(|object| object.contains_key("webAuth"))
-    {
-        next.web_auth = current.web_auth.clone();
-    } else if next.web_auth.is_some() && current.web_auth.is_some() {
-        let mut merged = current.web_auth.clone().unwrap_or_default();
-        let incoming = next.web_auth.clone().unwrap_or_default();
-        merged.enabled = incoming.enabled;
-        merged.username = incoming.username.or(merged.username);
-        if incoming.password_hash.is_some() {
-            merged.password_hash = incoming.password_hash;
+    match write_config(&state, expected_revision, |current| {
+        if !body
+            .as_object()
+            .is_some_and(|object| object.contains_key("webAuth"))
+        {
+            next.web_auth = current.web_auth.clone();
+        } else if next.web_auth.is_some() && current.web_auth.is_some() {
+            let mut merged = current.web_auth.clone().unwrap_or_default();
+            let incoming = next.web_auth.clone().unwrap_or_default();
+            merged.enabled = incoming.enabled;
+            merged.username = incoming.username.or(merged.username);
+            if incoming.password_hash.is_some() {
+                merged.password_hash = incoming.password_hash;
+            }
+            if incoming.password_salt.is_some() {
+                merged.password_salt = incoming.password_salt;
+            }
+            next.web_auth = Some(merged);
         }
-        if incoming.password_salt.is_some() {
-            merged.password_salt = incoming.password_salt;
+        Ok(next)
+    }) {
+        Ok(revision) => {
+            let mut response =
+                Json(json!({ "success": true, "revision": revision })).into_response();
+            if let Ok(etag) = HeaderValue::from_str(&format!("\"{revision}\"")) {
+                response.headers_mut().insert(header::ETAG, etag);
+            }
+            response
         }
-        next.web_auth = Some(merged);
-    }
-
-    match replace_config(&state, next) {
-        Ok(()) => Json(json!({ "success": true })).into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": error.to_string() })),
-        )
-            .into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -1532,7 +1587,7 @@ pub(super) async fn api_custom_endpoints_create(
         path.path = normalize_path(&path.path);
     }
 
-    let mut config = config_snapshot(&state);
+    let (mut config, config_revision) = config_snapshot_with_revision(&state);
     if config
         .custom_endpoints
         .iter()
@@ -1576,13 +1631,9 @@ pub(super) async fn api_custom_endpoints_create(
         ..CustomEndpointConfig::default()
     };
     config.custom_endpoints.push(endpoint.clone());
-    match replace_config(&state, config) {
+    match replace_config_at_revision(&state, config, config_revision) {
         Ok(()) => Json(json!({ "success": true, "endpoint": endpoint })).into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": error.to_string() })),
-        )
-            .into_response(),
+        Err(response) => response,
     }
 }
 
@@ -1591,7 +1642,7 @@ pub(super) async fn api_custom_endpoints_update(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<CustomEndpointBody>,
 ) -> Response {
-    let mut config = config_snapshot(&state);
+    let (mut config, config_revision) = config_snapshot_with_revision(&state);
     let Some(index) = config
         .custom_endpoints
         .iter()
@@ -1684,13 +1735,9 @@ pub(super) async fn api_custom_endpoints_update(
     }
 
     config.custom_endpoints[index] = updated.clone();
-    match replace_config(&state, config) {
+    match replace_config_at_revision(&state, config, config_revision) {
         Ok(()) => Json(json!({ "success": true, "endpoint": updated })).into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": error.to_string() })),
-        )
-            .into_response(),
+        Err(response) => response,
     }
 }
 
@@ -1698,7 +1745,7 @@ pub(super) async fn api_custom_endpoints_delete(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let mut config = config_snapshot(&state);
+    let (mut config, config_revision) = config_snapshot_with_revision(&state);
     let Some(existing) = config
         .custom_endpoints
         .iter()
@@ -1719,13 +1766,9 @@ pub(super) async fn api_custom_endpoints_delete(
             .into_response();
     }
     config.custom_endpoints.retain(|endpoint| endpoint.id != id);
-    match replace_config(&state, config) {
+    match replace_config_at_revision(&state, config, config_revision) {
         Ok(()) => Json(json!({ "success": true })).into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": error.to_string() })),
-        )
-            .into_response(),
+        Err(response) => response,
     }
 }
 
@@ -1746,7 +1789,7 @@ pub(super) async fn api_routing_presets_create(
         )
             .into_response();
     };
-    let mut config = config_snapshot(&state);
+    let (mut config, config_revision) = config_snapshot_with_revision(&state);
     let Some(endpoint) = parse_preset_endpoint(&config, &endpoint) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -1793,13 +1836,9 @@ pub(super) async fn api_routing_presets_create(
         current_presets
             .sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
         let presets = current_presets.clone();
-        match replace_config(&state, config) {
+        match replace_config_at_revision(&state, config, config_revision) {
             Ok(()) => Json(json!({ "success": true, "presets": presets })).into_response(),
-            Err(error) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": error.to_string() })),
-            )
-                .into_response(),
+            Err(response) => response,
         }
     } else {
         let Some(custom_endpoint) = config
@@ -1844,13 +1883,9 @@ pub(super) async fn api_routing_presets_create(
             .routing_presets
             .sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
         let presets = custom_endpoint.routing_presets.clone();
-        match replace_config(&state, config) {
+        match replace_config_at_revision(&state, config, config_revision) {
             Ok(()) => Json(json!({ "success": true, "presets": presets })).into_response(),
-            Err(error) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": error.to_string() })),
-            )
-                .into_response(),
+            Err(response) => response,
         }
     }
 }
@@ -1872,7 +1907,7 @@ pub(super) async fn api_routing_presets_apply(
         )
             .into_response();
     };
-    let mut config = config_snapshot(&state);
+    let (mut config, config_revision) = config_snapshot_with_revision(&state);
     let Some(endpoint) = parse_preset_endpoint(&config, &endpoint) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -1908,17 +1943,13 @@ pub(super) async fn api_routing_presets_apply(
         if endpoint == "anthropic" {
             config.model_routes = preset.model_routes;
         }
-        match replace_config(&state, config.clone()) {
-            Ok(()) => Json(ApplyPresetResponse {
+        match replace_config_cas(&state, config.clone(), Some(config_revision)) {
+            Ok(revision) => Json(ApplyPresetResponse {
                 success: true,
-                config: config.sanitize_for_web(),
+                config: ConfigWebResponse::new(config, revision),
             })
             .into_response(),
-            Err(error) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": error.to_string() })),
-            )
-                .into_response(),
+            Err(error) => error.into_response(),
         }
     } else {
         let preset = config
@@ -1962,18 +1993,13 @@ pub(super) async fn api_routing_presets_apply(
         routing.model_routes = preset.model_routes;
         routing.model_routes_by_protocol = preset.model_routes_by_protocol;
         custom_endpoint.routing = Some(routing.clone());
-        let updated = config.sanitize_for_web();
-        match replace_config(&state, config) {
-            Ok(()) => Json(ApplyPresetResponse {
+        match replace_config_cas(&state, config.clone(), Some(config_revision)) {
+            Ok(revision) => Json(ApplyPresetResponse {
                 success: true,
-                config: updated,
+                config: ConfigWebResponse::new(config, revision),
             })
             .into_response(),
-            Err(error) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": error.to_string() })),
-            )
-                .into_response(),
+            Err(error) => error.into_response(),
         }
     }
 }
@@ -1982,7 +2008,7 @@ pub(super) async fn api_routing_presets_delete(
     State(state): State<AppState>,
     AxumPath((endpoint, name)): AxumPath<(String, String)>,
 ) -> Response {
-    let mut config = config_snapshot(&state);
+    let (mut config, config_revision) = config_snapshot_with_revision(&state);
     let Some(endpoint) = parse_preset_endpoint(&config, &endpoint) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -2008,13 +2034,9 @@ pub(super) async fn api_routing_presets_delete(
                 .into_response();
         }
         let next = presets.clone();
-        match replace_config(&state, config) {
+        match replace_config_at_revision(&state, config, config_revision) {
             Ok(()) => Json(json!({ "success": true, "presets": next })).into_response(),
-            Err(error) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": error.to_string() })),
-            )
-                .into_response(),
+            Err(response) => response,
         }
     } else {
         let Some(custom_endpoint) = config
@@ -2040,13 +2062,9 @@ pub(super) async fn api_routing_presets_delete(
                 .into_response();
         }
         let next = custom_endpoint.routing_presets.clone();
-        match replace_config(&state, config) {
+        match replace_config_at_revision(&state, config, config_revision) {
             Ok(()) => Json(json!({ "success": true, "presets": next })).into_response(),
-            Err(error) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": error.to_string() })),
-            )
-                .into_response(),
+            Err(response) => response,
         }
     }
 }

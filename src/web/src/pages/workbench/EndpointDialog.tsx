@@ -176,7 +176,7 @@ export function EndpointDialog({
 
   const createMutation = useAppMutation({
     mutationFn: customEndpointsApi.create,
-    invalidateKeys: [queryKeys.customEndpoints.all()],
+    invalidateKeys: [queryKeys.customEndpoints.all(), queryKeys.config.full(), queryKeys.config.info()],
     successToast: () => ({ title: t('modelManagement.createEndpointSuccess') }),
     errorToast: (error) => ({ title: t('modelManagement.createEndpointError', { error: error.message }) }),
     onSuccess: async (response) => {
@@ -188,7 +188,7 @@ export function EndpointDialog({
   const updateMutation = useAppMutation({
     mutationFn: (data: { id: string; updates: Parameters<typeof customEndpointsApi.update>[1] }) =>
       customEndpointsApi.update(data.id, data.updates),
-    invalidateKeys: [queryKeys.customEndpoints.all()],
+    invalidateKeys: [queryKeys.customEndpoints.all(), queryKeys.config.full(), queryKeys.config.info()],
     successToast: () => ({ title: t('modelManagement.updateEndpointSuccess') }),
     errorToast: (error) => ({ title: t('modelManagement.updateEndpointError', { error: error.message }) }),
     onSuccess: async () => {

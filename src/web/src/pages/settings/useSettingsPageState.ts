@@ -68,7 +68,7 @@ export function useSettingsPageState() {
     mutationFn: settingsApi.saveWebAuth,
     successToast: () => ({ title: t('settings.auth.toast.success') }),
     errorToast: (error) => ({ title: t('settings.auth.toast.failure', { message: error.message }) }),
-    invalidateKeys: [queryKeys.auth.web()]
+    invalidateKeys: [queryKeys.auth.web(), queryKeys.config.info()]
   })
 
   const cleanupLogsMutation = useAppMutation({
@@ -416,8 +416,8 @@ export function useSettingsPageState() {
 
       const payload = { ...nextConfig } as GatewayConfig & { webAuth?: never }
       delete payload.webAuth
-      await gatewayApi.saveConfig(payload)
-      setConfig({ ...nextConfig, webAuth: config.webAuth })
+      const revision = await gatewayApi.saveConfig(payload)
+      setConfig({ ...nextConfig, webAuth: config.webAuth, revision })
       // Clear the saved draft immediately instead of waiting for the refetch.
       // Otherwise the route blocker still reports unsaved billing changes and
       // intercepts SPA navigation right after a successful save.

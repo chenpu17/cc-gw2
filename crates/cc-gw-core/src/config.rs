@@ -2,7 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use indexmap::IndexMap;
@@ -1083,17 +1086,70 @@ pub fn load_or_init_config(port_override: Option<u16>) -> Result<(GatewayPaths, 
 }
 
 pub fn save_config(paths: &GatewayPaths, config: &GatewayConfig) -> Result<()> {
-    let data = serde_json::to_string_pretty(config)?;
-    let temp_path = paths.config_path.with_extension("json.tmp");
-    fs::write(&temp_path, data)
-        .with_context(|| format!("写入配置失败: {}", temp_path.display()))?;
-    fs::rename(&temp_path, &paths.config_path).with_context(|| {
-        format!(
-            "替换配置失败: {} -> {}",
-            temp_path.display(),
-            paths.config_path.display()
-        )
-    })?;
+    let data = serde_json::to_vec_pretty(config)?;
+    write_file_atomically(&paths.config_path, &data)
+}
+
+/// Writes `data` to a uniquely named temporary file in the destination
+/// directory, fsyncs it, and atomically renames it over `path`. Concurrent
+/// writers therefore never interleave bytes inside the same temp file, and a
+/// crash mid-write leaves the previous file intact. The parent directory is
+/// fsynced on Unix so the rename itself survives a power loss.
+fn write_file_atomically(path: &Path, data: &[u8]) -> Result<()> {
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.json");
+    let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let temp_path = parent.join(format!(
+        ".{file_name}.{}.{}.{}.tmp",
+        std::process::id(),
+        nanos,
+        unique
+    ));
+
+    let result = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .with_context(|| format!("创建临时配置文件失败: {}", temp_path.display()))?;
+        file.write_all(data)
+            .with_context(|| format!("写入配置失败: {}", temp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("同步配置失败: {}", temp_path.display()))?;
+        drop(file);
+        fs::rename(&temp_path, path).with_context(|| {
+            format!(
+                "替换配置失败: {} -> {}",
+                temp_path.display(),
+                path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+
+    #[cfg(unix)]
+    {
+        // Best-effort: the rename is already visible; syncing the directory
+        // makes the new directory entry durable too.
+        if let Ok(directory) = fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
+    }
+
     Ok(())
 }
 

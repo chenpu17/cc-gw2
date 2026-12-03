@@ -151,7 +151,7 @@ pub(super) async fn api_auth_web_update(
     State(state): State<AppState>,
     Json(body): Json<UpdateWebAuthBody>,
 ) -> Response {
-    let mut config = config_snapshot(&state);
+    let (mut config, config_revision) = config_snapshot_with_revision(&state);
     let current = config.web_auth.clone().unwrap_or_default();
     let normalized_username = auth::sanitize_username(body.username.as_deref());
     let raw_password = body.password.as_deref().filter(|value| !value.is_empty());
@@ -193,7 +193,7 @@ pub(super) async fn api_auth_web_update(
     }
 
     config.web_auth = Some(next_auth.clone());
-    match replace_config(&state, config) {
+    match replace_config_at_revision(&state, config, config_revision) {
         Ok(()) => {
             if !body.enabled || raw_password.is_some() || username_changed {
                 state.sessions.revoke_all();
@@ -208,10 +208,6 @@ pub(super) async fn api_auth_web_update(
             }))
             .into_response()
         }
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": error.to_string() })),
-        )
-            .into_response(),
+        Err(response) => response,
     }
 }
