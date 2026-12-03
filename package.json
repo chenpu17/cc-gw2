@@ -36,6 +36,7 @@
     "build:web": "pnpm --filter @cc-gw/web build",
     "bundle:native": "node scripts/bundle-native-binary.mjs",
     "smoke:cli": "node scripts/smoke-cli.mjs",
+    "smoke:real-api": "node scripts/smoke-real-api.mjs",
     "test:cli-upgrade": "pnpm --filter @cc-gw/cli exec node --import tsx --test upgrade.test.ts",
     "build:package": "pnpm run sync:native-versions && pnpm run build:cli && pnpm run build:web",
     "docs:readme-screenshots": "pnpm build && node scripts/capture-readme-screenshots.mjs",

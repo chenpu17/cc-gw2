@@ -1,0 +1,614 @@
+#!/usr/bin/env node
+// Opt-in real-API smoke test for the GPT-6.2 × Claude Code path.
+//
+// Default: refuses to run. Set CC_GW_REAL_API_OPT_IN=1 and provide
+// OPENAI_API_KEY (and optionally OPENAI_BASE_URL / CC_GW_REAL_MODEL) to send a
+// tiny streaming tool turn plus one non-streaming replay turn through an
+// isolated gateway. `--self-test` runs the same flow against a local fake
+// Responses upstream, and `--dry-run` only prints the plan.
+//
+// Safety: never prints the upstream key or request payloads, writes only to a
+// temp CC_GW_HOME, caps request count and estimated spend, and aborts on the
+// first error.
+
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import http from 'node:http'
+import net from 'node:net'
+import { spawn } from 'node:child_process'
+import process from 'node:process'
+
+const SYSTEM_PROMPT =
+  'You are a gateway verification assistant. Follow tool instructions exactly and never invent tool output.'
+const TOOL = {
+  name: 'get_time',
+  description: 'Return the current time for an IANA timezone.',
+  input_schema: {
+    type: 'object',
+    properties: { timezone: { type: 'string', description: 'IANA timezone, e.g. UTC' } },
+    required: ['timezone'],
+  },
+}
+
+// Standard short-context USD per token, used only as a local spend guard.
+// Published fixtures; long-context/service-tier prices are not modeled here.
+const PRICES = {
+  'gpt-6.2-sol': { input: 2e-6, output: 10e-6, read: 0.1e-6, write: 5e-6 },
+  'gpt-6.2-astra': { input: 8e-6, output: 40e-6, read: 0.4e-6, write: 20e-6 },
+  'gpt-6.1-terra': { input: 1e-6, output: 5e-6, read: 0.05e-6, write: 2.5e-6 },
+  'gpt-6-luna': { input: 0.1e-6, output: 0.5e-6, read: 0.01e-6, write: 0.25e-6 },
+}
+
+const MAX_REQUESTS = 2
+const DEFAULT_TIMEOUT_MS = 120_000
+
+function fail(message) {
+  const error = new Error(message)
+  error.userFacing = true
+  throw error
+}
+
+function numberFromEnv(name, fallback, { min = 0, max = Infinity } = {}) {
+  const raw = process.env[name]
+  if (raw === undefined || raw.trim() === '') {
+    return fallback
+  }
+  const value = Number(raw)
+  if (!Number.isFinite(value) || value < min || value > max) {
+    fail(`${name} 必须是 ${min}–${max} 之间的数字，当前为 ${raw}`)
+  }
+  return value
+}
+
+function binaryPath() {
+  const executable = process.platform === 'win32' ? 'cc-gw-server.exe' : 'cc-gw-server'
+  for (const dir of ['release', 'debug']) {
+    const candidate = path.join(process.cwd(), 'target', dir, executable)
+    if (fs.existsSync(candidate)) {
+      return candidate
+    }
+  }
+  fail('未找到已构建的服务端二进制，请先运行 pnpm build（或 cargo build）')
+}
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer()
+    server.on('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address()
+      if (!address || typeof address === 'string') {
+        server.close(() => reject(new Error('无法分配本地端口')))
+        return
+      }
+      server.close((error) => (error ? reject(error) : resolve(address.port)))
+    })
+  })
+}
+
+function waitForHealth(port) {
+  const deadline = Date.now() + 30_000
+  return (async () => {
+    while (Date.now() < deadline) {
+      try {
+        const response = await fetch(`http://127.0.0.1:${port}/health`)
+        if (response.ok) {
+          return
+        }
+      } catch {}
+      await new Promise((resolve) => setTimeout(resolve, 150))
+    }
+    fail('网关未在 30 秒内就绪')
+  })()
+}
+
+function gatewayConfig({ port, baseUrl, apiKey, model }) {
+  const defaults = {
+    completion: model,
+    reasoning: model,
+    background: null,
+    longContextThreshold: 60_000,
+  }
+  return {
+    host: '127.0.0.1',
+    port,
+    providers: [
+      {
+        id: 'real-smoke',
+        label: 'Real API smoke',
+        type: 'openai-responses',
+        baseUrl,
+        apiKey,
+        defaultModel: model,
+        models: [{ id: model, label: model }],
+      },
+    ],
+    defaults,
+    endpointRouting: {
+      anthropic: { defaults, modelRoutes: {} },
+      openai: { defaults, modelRoutes: {} },
+    },
+    modelRoutes: {},
+    logRetentionDays: 1,
+    storeRequestPayloads: false,
+    storeResponsePayloads: false,
+    requestLogging: true,
+    responseLogging: false,
+    logLevel: 'error',
+    webAuth: { enabled: false, username: '', passwordHash: '', passwordSalt: '' },
+  }
+}
+
+function startGateway({ home, port, baseUrl, apiKey, model }) {
+  const configDir = path.join(home, '.cc-gw')
+  fs.mkdirSync(configDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(configDir, 'config.json'),
+    JSON.stringify(gatewayConfig({ port, baseUrl, apiKey, model }), null, 2),
+    'utf8'
+  )
+
+  const env = { ...process.env, HOME: home, PORT: String(port) }
+  delete env.CC_GW_HOME
+  const child = spawn(binaryPath(), [], {
+    cwd: process.cwd(),
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const tail = []
+  const record = (chunk) => {
+    for (const line of String(chunk).split('\n')) {
+      if (!line.trim()) continue
+      tail.push(line.slice(0, 500))
+      if (tail.length > 40) tail.shift()
+    }
+  }
+  child.stdout.on('data', record)
+  child.stderr.on('data', record)
+  child.on('error', (error) => tail.push(`spawn error: ${error.message}`))
+  return { child, tail }
+}
+
+async function stopGateway(child) {
+  if (!child || child.exitCode !== null) return
+  child.kill('SIGINT')
+  await Promise.race([
+    new Promise((resolve) => child.once('exit', resolve)),
+    new Promise((resolve) => setTimeout(resolve, 2_000)),
+  ])
+  if (child.exitCode === null) child.kill('SIGKILL')
+}
+
+function redact(text, secrets) {
+  let result = String(text)
+  for (const secret of secrets.filter(Boolean)) {
+    result = result.split(secret).join('[redacted]')
+  }
+  return result
+}
+
+function anthropicHeaders() {
+  return {
+    'content-type': 'application/json',
+    'x-api-key': 'sk-ccgw-real-smoke',
+    'anthropic-version': '2023-06-01',
+  }
+}
+
+function sseUsage(usage) {
+  return usage && typeof usage === 'object' ? usage : {}
+}
+
+function mergeUsage(target, usage) {
+  for (const [key, value] of Object.entries(sseUsage(usage))) {
+    if (typeof value === 'number') {
+      target[key] = value
+    } else if (value && typeof value === 'object') {
+      target[key] = { ...(target[key] ?? {}), ...value }
+    }
+  }
+  return target
+}
+
+// Parse an Anthropic Messages SSE body into blocks/usage. The stream is small
+// enough to buffer; the per-request timeout already bounds it.
+function parseAnthropicSse(payload) {
+  const blocks = []
+  const usage = {}
+  let stopReason = null
+  const argumentBuffers = new Map()
+
+  for (const line of payload.split('\n')) {
+    if (!line.startsWith('data:')) continue
+    const data = line.slice(5).trim()
+    if (!data || data === '[DONE]') continue
+    let event
+    try {
+      event = JSON.parse(data)
+    } catch {
+      continue
+    }
+    if (event.type === 'error') {
+      fail(`网关返回 SSE error: ${event.error?.message ?? JSON.stringify(event.error ?? event)}`)
+    }
+    if (event.type === 'message_start') {
+      mergeUsage(usage, event.message?.usage)
+      for (const [index, block] of (event.message?.content ?? []).entries()) {
+        blocks[index] = { ...block }
+      }
+      continue
+    }
+    if (event.type === 'content_block_start' && event.content_block) {
+      blocks[event.index] = { ...event.content_block }
+      if (event.content_block.type === 'tool_use') {
+        argumentBuffers.set(event.index, '')
+      }
+      continue
+    }
+    if (event.type === 'content_block_delta' && event.delta) {
+      const block = (blocks[event.index] ??= { type: 'text', text: '' })
+      if (event.delta.type === 'text_delta') {
+        block.text = `${block.text ?? ''}${event.delta.text ?? ''}`
+      } else if (event.delta.type === 'thinking_delta') {
+        block.thinking = `${block.thinking ?? ''}${event.delta.thinking ?? ''}`
+      } else if (event.delta.type === 'signature_delta') {
+        block.signature = event.delta.signature ?? ''
+      } else if (event.delta.type === 'input_json_delta') {
+        argumentBuffers.set(event.index, `${argumentBuffers.get(event.index) ?? ''}${event.delta.partial_json ?? ''}`)
+      }
+      continue
+    }
+    if (event.type === 'content_block_stop') {
+      const block = blocks[event.index]
+      if (block?.type === 'tool_use') {
+        const raw = argumentBuffers.get(event.index) ?? ''
+        if (raw.trim()) {
+          try {
+            block.input = JSON.parse(raw)
+          } catch {
+            fail(`tool_use 参数不是合法 JSON: ${redact(raw, [])}`)
+          }
+        }
+      }
+      continue
+    }
+    if (event.type === 'message_delta') {
+      mergeUsage(usage, event.usage)
+      stopReason = event.delta?.stop_reason ?? stopReason
+    }
+  }
+
+  const content = blocks.filter(Boolean).map((block) => {
+    if (block.type === 'thinking') {
+      return { type: 'thinking', thinking: block.thinking ?? '', signature: block.signature ?? '' }
+    }
+    if (block.type === 'redacted_thinking') {
+      return { type: 'redacted_thinking', data: block.data ?? '' }
+    }
+    if (block.type === 'tool_use') {
+      return { type: 'tool_use', id: block.id, name: block.name, input: block.input ?? {} }
+    }
+    return { type: 'text', text: block.text ?? '' }
+  })
+  return { content, usage, stopReason }
+}
+
+async function messagesRequest({ port, body, timeoutMs, secrets }) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+      method: 'POST',
+      headers: anthropicHeaders(),
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    })
+    const text = await response.text()
+    if (!response.ok) {
+      fail(`网关请求失败 HTTP ${response.status}: ${redact(text, secrets).slice(0, 1_200)}`)
+    }
+    if (body.stream) {
+      return parseAnthropicSse(text)
+    }
+    const json = JSON.parse(text)
+    return { content: json.content ?? [], usage: json.usage ?? {}, stopReason: json.stop_reason ?? null }
+  } catch (error) {
+    if (error.name === 'AbortError') {
+      fail(`请求在 ${timeoutMs}ms 后超时`)
+    }
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function usageCost(model, usage) {
+  const price = PRICES[model]
+  if (!price) return null
+  const input = Number(usage.input_tokens ?? 0)
+  const output = Number(usage.output_tokens ?? 0)
+  const read = Number(usage.cache_read_input_tokens ?? 0)
+  const write = Number(usage.cache_creation_input_tokens ?? 0)
+  // Anthropic-shaped usage excludes cache read/write from `input_tokens`, so
+  // charge all three. Some upstreams already fold cache into input; counting
+  // it again only makes this stop-loss guard more conservative.
+  return input * price.input + read * price.read + write * price.write + output * price.output
+}
+
+function assertBudget(model, usage, spent, limit) {
+  const cost = usageCost(model, usage)
+  if (cost === null) return spent
+  const next = spent + cost
+  if (next > limit) {
+    fail(`估算费用 $${next.toFixed(6)} 超过上限 $${limit.toFixed(4)}，已停止`)
+  }
+  return next
+}
+
+function summarizeUsage(usage) {
+  const pick = (key) => (usage[key] === undefined || usage[key] === null ? null : usage[key])
+  return {
+    input: pick('input_tokens'),
+    output: pick('output_tokens'),
+    cacheRead: pick('cache_read_input_tokens'),
+    cacheWrite: pick('cache_creation_input_tokens'),
+  }
+}
+
+function plan({ model, baseUrl, requests, limit }) {
+  return {
+    model,
+    upstream: baseUrl,
+    requests,
+    maxEstimatedCostUsd: limit,
+    note: '费用上限按标准短上下文价格保守估算，只用于止损，不是账单。',
+  }
+}
+
+async function runSelfTest({ timeoutMs }) {
+  const upstreamPort = await getFreePort()
+  const records = []
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (chunk) => {
+      raw += chunk
+      if (raw.length > 1_000_000) req.destroy()
+    })
+    req.on('end', () => {
+      if (req.method !== 'POST' || req.url !== '/v1/responses') {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      let body = {}
+      try {
+        body = JSON.parse(raw)
+      } catch {}
+      records.push({ body, authorization: req.headers.authorization ?? null })
+      const model = body.model ?? 'gpt-6.2-sol'
+      const usage = {
+        input_tokens: 1_200,
+        output_tokens: 40,
+        total_tokens: 1_240,
+        input_tokens_details: {
+          cached_tokens: 0,
+          cache_write_tokens: 800,
+          cache_write_tokens_details: { ttl_30m_tokens: 800, ttl_12h_tokens: 0 },
+        },
+        output_tokens_details: { reasoning_tokens: 24 },
+      }
+      if (body.stream === true) {
+        const created = { id: 'resp_self', object: 'response', created_at: 1_700_000_000, model, status: 'in_progress' }
+        const call = {
+          id: 'fc_self',
+          type: 'function_call',
+          call_id: 'call_self',
+          name: 'get_time',
+          arguments: '{"timezone":"UTC"}',
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write(`data: ${JSON.stringify({ type: 'response.created', response: created })}\n\n`)
+        res.write(`data: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { ...call, arguments: '' } })}\n\n`)
+        res.write(`data: ${JSON.stringify({ type: 'response.function_call_arguments.delta', item_id: 'fc_self', output_index: 0, delta: '{"timezone":"UTC"}' })}\n\n`)
+        res.write(`data: ${JSON.stringify({ type: 'response.function_call_arguments.done', item_id: 'fc_self', output_index: 0, arguments: call.arguments })}\n\n`)
+        res.write(`data: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: call })}\n\n`)
+        res.write(`data: ${JSON.stringify({ type: 'response.completed', response: { ...created, status: 'completed', output: [call], usage } })}\n\n`)
+        res.end('data: [DONE]\n\n')
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        id: 'resp_self_done',
+        object: 'response',
+        created_at: 1_700_000_001,
+        model,
+        status: 'completed',
+        output: [{ id: 'msg_self', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'DONE' }] }],
+        usage,
+      }))
+    })
+  })
+  await new Promise((resolve) => server.listen(upstreamPort, '127.0.0.1', resolve))
+
+  try {
+    const result = await runFlow({
+      baseUrl: `http://127.0.0.1:${upstreamPort}`,
+      apiKey: 'dummy-real-smoke',
+      model: 'gpt-6.2-sol',
+      timeoutMs,
+      limit: 0.05,
+    })
+    if (records.length !== 2) {
+      fail(`自检期望 2 次上游请求，实际 ${records.length} 次`)
+    }
+    for (const record of records) {
+      if (record.authorization !== 'Bearer dummy-real-smoke') {
+        fail(`上游鉴权头未正确转发: ${record.authorization}`)
+      }
+    }
+    const first = records[0].body
+    // The local fake host is a third-party OpenAI-compatible endpoint, so the
+    // GPT-6.2 cached-instructions opt-in must NOT fire here. The official-host
+    // branch is covered by Rust unit tests and by a real run against
+    // api.openai.com.
+    if (typeof first.instructions !== 'string' || !first.instructions.includes('gateway verification assistant')) {
+      fail('第三方基址自检失败：system 未按旧行为写入顶层 instructions')
+    }
+    if (first.input?.[0]?.role === 'developer') {
+      fail('第三方基址自检失败：不应为第三方端点启用 developer message 策略')
+    }
+    const second = JSON.stringify(records[1].body)
+    if (!second.includes('function_call_output')) {
+      fail('自检失败：第二轮未回放工具输出')
+    }
+    return { ...result, upstreamRequests: records.length }
+  } finally {
+    server.close()
+  }
+}
+
+async function runFlow({ baseUrl, apiKey, model, timeoutMs, limit }) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-gw-real-smoke-'))
+  const port = await getFreePort()
+  const { child, tail } = startGateway({ home, port, baseUrl, apiKey, model })
+  let spent = 0
+  const secrets = [apiKey]
+  try {
+    await waitForHealth(port)
+    const system = [{ type: 'text', text: SYSTEM_PROMPT }]
+    const userPrompt =
+      'Call the get_time tool exactly once with timezone "UTC". Do not write any other text.'
+    const first = await messagesRequest({
+      port,
+      timeoutMs,
+      secrets,
+      body: {
+        model,
+        max_tokens: 256,
+        stream: true,
+        system,
+        messages: [{ role: 'user', content: [{ type: 'text', text: userPrompt }] }],
+        tools: [TOOL],
+        tool_choice: { type: 'tool', name: 'get_time' },
+      },
+    })
+    spent = assertBudget(model, first.usage, spent, limit)
+    const tool = first.content.find((block) => block.type === 'tool_use')
+    if (!tool) {
+      fail('模型未返回 tool_use；无法验证多轮工具链路')
+    }
+    if (tool.name !== 'get_time') {
+      fail(`工具名不符预期: ${tool.name}`)
+    }
+
+    const second = await messagesRequest({
+      port,
+      timeoutMs,
+      secrets,
+      body: {
+        model,
+        max_tokens: 256,
+        stream: false,
+        system,
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: userPrompt }] },
+          { role: 'assistant', content: first.content },
+          {
+            role: 'user',
+            content: [
+              { type: 'tool_result', tool_use_id: tool.id, content: '2026-12-03T00:00:00Z' },
+              { type: 'text', text: 'Now reply with exactly DONE.' },
+            ],
+          },
+        ],
+        tools: [TOOL],
+      },
+    })
+    spent = assertBudget(model, second.usage, spent, limit)
+    const finalText = second.content
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text)
+      .join('')
+    if (!finalText.toUpperCase().includes('DONE')) {
+      fail(`第二轮未返回 DONE: ${redact(finalText.slice(0, 200), secrets)}`)
+    }
+
+    return {
+      first: { stopReason: first.stopReason, usage: summarizeUsage(first.usage), tool: tool.name },
+      second: { stopReason: second.stopReason, usage: summarizeUsage(second.usage) },
+      estimatedCostUsd: spent,
+    }
+  } catch (error) {
+    if (tail.length) {
+      console.error('--- gateway log tail ---')
+      for (const line of tail.slice(-12)) {
+        console.error(redact(line, secrets))
+      }
+    }
+    throw error
+  } finally {
+    await stopGateway(child)
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+}
+
+async function main() {
+  const selfTest = process.argv.includes('--self-test')
+  const dryRun = process.argv.includes('--dry-run')
+  const json = process.argv.includes('--json')
+  const timeoutMs = numberFromEnv('CC_GW_REAL_TIMEOUT_MS', DEFAULT_TIMEOUT_MS, { min: 5_000, max: 600_000 })
+  const limit = numberFromEnv('CC_GW_REAL_MAX_COST_USD', 0.05, { min: 0, max: 1 })
+  const model = process.env.CC_GW_REAL_MODEL?.trim() || 'gpt-6.2-sol'
+  const baseUrl = process.env.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1'
+  const apiKey = process.env.OPENAI_API_KEY?.trim() || ''
+  const requestCount = MAX_REQUESTS
+
+  if (selfTest) {
+    const result = await runSelfTest({ timeoutMs })
+    const output = {
+      status: 'pass',
+      mode: 'self-test',
+      note: '本地假上游，不产生真实费用。',
+      ...result,
+    }
+    console.log(json ? JSON.stringify(output, null, 2) : `自检通过：${result.upstreamRequests} 次上游请求，工具调用与回放正常。`)
+    return
+  }
+
+  if (!dryRun && process.env.CC_GW_REAL_API_OPT_IN !== '1') {
+    fail('真实 API smoke 默认禁用。确认小额预算后设置 CC_GW_REAL_API_OPT_IN=1 再运行。')
+  }
+  if (!dryRun && !apiKey) {
+    fail('缺少 OPENAI_API_KEY。凭证只从环境变量读取，不会写入仓库或日志。')
+  }
+  if (dryRun) {
+    console.log(JSON.stringify(plan({ model, baseUrl, requests: requestCount, limit }), null, 2))
+    return
+  }
+
+  const result = await runFlow({ baseUrl, apiKey, model, timeoutMs, limit })
+  const output = {
+    status: 'pass',
+    mode: 'real-api',
+    model,
+    upstream: new URL(baseUrl).host,
+    ...result,
+  }
+  console.log(
+    json
+      ? JSON.stringify(output, null, 2)
+      : [
+          `真实 API smoke 通过：${model}`,
+          `首轮 usage: ${JSON.stringify(result.first.usage)}`,
+          `次轮 usage: ${JSON.stringify(result.second.usage)}`,
+          `估算费用上限: $${result.estimatedCostUsd.toFixed(6)}（非账单）`,
+        ].join('\n')
+  )
+}
+
+main().catch((error) => {
+  const message = error?.userFacing ? error.message : error?.stack || String(error)
+  console.error(`smoke-real-api failed: ${message}`)
+  process.exitCode = 1
+})

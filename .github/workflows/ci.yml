@@ -65,6 +65,9 @@ jobs:
       - name: Smoke test CLI
         run: pnpm smoke:cli
 
+      - name: Smoke test real-API harness (local self-test)
+        run: pnpm smoke:real-api --self-test
+
       - name: Test CLI upgrade engine
         run: pnpm test:cli-upgrade
 

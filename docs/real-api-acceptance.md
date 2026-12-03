@@ -1,0 +1,130 @@
+# GPT-6.2 × Claude Code 真实 API 验收
+
+本仓的 CI 只证明 L0（严格 schema / SSE mock）。真实模型能力、长时间工具会话、缓存命中与费用对账必须在**显式 opt-in** 下由维护者手工执行，结果填写到本模板。对应 Issue：#8（统一验收入口）、#10（缓存前缀）、#11（分档计费）、#12（Token 估算）。
+
+> 真实请求会产生费用。凭证只从环境变量读取，不写入仓库、CI、日志或验收报告；报告只记录上游 **host**（如 `api.openai.com`），不记录 Key、账号余额、用户 payload 或请求 ID 之外的敏感信息。
+
+## 1. 验证层级
+
+| 层级 | 内容 | 是否可在 CI | 状态 |
+| --- | --- | --- | --- |
+| L0 | Rust/Playwright 单元与 mock、SSE fixture、usage fixture | 是 | 自动 |
+| L1 | 官方 API 小上下文 smoke：stream/non-stream、工具调用、多轮回放 | 否，opt-in 脚本 | 手工 |
+| L2 | 真实 Claude Code 临时仓库：Read/Edit/Bash、连续工具、失败重试、`/compact` | 否，手工 | 手工 |
+| L3 | 长上下文：8K/32K → 128K/256K，冷/热前缀、多轮增长 | 否，手工且受预算限制 | 手工 |
+
+没有执行过的层级必须标为“待验证”，不能用 L0 的结果替代 L1–L3。
+
+## 2. L1：opt-in smoke 脚本
+
+```bash
+pnpm build
+pnpm smoke:real-api --self-test        # 本地假上游；验证网关接线、工具流与回放，不产生费用
+pnpm smoke:real-api --dry-run          # 只打印模型、上游 host、请求数与费用上限
+```
+
+真实执行：
+
+```bash
+export CC_GW_REAL_API_OPT_IN=1
+export OPENAI_API_KEY='...'                 # 仅当前 shell
+export OPENAI_BASE_URL='https://api.openai.com/v1'   # 可选；默认官方
+export CC_GW_REAL_MODEL='gpt-6.2-sol'       # 可选
+export CC_GW_REAL_MAX_COST_USD='0.05'       # 费用止损上限，不是账单
+export CC_GW_REAL_TIMEOUT_MS='120000'       # 可选
+pnpm smoke:real-api
+```
+
+脚本行为：
+
+- 使用临时 `HOME` 与隔离配置启动已构建的网关，不接触真实 `~/.cc-gw`。
+- 发送两轮 Anthropic Messages：第一轮强制 `get_time` 工具（stream），第二轮回放 assistant 内容与 `tool_result`（non-stream）。
+- 单次上限 2 个请求；每轮按标准短上下文价格估算费用，超过上限立即停止。
+- 失败时只打印网关日志尾部，并经 Key 脱敏；不保存请求/响应 payload。
+- 第三方基址不会启用 GPT-6.2 `developer` 指令策略（由 Rust 单测覆盖官方分支）。
+
+L1 通过标准：首轮出现 `tool_use`，次轮返回 `DONE`，两轮 usage 可读取，估算费用低于上限。
+
+## 3. L2：真实 Claude Code 会话
+
+1. 用隔离目录启动网关，避免污染日常数据：
+
+   ```bash
+   export CC_GW_HOME="$(mktemp -d)/.cc-gw"
+   cc-gw start --foreground   # 另开终端
+   ```
+
+2. 在 Web UI 配置官方 OpenAI Provider（Responses 协议）、`gpt-6.2-sol` / `gpt-6.2-astra`，并设置目标模型路由。
+3. 在临时 git 仓库中运行 Claude Code：
+
+   ```bash
+   export ANTHROPIC_BASE_URL='http://127.0.0.1:4100'
+   export ANTHROPIC_AUTH_TOKEN='sk-ccgw-...'
+   export ANTHROPIC_MODEL='gpt-6.2-sol'
+   claude
+   ```
+
+4. 覆盖场景：Read → Edit → Bash 连续工具、并行工具、一次失败命令后的重试、Subagent（如有）、`/compact` 前后继续任务。
+5. 记录 Cli/网关版本、Claude Code 版本、实际 reasoning effort、是否 streaming、错误码、任务完成情况。
+
+## 4. L3：长上下文与缓存
+
+- 先跑 8K/32K，再按预算升到 128K/256K；使用固定的合成代码/公开文本，保持 system、tools、消息顺序稳定，不随机重排 schema。
+- 冷/热前缀各记录一次：`input`、`output`、cached input、cache write（如有 30m/12h 明细）、reasoning tokens、TTFT、端到端延迟。
+- 分别比较直连官方 Responses 与经网关的等价请求；不同客户端 prompt 的差异不能归因于网关。
+- 费用按实际生效价格复算；网关估算与官方账单/赠送额度分开记录，不把估算称为账单。
+- 若出现提前 compact 或错误路由，保留路由原因（估算类别、阈值、命中原因），并关联 #12。
+
+## 5. 验收报告模板
+
+复制到 Issue 评论或 `docs/` 下的临时报告，只填实际执行过的项。
+
+```markdown
+### 环境
+- 日期：
+- cc-gw commit / version：
+- Claude Code 版本：
+- OS / 架构：
+- 目标模型 / Provider（host）：
+- effective reasoning effort / streaming：
+- 预算上限与实际估算费用：
+
+### 执行层级
+- [ ] L1 opt-in smoke
+- [ ] L2 真实 Claude Code 多轮工具
+- [ ] L3 长上下文（8K/32K）
+- [ ] L3 长上下文（128K/256K）
+
+### L1 结果
+- 首轮 stop_reason / tool：
+- 次轮 stop_reason / 文本：
+- usage（两轮）：
+- 失败项与错误码：
+
+### L2 结果
+- 工具调用正确率：
+- 连续 / 并行 / 重试 / Subagent：
+- `/compact` 前后是否可继续：
+- 任务是否完成：
+
+### L3 结果
+| 场景 | input | output | cached read | cache write 30m/12h | reasoning | TTFT | 延迟 | 估算费用 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 冷启动 |  |  |  |  |  |  |  |  |
+| 热前缀 |  |  |  |  |  |  |  |  |
+| 128K |  |  |  |  |  |  |  |  |
+| 256K |  |  |  |  |  |  |  |  |
+
+### 结论
+- 通过 / 部分通过 / 未通过：
+- 与官方账单的差异及口径：
+- 缺失字段、异常与后续 Issue：
+- 未执行项（明确标为待验证）：
+```
+
+## 6. 判定规则
+
+- **不重复计费**：cache write total 与 30m/12h 子项不相加；reasoning 是 output 子集，不额外计价。
+- **不把未知当 0**：缺失 usage 或模型无价时显示未计价，不用 0 冒充，也不让异常请求抵扣其他请求。
+- **缓存结论看实际折扣 token**：不能只看 `cache_hit` 标签；写入成本必须计入净收益。
+- **Mock ≠ 真实**：L0 通过不代表 L1–L3 通过；只有实际执行过的项才能打勾。
