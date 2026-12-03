@@ -55,7 +55,7 @@
 | `/api/dashboard/summary` | `GET` | 已兼容 | Dashboard 首屏聚合接口，可选 `?endpoint=` 过滤 |
 | `/api/logs` | `GET` | 已兼容 | 查询请求日志；支持 `?clientKind=` 过滤（additive） |
 | `/api/logs/{id}` | `GET` | 已兼容 | 查询单条日志详情 |
-| `/api/logs/export` | `POST` | 已兼容 | 导出日志 |
+| `/api/logs/export` | `POST` | 已兼容 | 导出日志为 ZIP（`logs.json` + `manifest.json`）；支持 `includePayloads`、行数/字节预算与 `logExportTimeoutSeconds` 超时（504） |
 | `/api/logs/cleanup` | `POST` | 已兼容 | 清理旧日志 |
 | `/api/logs/clear` | `POST` | 已兼容 | 清空日志与部分统计 |
 | `/api/db/info` | `GET` | 已兼容 | 返回数据库体积、记录数、RSS 内存等 |
@@ -89,8 +89,9 @@
 - 如果没有发生协议改写，通常只会有 `client_request` 和 `client_response`
 - 如果发生协议改写，同一条日志会保留 4 个独立 payload 视图，而不是拆成 4 条日志
 - 历史数据库中的 `prompt` / `response` 仍兼容读取，并映射到 `client_request` / `client_response`
-- `POST /api/logs/export` 返回 ZIP 文件，当前压缩包内包含一个 `logs.json`
-- `logs.json` 顶层字段为 `exportedAt`、`count`、`limit`、`records`
+- `POST /api/logs/export` 返回 ZIP 文件，压缩包内包含 `logs.json` 与 `manifest.json`
+- `logs.json` 顶层字段为 `exportedAt`、`count`、`limit`、`records`，additive 增加 `includePayloads`、`payloadByteBudgetExhausted`；`manifest.json` 记录 `formatVersion`、实际导出条数、payload 字节预算/截断计数与时间范围
+- 请求体新增可选 `includePayloads`（默认 `true` 保持既有行为；显式 `false` 时只导出元数据）。导出在 `spawn_blocking` 中执行，受 `logExportTimeoutSeconds`（默认 60 秒）限制：超时返回 `504` 并清理临时 ZIP；单条 payload 解压上限 4 MiB、总量默认 64 MiB，超限写入固定截断标记
 - `records[*].payload` 与日志详情接口使用同一套四字段结构
 - 导出结果中的 `api_key_value` 会被置空，另附带 `api_key_value_available` 和 `api_key_value_masked`
 - v0.16 additive：日志列表 / 详情 / 导出统一附加成本字段 —— 顶层 `cost_currency`（展示货币，snake_case 随日志惯例），每条记录 `cost`（number \| null）与 `cost_breakdown`（camelCase 分项 `input/output/cacheRead/cacheCreation/total`，展示货币计）；无价模型为 `null`，详见 `docs/billing.md`
