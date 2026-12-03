@@ -45,6 +45,29 @@ pnpm smoke:real-api
 
 L1 通过标准：首轮出现 `tool_use`，次轮返回 `DONE`，两轮 usage 可读取，估算费用低于上限。
 
+### 2.1 缓存写入/命中探针
+
+```bash
+CC_GW_RESPONSES_DEVELOPER_INSTRUCTIONS_FORCE=1 \
+CC_GW_REAL_API_OPT_IN=1 OPENAI_API_KEY='...' OPENAI_BASE_URL='https://api.openai.com/v1' \
+pnpm smoke:real-api --cache-probe --json
+```
+
+发送两次相同长前缀（约 6K tokens）请求，断言网关日志出现 cache write、第二次出现 cache read，并检查 30m/12h 分项是否上报。默认预算 `CC_GW_REAL_CACHE_BUDGET_USD=0.2`。
+
+- 官方 `api.openai.com` 会自动启用 `developer` 指令策略；第三方中转默认保持顶层 `instructions`（GPT-6.2 下无法命中缓存）。确认中转兼容后，用 `CC_GW_RESPONSES_DEVELOPER_INSTRUCTIONS_FORCE=1` 显式启用，再跑探针。
+- 若上游不返回 TTL 明细，探针仍可通过，但 `ttlSplitObserved` 为 `false`，报告需注明“仅有 write total”。
+
+### 2.2 Claude Code 真实 E2E
+
+```bash
+CC_GW_REAL_API_OPT_IN=1 OPENAI_API_KEY='...' OPENAI_BASE_URL='...' \
+CC_GW_REAL_MODEL='gpt-6.2-sol' CC_GW_REAL_CC_BUDGET_USD=0.15 \
+pnpm smoke:real-api --claude-code --json
+```
+
+在临时仓库中创建 `calc.py` 缺陷与测试，使用 `--bare` + 隔离 `CLAUDE_CONFIG_DIR` 启动 Claude Code，要求它 Read → Edit → Bash 修复并运行测试。输出包含轮次、客户端报告费用、网关日志 usage（含 cache write / reasoning 字段）。客户端只拿到网关 wildcard key，真实上游凭证不会进入 Claude Code 进程。
+
 ## 3. L2：真实 Claude Code 会话
 
 1. 用隔离目录启动网关，避免污染日常数据：

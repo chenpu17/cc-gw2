@@ -31,6 +31,9 @@ const TOOL = {
   },
 }
 
+const CLAUDE_CODE_PROMPT =
+  'Fix the bug in calc.py so that test_calc.py passes. Use the Read tool, then Edit, then run exactly `python3 test_calc.py` with the Bash tool. Reply DONE after the test prints PASS.'
+
 // Standard short-context USD per token, used only as a local spend guard.
 // Published fixtures; long-context/service-tier prices are not modeled here.
 const PRICES = {
@@ -553,16 +556,241 @@ async function runFlow({ baseUrl, apiKey, model, timeoutMs, limit }) {
   }
 }
 
+async function fetchGatewayUsage(port) {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/api/logs?limit=20`)
+    if (!response.ok) return null
+    const data = await response.json()
+    return (data.items ?? []).map((item) => ({
+      model: item.model,
+      endpoint: item.endpoint,
+      statusCode: item.status_code,
+      stream: item.stream,
+      input: item.input_tokens,
+      output: item.output_tokens,
+      cacheRead: item.cache_read_tokens,
+      cacheWrite: item.cache_creation_tokens,
+      cacheWrite30m: item.cache_write_30m_tokens,
+      cacheWrite12h: item.cache_write_12h_tokens,
+      reasoning: item.reasoning_tokens,
+      latencyMs: item.latency_ms,
+    }))
+  } catch {
+    return null
+  }
+}
+
+async function runClaudeCode({ baseUrl, apiKey, model, timeoutMs, budgetUsd }) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-gw-claude-e2e-'))
+  const project = path.join(home, 'project')
+  fs.mkdirSync(project, { recursive: true })
+  fs.writeFileSync(path.join(project, 'calc.py'), 'def add(a, b):\n    return a - b\n', 'utf8')
+  fs.writeFileSync(
+    path.join(project, 'test_calc.py'),
+    'from calc import add\n\nassert add(2, 3) == 5\nprint("PASS")\n',
+    'utf8'
+  )
+
+  const port = await getFreePort()
+  const { child, tail } = startGateway({ home, port, baseUrl, apiKey, model })
+  const secrets = [apiKey]
+  try {
+    await waitForHealth(port)
+    const args = [
+      '-p',
+      CLAUDE_CODE_PROMPT,
+      '--bare',
+      '--model',
+      model,
+      '--output-format',
+      'json',
+      '--permission-mode',
+      'acceptEdits',
+      '--allowedTools',
+      'Read,Edit,Bash(python3 *)',
+      '--permission-prompts',
+      'none',
+      '--no-session-persistence',
+      '--max-turns',
+      '12',
+      '--max-budget-usd',
+      String(budgetUsd),
+      '--strict-mcp-config',
+      '--mcp-config',
+      '{"mcpServers":{}}',
+    ]
+    const env = {
+      ...process.env,
+      HOME: home,
+      CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
+      ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`,
+      // The gateway accepts its wildcard key; never hand the real upstream
+      // credential to the client process or its telemetry.
+      ANTHROPIC_API_KEY: 'sk-ccgw-local-e2e',
+      ANTHROPIC_AUTH_TOKEN: 'sk-ccgw-local-e2e',
+      ANTHROPIC_MODEL: model,
+    }
+    delete env.CC_GW_HOME
+
+    const outcome = await new Promise((resolve, reject) => {
+      const proc = spawn('claude', args, {
+        cwd: project,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let stdout = ''
+      let stderr = ''
+      let timedOut = false
+      const timer = setTimeout(() => {
+        timedOut = true
+        proc.kill('SIGKILL')
+      }, timeoutMs)
+      proc.stdout.on('data', (chunk) => {
+        stdout += chunk
+        if (stdout.length > 2_000_000) stdout = stdout.slice(-2_000_000)
+      })
+      proc.stderr.on('data', (chunk) => {
+        stderr += chunk
+        if (stderr.length > 2_000_000) stderr = stderr.slice(-2_000_000)
+      })
+      proc.on('error', (error) => {
+        clearTimeout(timer)
+        reject(error)
+      })
+      proc.on('exit', (code) => {
+        clearTimeout(timer)
+        resolve({ code: timedOut ? null : code, stdout, stderr, timedOut })
+      })
+    })
+
+    if (outcome.timedOut) {
+      fail(`Claude Code 在 ${timeoutMs}ms 后超时`)
+    }
+    if (outcome.code !== 0) {
+      throw new Error(
+        `Claude Code 退出码 ${outcome.code}: ${redact(outcome.stderr || outcome.stdout, secrets).slice(-1_200)}`
+      )
+    }
+    let result
+    try {
+      result = JSON.parse(outcome.stdout.trim())
+    } catch {
+      fail(`Claude Code 输出不是 JSON: ${redact(outcome.stdout, secrets).slice(0, 800)}`)
+    }
+    if (result.is_error === true || result.subtype === 'error') {
+      fail(`Claude Code 返回错误: ${redact(JSON.stringify(result).slice(0, 1_200), secrets)}`)
+    }
+
+    const fixed = fs.readFileSync(path.join(project, 'calc.py'), 'utf8')
+    if (!/return\s+a\s*\+\s*b/.test(fixed)) {
+      fail(`calc.py 未被正确修复: ${redact(fixed.slice(0, 300), secrets)}`)
+    }
+    const verify = await new Promise((resolve) => {
+      const check = spawn('python3', ['test_calc.py'], { cwd: project, stdio: ['ignore', 'pipe', 'pipe'] })
+      let output = ''
+      check.stdout.on('data', (chunk) => (output += chunk))
+      check.stderr.on('data', (chunk) => (output += chunk))
+      check.on('exit', (code) => resolve({ code, output }))
+    })
+    if (verify.code !== 0 || !verify.output.includes('PASS')) {
+      fail(`本地测试未通过: ${redact(verify.output.slice(0, 500), secrets)}`)
+    }
+
+    return {
+      result: typeof result.result === 'string' ? result.result.slice(0, 500) : null,
+      turns: result.num_turns ?? null,
+      usage: result.usage ?? null,
+      clientCostUsd: result.total_cost_usd ?? null,
+      localTest: 'PASS',
+      gatewayUsage: await fetchGatewayUsage(port),
+      gatewayLogTail: tail.slice(-5).map((line) => redact(line, secrets)),
+    }
+  } catch (error) {
+    if (tail.length) {
+      console.error('--- gateway log tail ---')
+      for (const line of tail.slice(-12)) {
+        console.error(redact(line, secrets))
+      }
+    }
+    throw error
+  } finally {
+    await stopGateway(child)
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+}
+
+async function runCacheProbe({ baseUrl, apiKey, model, timeoutMs, budgetUsd }) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-gw-cache-probe-'))
+  const port = await getFreePort()
+  const { child, tail } = startGateway({ home, port, baseUrl, apiKey, model })
+  const secrets = [apiKey]
+  let spent = 0
+  try {
+    await waitForHealth(port)
+    // Long enough to clear the provider's prompt-cache minimum (~1K tokens).
+    const filler = 'The quick brown fox jumps over the lazy dog. '.repeat(500)
+    const system = [{ type: 'text', text: `Stable instructions for cache test. ${filler}` }]
+    const body = {
+      model,
+      max_tokens: 16,
+      stream: false,
+      system,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Reply with OK.' }] }],
+    }
+    for (let index = 0; index < 2; index += 1) {
+      const response = await messagesRequest({ port, body, timeoutMs, secrets })
+      spent = assertBudget(model, response.usage, spent, budgetUsd)
+    }
+    const logs = await fetchGatewayUsage(port)
+    if (!logs) {
+      fail('无法读取网关日志，不能确认缓存写入/命中')
+    }
+    const writes = logs.filter((item) => Number(item.cacheWrite ?? 0) > 0)
+    const reads = logs.filter((item) => Number(item.cacheRead ?? 0) > 0)
+    if (writes.length === 0) {
+      fail(`网关日志未记录 cache write: ${JSON.stringify(logs)}`)
+    }
+    if (reads.length === 0) {
+      fail(`第二次相同前缀未命中缓存: ${JSON.stringify(logs)}`)
+    }
+    return {
+      requests: logs,
+      cacheWriteObserved: true,
+      cacheReadObserved: true,
+      ttlSplitObserved: writes.some(
+        (item) => Number(item.cacheWrite30m ?? 0) > 0 || Number(item.cacheWrite12h ?? 0) > 0
+      ),
+      estimatedCostUsd: spent,
+    }
+  } catch (error) {
+    if (tail.length) {
+      console.error('--- gateway log tail ---')
+      for (const line of tail.slice(-12)) {
+        console.error(redact(line, secrets))
+      }
+    }
+    throw error
+  } finally {
+    await stopGateway(child)
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+}
+
 async function main() {
   const selfTest = process.argv.includes('--self-test')
   const dryRun = process.argv.includes('--dry-run')
+  const claudeCode = process.argv.includes('--claude-code')
+  const cacheProbe = process.argv.includes('--cache-probe')
   const json = process.argv.includes('--json')
   const timeoutMs = numberFromEnv('CC_GW_REAL_TIMEOUT_MS', DEFAULT_TIMEOUT_MS, { min: 5_000, max: 600_000 })
+  const claudeTimeoutMs = numberFromEnv('CC_GW_REAL_CC_TIMEOUT_MS', 600_000, { min: 30_000, max: 1_800_000 })
   const limit = numberFromEnv('CC_GW_REAL_MAX_COST_USD', 0.05, { min: 0, max: 1 })
+  const claudeBudget = numberFromEnv('CC_GW_REAL_CC_BUDGET_USD', 0.25, { min: 0.01, max: 2 })
+  const cacheBudget = numberFromEnv('CC_GW_REAL_CACHE_BUDGET_USD', 0.2, { min: 0.01, max: 2 })
   const model = process.env.CC_GW_REAL_MODEL?.trim() || 'gpt-6.2-sol'
   const baseUrl = process.env.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1'
   const apiKey = process.env.OPENAI_API_KEY?.trim() || ''
-  const requestCount = MAX_REQUESTS
+  const requestCount = claudeCode ? 'claude-code' : cacheProbe ? 'cache-probe' : MAX_REQUESTS
 
   if (selfTest) {
     const result = await runSelfTest({ timeoutMs })
@@ -583,7 +811,55 @@ async function main() {
     fail('缺少 OPENAI_API_KEY。凭证只从环境变量读取，不会写入仓库或日志。')
   }
   if (dryRun) {
-    console.log(JSON.stringify(plan({ model, baseUrl, requests: requestCount, limit }), null, 2))
+    console.log(
+      JSON.stringify(
+        {
+          ...plan({ model, baseUrl, requests: requestCount, limit }),
+          mode: claudeCode ? 'claude-code' : cacheProbe ? 'cache-probe' : 'l1-smoke',
+          claudeBudgetUsd: claudeCode ? claudeBudget : undefined,
+          cacheBudgetUsd: cacheProbe ? cacheBudget : undefined,
+        },
+        null,
+        2
+      )
+    )
+    return
+  }
+
+  const upstream = new URL(baseUrl).host
+  if (cacheProbe) {
+    const result = await runCacheProbe({ baseUrl, apiKey, model, timeoutMs, budgetUsd: cacheBudget })
+    const output = { status: 'pass', mode: 'cache-probe', model, upstream, ...result }
+    console.log(
+      json
+        ? JSON.stringify(output, null, 2)
+        : [
+            `缓存探针通过：${model}（上游 ${upstream}）`,
+            `缓存写入: ${result.cacheWriteObserved}，缓存命中: ${result.cacheReadObserved}，TTL 分项: ${result.ttlSplitObserved}`,
+            `请求日志: ${JSON.stringify(result.requests)}`,
+          ].join('\n')
+    )
+    return
+  }
+  if (claudeCode) {
+    const result = await runClaudeCode({
+      baseUrl,
+      apiKey,
+      model,
+      timeoutMs: claudeTimeoutMs,
+      budgetUsd: claudeBudget,
+    })
+    const output = { status: 'pass', mode: 'claude-code', model, upstream, ...result }
+    console.log(
+      json
+        ? JSON.stringify(output, null, 2)
+        : [
+            `Claude Code × ${model} E2E 通过（上游 ${upstream}）`,
+            `轮次: ${result.turns ?? '—'}，本地测试: ${result.localTest}`,
+            `客户端报告费用: ${result.clientCostUsd ?? '—'} USD`,
+            `结果: ${result.result ?? '—'}`,
+          ].join('\n')
+    )
     return
   }
 
@@ -592,7 +868,7 @@ async function main() {
     status: 'pass',
     mode: 'real-api',
     model,
-    upstream: new URL(baseUrl).host,
+    upstream,
     ...result,
   }
   console.log(
