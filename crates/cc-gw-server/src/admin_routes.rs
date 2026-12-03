@@ -10,6 +10,48 @@ fn pricing_engine(state: &AppState) -> PricingEngine {
     PricingEngine::from_config(&config_snapshot(state).billing)
 }
 
+/// Map an offload failure to an explicit admin response. Saturation/timeout
+/// becomes 503 (retryable) and a panic 500; the server itself keeps running.
+fn blocking_error_response(error: crate::blocking::BlockingError) -> Response {
+    (error.status(), Json(json!({ "error": error.to_string() }))).into_response()
+}
+
+/// Standard timeout for read-only admin queries offloaded to the blocking
+/// pool. Long enough for a big log page or an aggregate scan, short enough
+/// that a wedged database surfaces as 503 instead of a hung request.
+const ADMIN_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn database_maintenance_busy_response() -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({ "error": "database maintenance already in progress" })),
+    )
+        .into_response()
+}
+
+/// Offload a read-only SQLite aggregate and serialize its result. Response
+/// bytes are unchanged from the previous synchronous handlers; only the
+/// thread executing the query moved.
+async fn stats_response<T, F>(state: &AppState, label: &'static str, work: F) -> Response
+where
+    T: serde::Serialize + Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    match state
+        .blocking
+        .run_with_timeout(label, ADMIN_QUERY_TIMEOUT, work)
+        .await
+    {
+        Ok(Ok(result)) => Json(json!(result)).into_response(),
+        Ok(Err(error)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+        Err(error) => blocking_error_response(error),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct NpmRegistryPackageResponse {
     #[serde(rename = "dist-tags")]
@@ -760,11 +802,15 @@ pub(super) async fn api_status(
         .endpoint
         .as_deref()
         .filter(|value| !value.trim().is_empty());
-    Json(build_status_response(&state, endpoint))
+    Json(build_status_response_async(&state, endpoint).await)
 }
 
+/// Synchronous status assembly, kept for unit tests and callers already off
+/// the request hot path. Request handlers should prefer
+/// [`build_status_response_async`] so the two `request_logs` aggregates do not
+/// run on a Tokio worker.
+#[cfg(test)]
 pub(super) fn build_status_response(state: &AppState, endpoint: Option<&str>) -> StatusResponse {
-    let config = config_snapshot(state);
     let now = chrono::Utc::now().timestamp_millis();
     let last_hour = now - 60 * 60 * 1000;
     let last_minute = now - 60 * 1000;
@@ -773,6 +819,57 @@ pub(super) fn build_status_response(state: &AppState, endpoint: Option<&str>) ->
     let recent_throughput =
         get_recent_throughput_metrics(&state.paths.db_path, last_minute, endpoint)
             .unwrap_or_default();
+    build_status_response_with(state, endpoint, recent_activity, recent_throughput)
+}
+
+/// Request-path status assembly: the two SQLite aggregates run on the bounded
+/// blocking pool. A saturated/failed pool degrades to zeroed recent counts
+/// rather than failing a status read — the same fallback the sync variant uses
+/// for query errors.
+pub(super) async fn build_status_response_async(
+    state: &AppState,
+    endpoint: Option<&str>,
+) -> StatusResponse {
+    let now = chrono::Utc::now().timestamp_millis();
+    let last_hour = now - 60 * 60 * 1000;
+    let last_minute = now - 60 * 1000;
+    let db_path = state.paths.db_path.clone();
+    let endpoint_owned = endpoint.map(ToString::to_string);
+    let query = state
+        .blocking
+        .run_with_timeout("status_recent_metrics", Duration::from_secs(5), move || {
+            let activity =
+                get_recent_client_activity(&db_path, last_hour, endpoint_owned.as_deref())
+                    .unwrap_or_default();
+            let throughput =
+                get_recent_throughput_metrics(&db_path, last_minute, endpoint_owned.as_deref())
+                    .unwrap_or_default();
+            (activity, throughput)
+        })
+        .await;
+    match query {
+        Ok((recent_activity, recent_throughput)) => {
+            build_status_response_with(state, endpoint, recent_activity, recent_throughput)
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to query recent status metrics");
+            build_status_response_with(
+                state,
+                endpoint,
+                cc_gw_core::observability::ClientActivityMetrics::default(),
+                cc_gw_core::observability::RecentThroughputMetrics::default(),
+            )
+        }
+    }
+}
+
+fn build_status_response_with(
+    state: &AppState,
+    endpoint: Option<&str>,
+    recent_activity: cc_gw_core::observability::ClientActivityMetrics,
+    recent_throughput: cc_gw_core::observability::RecentThroughputMetrics,
+) -> StatusResponse {
+    let config = config_snapshot(state);
     let active_requests = if let Some(endpoint) = endpoint {
         count_active_requests_for_endpoint(&state.active_requests_by_endpoint, endpoint)
     } else {
@@ -2114,13 +2211,30 @@ pub(super) async fn api_events(
         .map(String::as_str)
         .filter(|value| !value.is_empty());
 
-    match list_events(&state.paths.db_path, limit, cursor, level, event_type, None) {
-        Ok(result) => Json(json!(result)).into_response(),
-        Err(error) => (
+    let level = level.map(ToString::to_string);
+    let event_type = event_type.map(ToString::to_string);
+    let db_path = state.paths.db_path.clone();
+    match state
+        .blocking
+        .run_with_timeout("api_events", ADMIN_QUERY_TIMEOUT, move || {
+            list_events(
+                &db_path,
+                limit,
+                cursor,
+                level.as_deref(),
+                event_type.as_deref(),
+                None,
+            )
+        })
+        .await
+    {
+        Ok(Ok(result)) => Json(json!(result)).into_response(),
+        Ok(Err(error)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": error.to_string() })),
         )
             .into_response(),
+        Err(error) => blocking_error_response(error),
     }
 }
 
@@ -2137,24 +2251,40 @@ pub(super) async fn api_events_stats(
             now - days.saturating_mul(24 * 60 * 60 * 1000)
         });
 
-    match get_event_stats(&state.paths.db_path, since) {
-        Ok(result) => Json(json!(result)).into_response(),
-        Err(error) => (
+    let db_path = state.paths.db_path.clone();
+    match state
+        .blocking
+        .run_with_timeout("api_events_stats", ADMIN_QUERY_TIMEOUT, move || {
+            get_event_stats(&db_path, since)
+        })
+        .await
+    {
+        Ok(Ok(result)) => Json(json!(result)).into_response(),
+        Ok(Err(error)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": error.to_string() })),
         )
             .into_response(),
+        Err(error) => blocking_error_response(error),
     }
 }
 
 pub(super) async fn api_keys_list(State(state): State<AppState>) -> Response {
-    match list_api_keys(&state.paths.db_path) {
-        Ok(result) => Json(json!(result)).into_response(),
-        Err(error) => (
+    let db_path = state.paths.db_path.clone();
+    match state
+        .blocking
+        .run_with_timeout("api_keys_list", ADMIN_QUERY_TIMEOUT, move || {
+            list_api_keys(&db_path)
+        })
+        .await
+    {
+        Ok(Ok(result)) => Json(json!(result)).into_response(),
+        Ok(Err(error)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": error.to_string() })),
         )
             .into_response(),
+        Err(error) => blocking_error_response(error),
     }
 }
 
@@ -2418,23 +2548,31 @@ pub(super) async fn api_logs(
         q: query.get("q").cloned().filter(|value| !value.is_empty()),
     };
 
-    match query_logs(&state.paths.db_path, &log_query) {
-        Ok(result) => {
-            let pricing = pricing_engine(&state);
+    let db_path = state.paths.db_path.clone();
+    let home_dir = state.paths.home_dir.clone();
+    let pricing = pricing_engine(&state);
+    match state
+        .blocking
+        .run_with_timeout("api_logs", ADMIN_QUERY_TIMEOUT, move || {
+            let result = query_logs(&db_path, &log_query)?;
             let mut value = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
             if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
                 for item in items {
-                    mask_log_record_api_key(item, &state.paths.home_dir);
+                    mask_log_record_api_key(item, &home_dir);
                 }
             }
             attach_log_costs(&mut value, &pricing);
-            Json(value).into_response()
-        }
-        Err(error) => (
+            Ok::<Value, anyhow::Error>(value)
+        })
+        .await
+    {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(error)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": error.to_string() })),
         )
             .into_response(),
+        Err(error) => blocking_error_response(error),
     }
 }
 
@@ -2632,29 +2770,53 @@ pub(super) async fn api_logs_cleanup(State(state): State<AppState>) -> Response 
     let config = config_snapshot(&state);
     let retention_days = config.log_retention_days.unwrap_or(30).max(1) as i64;
     let cutoff = chrono::Utc::now().timestamp_millis() - retention_days * 24 * 60 * 60 * 1000;
-    match cleanup_logs_before(&state.paths.db_path, cutoff) {
-        Ok(deleted) => Json(json!({ "success": true, "deleted": deleted })).into_response(),
-        Err(error) => (
+    let Ok(guard) = state.maintenance_lock.clone().try_lock_owned() else {
+        return database_maintenance_busy_response();
+    };
+    let db_path = state.paths.db_path.clone();
+    let result = state
+        .blocking
+        .run_with_timeout("api_logs_cleanup", Duration::from_secs(60), move || {
+            let _guard = guard;
+            cleanup_logs_before(&db_path, cutoff)
+        })
+        .await;
+    match result {
+        Ok(Ok(deleted)) => Json(json!({ "success": true, "deleted": deleted })).into_response(),
+        Ok(Err(error)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": error.to_string() })),
         )
             .into_response(),
+        Err(error) => blocking_error_response(error),
     }
 }
 
 pub(super) async fn api_logs_clear(State(state): State<AppState>) -> Response {
-    match clear_all_logs(&state.paths.db_path) {
-        Ok((deleted, metrics_cleared)) => Json(json!({
+    let Ok(guard) = state.maintenance_lock.clone().try_lock_owned() else {
+        return database_maintenance_busy_response();
+    };
+    let db_path = state.paths.db_path.clone();
+    let result = state
+        .blocking
+        .run_with_timeout("api_logs_clear", Duration::from_secs(60), move || {
+            let _guard = guard;
+            clear_all_logs(&db_path)
+        })
+        .await;
+    match result {
+        Ok(Ok((deleted, metrics_cleared))) => Json(json!({
             "success": true,
             "deleted": deleted,
             "metricsCleared": metrics_cleared
         }))
         .into_response(),
-        Err(error) => (
+        Ok(Err(error)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": error.to_string() })),
         )
             .into_response(),
+        Err(error) => blocking_error_response(error),
     }
 }
 
@@ -2662,20 +2824,36 @@ pub(super) async fn api_log_detail(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
 ) -> Response {
-    match get_log_detail(&state.paths.db_path, id) {
-        Ok(Some(result)) => {
-            let pricing = pricing_engine(&state);
-            let mut value = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
-            mask_log_record_api_key(&mut value, &state.paths.home_dir);
-            attach_log_costs(&mut value, &pricing);
-            Json(value).into_response()
+    let db_path = state.paths.db_path.clone();
+    let home_dir = state.paths.home_dir.clone();
+    let pricing = pricing_engine(&state);
+    match state
+        .blocking
+        .run_with_timeout(
+            "api_log_detail",
+            ADMIN_QUERY_TIMEOUT,
+            move || match get_log_detail(&db_path, id)? {
+                Some(result) => {
+                    let mut value = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
+                    mask_log_record_api_key(&mut value, &home_dir);
+                    attach_log_costs(&mut value, &pricing);
+                    Ok::<Option<Value>, anyhow::Error>(Some(value))
+                }
+                None => Ok(None),
+            },
+        )
+        .await
+    {
+        Ok(Ok(Some(value))) => Json(value).into_response(),
+        Ok(Ok(None)) => {
+            (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response()
         }
-        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response(),
-        Err(error) => (
+        Ok(Err(error)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": error.to_string() })),
         )
             .into_response(),
+        Err(error) => blocking_error_response(error),
     }
 }
 
@@ -2692,14 +2870,12 @@ pub(super) async fn api_stats_api_keys_overview(
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(7)
         .clamp(1, 90);
-    match get_api_key_overview_metrics(&state.paths.db_path, days, endpoint) {
-        Ok(result) => Json(json!(result)).into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": error.to_string() })),
-        )
-            .into_response(),
-    }
+    let endpoint = endpoint.map(ToString::to_string);
+    let db_path = state.paths.db_path.clone();
+    stats_response(&state, "api_stats_api_keys_overview", move || {
+        get_api_key_overview_metrics(&db_path, days, endpoint.as_deref())
+    })
+    .await
 }
 
 pub(super) async fn api_stats_api_keys_usage(
@@ -2720,44 +2896,49 @@ pub(super) async fn api_stats_api_keys_usage(
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(10)
         .clamp(1, 50);
+    let endpoint = endpoint.map(ToString::to_string);
+    let db_path = state.paths.db_path.clone();
     let pricing = pricing_engine(&state);
-    match get_api_key_usage_metrics(&state.paths.db_path, days, limit, endpoint, &pricing) {
-        Ok(result) => Json(json!(result)).into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": error.to_string() })),
-        )
-            .into_response(),
-    }
+    stats_response(&state, "api_stats_api_keys_usage", move || {
+        get_api_key_usage_metrics(&db_path, days, limit, endpoint.as_deref(), &pricing)
+    })
+    .await
 }
 
 pub(super) async fn api_db_info(State(state): State<AppState>) -> Response {
-    match get_database_info(&state.paths.db_path) {
-        Ok(result) => Json(json!(result)).into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": error.to_string() })),
-        )
-            .into_response(),
-    }
+    let db_path = state.paths.db_path.clone();
+    stats_response(&state, "api_db_info", move || get_database_info(&db_path)).await
 }
 
 pub(super) async fn api_db_compact(State(state): State<AppState>) -> Response {
-    match compact_database(&state.paths.db_path)
-        .and_then(|_| get_database_info(&state.paths.db_path))
-    {
-        Ok(result) => {
+    let Ok(guard) = state.maintenance_lock.clone().try_lock_owned() else {
+        return database_maintenance_busy_response();
+    };
+    let db_path = state.paths.db_path.clone();
+    // VACUUM rewrites the whole file. It runs on the capped blocking pool and
+    // keeps the maintenance lock inside the job, so a timeout response does
+    // not let a second VACUUM start while the first is still running.
+    let result = state
+        .blocking
+        .run_with_timeout("api_db_compact", Duration::from_secs(120), move || {
+            let _guard = guard;
+            compact_database(&db_path).and_then(|_| get_database_info(&db_path))
+        })
+        .await;
+    match result {
+        Ok(Ok(result)) => {
             let mut value = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
             if let Some(object) = value.as_object_mut() {
                 object.insert("success".to_string(), Value::Bool(true));
             }
             Json(value).into_response()
         }
-        Err(error) => (
+        Ok(Err(error)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": error.to_string() })),
         )
             .into_response(),
+        Err(error) => blocking_error_response(error),
     }
 }
 
@@ -2769,15 +2950,13 @@ pub(super) async fn api_stats_overview(
         .get("endpoint")
         .map(|value| value.as_str())
         .filter(|v| !v.is_empty());
+    let endpoint = endpoint.map(ToString::to_string);
+    let db_path = state.paths.db_path.clone();
     let pricing = pricing_engine(&state);
-    match get_metrics_overview(&state.paths.db_path, endpoint, &pricing) {
-        Ok(result) => Json(json!(result)).into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": error.to_string() })),
-        )
-            .into_response(),
-    }
+    stats_response(&state, "api_stats_overview", move || {
+        get_metrics_overview(&db_path, endpoint.as_deref(), &pricing)
+    })
+    .await
 }
 
 pub(super) async fn api_stats_daily(
@@ -2793,15 +2972,13 @@ pub(super) async fn api_stats_daily(
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(7)
         .clamp(1, 30);
+    let endpoint = endpoint.map(ToString::to_string);
+    let db_path = state.paths.db_path.clone();
     let pricing = pricing_engine(&state);
-    match get_daily_metrics(&state.paths.db_path, days, endpoint, &pricing) {
-        Ok(result) => Json(json!(result)).into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": error.to_string() })),
-        )
-            .into_response(),
-    }
+    stats_response(&state, "api_stats_daily", move || {
+        get_daily_metrics(&db_path, days, endpoint.as_deref(), &pricing)
+    })
+    .await
 }
 
 pub(super) async fn api_stats_model(
@@ -2822,15 +2999,13 @@ pub(super) async fn api_stats_model(
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(10)
         .clamp(1, 50);
+    let endpoint = endpoint.map(ToString::to_string);
+    let db_path = state.paths.db_path.clone();
     let pricing = pricing_engine(&state);
-    match get_model_usage_metrics(&state.paths.db_path, days, limit, endpoint, &pricing) {
-        Ok(result) => Json(json!(result)).into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": error.to_string() })),
-        )
-            .into_response(),
-    }
+    stats_response(&state, "api_stats_model", move || {
+        get_model_usage_metrics(&db_path, days, limit, endpoint.as_deref(), &pricing)
+    })
+    .await
 }
 
 /// Shared query-param parsing for the three dimension stats routes.
@@ -2852,7 +3027,7 @@ fn dimension_stats_params(query: &HashMap<String, String>) -> (i64, i64, Option<
     (days, limit, endpoint)
 }
 
-fn dimension_stats_response(
+async fn dimension_stats_response(
     state: &AppState,
     dimension: UsageDimension,
     days: i64,
@@ -2860,21 +3035,19 @@ fn dimension_stats_response(
     endpoint: Option<&str>,
 ) -> Response {
     let pricing = pricing_engine(state);
-    match get_dimension_usage_metrics(
-        &state.paths.db_path,
-        dimension,
-        days,
-        limit,
-        endpoint,
-        &pricing,
-    ) {
-        Ok(result) => Json(json!(result)).into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": error.to_string() })),
+    let db_path = state.paths.db_path.clone();
+    let endpoint = endpoint.map(ToString::to_string);
+    stats_response(state, "api_stats_dimension", move || {
+        get_dimension_usage_metrics(
+            &db_path,
+            dimension,
+            days,
+            limit,
+            endpoint.as_deref(),
+            &pricing,
         )
-            .into_response(),
-    }
+    })
+    .await
 }
 
 pub(super) async fn api_stats_providers(
@@ -2882,7 +3055,7 @@ pub(super) async fn api_stats_providers(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let (days, limit, endpoint) = dimension_stats_params(&query);
-    dimension_stats_response(&state, UsageDimension::Provider, days, limit, endpoint)
+    dimension_stats_response(&state, UsageDimension::Provider, days, limit, endpoint).await
 }
 
 pub(super) async fn api_stats_endpoints(
@@ -2890,7 +3063,7 @@ pub(super) async fn api_stats_endpoints(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let (days, limit, endpoint) = dimension_stats_params(&query);
-    dimension_stats_response(&state, UsageDimension::Endpoint, days, limit, endpoint)
+    dimension_stats_response(&state, UsageDimension::Endpoint, days, limit, endpoint).await
 }
 
 pub(super) async fn api_stats_clients(
@@ -2898,7 +3071,7 @@ pub(super) async fn api_stats_clients(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let (days, limit, endpoint) = dimension_stats_params(&query);
-    dimension_stats_response(&state, UsageDimension::ClientKind, days, limit, endpoint)
+    dimension_stats_response(&state, UsageDimension::ClientKind, days, limit, endpoint).await
 }
 
 /// `GET /api/billing/prices` — 内置价格表 + 用户覆盖的合并只读视图，

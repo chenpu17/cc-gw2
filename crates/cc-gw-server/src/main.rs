@@ -81,6 +81,7 @@ use tracing::{info, warn};
 mod admin_routes;
 mod auth;
 mod auth_routes;
+mod blocking;
 mod dashboard_routes;
 mod proxy_routes;
 mod ui_routes;
@@ -157,6 +158,17 @@ struct AppState {
     upgrade_start_lock: Arc<tokio::sync::Mutex<()>>,
     /// Flipped to `true` once in-flight requests have drained (or timed out).
     shutdown_tx: tokio::sync::watch::Sender<bool>,
+    /// Shared, capped offload pool for SQLite/Brotli/file work. Axum handlers
+    /// and the proxy hot path never touch those APIs directly.
+    blocking: blocking::BlockingWork,
+    /// Bounded FIFO writer for terminal telemetry that is produced where we
+    /// cannot `.await` (finalizer `Drop` paths) or where latency must not be
+    /// added (diagnostic payload persistence). Drained on shutdown.
+    telemetry: blocking::TelemetryWriter,
+    /// Serializes destructive database maintenance (VACUUM / cleanup / clear)
+    /// so two admin operations cannot pile up on the blocking pool. A busy
+    /// lock answers `409 Conflict` instead of queueing indefinitely.
+    maintenance_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Everything the server needs to trigger a self-upgrade. Populated from the
@@ -358,6 +370,14 @@ struct StreamingLogContext {
     /// Serialized failover attempt chain for aggregate models (None for
     /// single-candidate requests); folded into `error_detail` on failures.
     failover_attempts: Option<Value>,
+    /// Offload pool for the terminal SQLite write. Streaming finalization runs
+    /// it on a blocking worker instead of the Tokio thread that polls the
+    /// stream.
+    blocking: blocking::BlockingWork,
+    /// Queue used when a finalizer is dropped before `.finish().await` runs
+    /// (client disconnect). The bundle and response payload are enqueued in
+    /// that order, preserving insert → finalize → payload ordering.
+    telemetry: blocking::TelemetryWriter,
 }
 
 fn join_non_empty_texts(texts: Vec<String>) -> Option<String> {
@@ -515,6 +535,7 @@ async fn main() -> Result<()> {
             }
         };
 
+    let blocking_work = blocking::BlockingWork::new();
     let state = AppState {
         config: Arc::new(RwLock::new(ConfigState {
             config: config.clone(),
@@ -560,6 +581,9 @@ async fn main() -> Result<()> {
         draining: Arc::new(AtomicBool::new(false)),
         upgrade_start_lock: Arc::new(tokio::sync::Mutex::new(())),
         shutdown_tx,
+        telemetry: blocking::TelemetryWriter::new(blocking_work.clone()),
+        blocking: blocking_work,
+        maintenance_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
     emit_insecure_deployment_warnings(&state, &config);
@@ -616,6 +640,13 @@ async fn main() -> Result<()> {
 
     while let Some(result) = tasks.join_next().await {
         result??;
+    }
+
+    // The listeners only finish once shutdown was requested. Drain any
+    // terminal telemetry queued by dropped/cancelled requests before this
+    // process disappears; never let it block exit indefinitely.
+    if let Err(error) = state.telemetry.flush().await {
+        warn!(error = %error, "failed to drain telemetry queue on shutdown");
     }
 
     Ok(())
@@ -1135,6 +1166,14 @@ fn spawn_upgrade_drain_watcher(state: AppState) {
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                // Requests that were cancelled by the drain finalize their
+                // logs/metrics through the bounded telemetry queue (Drop
+                // paths cannot await). Flush before the grace timer is allowed
+                // to force `process::exit`, so terminal usage is not silently
+                // lost. `flush` is itself bounded.
+                if let Err(error) = state.telemetry.flush().await {
+                    warn!(error = %error, "failed to drain telemetry queue before upgrade shutdown");
                 }
                 let _ = state.shutdown_tx.send(true);
                 tokio::time::sleep(state.upgrade.shutdown_grace).await;

@@ -383,6 +383,8 @@ fn build_test_state(
     ui_root: Option<PathBuf>,
 ) -> AppState {
     let upgrade = UpgradeContext::disabled(&paths.home_dir, &paths.log_dir);
+    let blocking = crate::blocking::BlockingWork::new();
+    let telemetry = crate::blocking::TelemetryWriter::new(blocking.clone());
     AppState {
         config: Arc::new(RwLock::new(ConfigState {
             config,
@@ -423,6 +425,9 @@ fn build_test_state(
         draining: Arc::new(AtomicBool::new(false)),
         upgrade_start_lock: Arc::new(tokio::sync::Mutex::new(())),
         shutdown_tx: tokio::sync::watch::channel(false).0,
+        blocking,
+        telemetry,
+        maintenance_lock: Arc::new(tokio::sync::Mutex::new(())),
     }
 }
 
@@ -710,6 +715,26 @@ async fn spawn_test_gateway(
     let state = build_test_state(config, paths.clone(), None);
     let (addr, handle) = spawn_router(build_router(state)).await;
     (paths.home_dir, addr, handle)
+}
+
+/// Like [`spawn_test_gateway`], but also hands back the telemetry writer so a
+/// test can flush fire-and-forget payload persistence before asserting on
+/// `request_payloads`. Diagnostic bodies are compressed off the request path.
+async fn spawn_test_gateway_tracked(
+    config: GatewayConfig,
+    label: &str,
+) -> (
+    PathBuf,
+    SocketAddr,
+    JoinHandle<()>,
+    crate::blocking::TelemetryWriter,
+) {
+    let paths = test_paths(label);
+    initialize_database(&paths.db_path).expect("init db");
+    let state = build_test_state(config, paths.clone(), None);
+    let telemetry = state.telemetry.clone();
+    let (addr, handle) = spawn_router(build_router(state)).await;
+    (paths.home_dir, addr, handle, telemetry)
 }
 
 #[tokio::test]
@@ -1423,8 +1448,8 @@ async fn non_stream_response_logging_does_not_store_compressed_payload_gibberish
         openai_routing.defaults.completion = Some("mock-openai:gpt-test".to_string());
     }
 
-    let (home_dir, gateway_addr, gateway_handle) =
-        spawn_test_gateway(config, "non-stream-response-logging-encoding").await;
+    let (home_dir, gateway_addr, gateway_handle, telemetry) =
+        spawn_test_gateway_tracked(config, "non-stream-response-logging-encoding").await;
     let client = reqwest::Client::builder()
         .no_gzip()
         .no_brotli()
@@ -1464,6 +1489,10 @@ async fn non_stream_response_logging_does_not_store_compressed_payload_gibberish
         .and_then(|items| items.first())
         .and_then(|item| item["id"].as_i64())
         .expect("log id");
+    telemetry
+        .flush()
+        .await
+        .expect("flush pending payload persistence");
     let detail: Value = client
         .get(format!("http://{gateway_addr}/api/logs/{log_id}"))
         .send()
@@ -2090,8 +2119,8 @@ async fn openai_chat_non_stream_routes_model_and_records_rewritten_upstream_payl
         );
     }
 
-    let (home_dir, gateway_addr, gateway_handle) =
-        spawn_test_gateway(config, "openai-route-model-rewrite").await;
+    let (home_dir, gateway_addr, gateway_handle, telemetry) =
+        spawn_test_gateway_tracked(config, "openai-route-model-rewrite").await;
     let client = reqwest::Client::new();
 
     let response: Value = client
@@ -2133,6 +2162,10 @@ async fn openai_chat_non_stream_routes_model_and_records_rewritten_upstream_payl
     assert_eq!(item["stream"].as_bool(), Some(false));
 
     let log_id = item["id"].as_i64().expect("log id");
+    telemetry
+        .flush()
+        .await
+        .expect("flush pending payload persistence");
     let detail: Value = client
         .get(format!("http://{gateway_addr}/api/logs/{log_id}"))
         .send()
@@ -2327,8 +2360,8 @@ data: [DONE]\n\n",
         openai_routing.defaults.completion = Some("mock-openai:gpt-stream-only".to_string());
     }
 
-    let (home_dir, gateway_addr, gateway_handle) =
-        spawn_test_gateway(config, "openai-chat-non-stream-via-stream").await;
+    let (home_dir, gateway_addr, gateway_handle, telemetry) =
+        spawn_test_gateway_tracked(config, "openai-chat-non-stream-via-stream").await;
     let client = reqwest::Client::new();
 
     let response = client
@@ -2384,6 +2417,10 @@ data: [DONE]\n\n",
     assert_eq!(item["output_tokens"].as_i64(), Some(2));
 
     let log_id = item["id"].as_i64().expect("log id");
+    telemetry
+        .flush()
+        .await
+        .expect("flush pending payload persistence");
     let detail: Value = client
         .get(format!("http://{gateway_addr}/api/logs/{log_id}"))
         .send()
@@ -2455,8 +2492,8 @@ async fn openai_chat_non_stream_via_stream_surfaces_sse_error_event() {
         openai_routing.defaults.completion = Some("mock-openai:gpt-stream-only".to_string());
     }
 
-    let (home_dir, gateway_addr, gateway_handle) =
-        spawn_test_gateway(config, "openai-chat-non-stream-via-stream-sse-error").await;
+    let (home_dir, gateway_addr, gateway_handle, telemetry) =
+        spawn_test_gateway_tracked(config, "openai-chat-non-stream-via-stream-sse-error").await;
     let client = reqwest::Client::new();
 
     let response = client
@@ -2500,6 +2537,10 @@ async fn openai_chat_non_stream_via_stream_surfaces_sse_error_event() {
     assert_eq!(item["status_code"].as_i64(), Some(429));
 
     let log_id = item["id"].as_i64().expect("log id");
+    telemetry
+        .flush()
+        .await
+        .expect("flush pending payload persistence");
     let detail: Value = client
         .get(format!("http://{gateway_addr}/api/logs/{log_id}"))
         .send()
@@ -3079,8 +3120,8 @@ data: [DONE]\n\n",
         );
     }
 
-    let (home_dir, gateway_addr, gateway_handle) =
-        spawn_test_gateway(config, "claude-code-classifier-non-stream-via-stream").await;
+    let (home_dir, gateway_addr, gateway_handle, telemetry) =
+        spawn_test_gateway_tracked(config, "claude-code-classifier-non-stream-via-stream").await;
     let client = reqwest::Client::new();
 
     let response: Value = client
@@ -3145,6 +3186,10 @@ data: [DONE]\n\n",
     assert_eq!(item["stream"].as_bool(), Some(false));
 
     let log_id = item["id"].as_i64().expect("log id");
+    telemetry
+        .flush()
+        .await
+        .expect("flush pending payload persistence");
     let detail: Value = client
         .get(format!("http://{gateway_addr}/api/logs/{log_id}"))
         .send()
@@ -5283,8 +5328,8 @@ async fn streaming_logs_store_materialized_response_instead_of_raw_sse_chunks() 
     config.store_request_payloads = Some(true);
     config.store_response_payloads = Some(true);
 
-    let (home_dir, gateway_addr, gateway_handle) =
-        spawn_test_gateway(config, "responses-stream-logs").await;
+    let (home_dir, gateway_addr, gateway_handle, telemetry) =
+        spawn_test_gateway_tracked(config, "responses-stream-logs").await;
     let client = reqwest::Client::new();
 
     let _body = client
@@ -5320,7 +5365,10 @@ async fn streaming_logs_store_materialized_response_instead_of_raw_sse_chunks() 
         .and_then(|item| item.get("id"))
         .and_then(Value::as_i64)
         .expect("stream log id");
-
+    telemetry
+        .flush()
+        .await
+        .expect("flush pending payload persistence");
     let detail: Value = client
         .get(format!("http://{gateway_addr}/api/logs/{log_id}"))
         .send()
@@ -5459,8 +5507,8 @@ async fn cross_protocol_logs_capture_four_payload_blocks_on_one_record() {
     config.store_request_payloads = Some(true);
     config.store_response_payloads = Some(true);
 
-    let (home_dir, gateway_addr, gateway_handle) =
-        spawn_test_gateway(config, "cross-protocol-payloads").await;
+    let (home_dir, gateway_addr, gateway_handle, telemetry) =
+        spawn_test_gateway_tracked(config, "cross-protocol-payloads").await;
     let client = reqwest::Client::new();
 
     let response: Value = client
@@ -5497,6 +5545,10 @@ async fn cross_protocol_logs_capture_four_payload_blocks_on_one_record() {
         .and_then(Value::as_i64)
         .expect("cross protocol log id");
 
+    telemetry
+        .flush()
+        .await
+        .expect("flush pending payload persistence");
     let detail: Value = client
         .get(format!("http://{gateway_addr}/api/logs/{log_id}"))
         .send()

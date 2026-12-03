@@ -1,6 +1,7 @@
 use super::*;
 use cc_gw_core::convert::ReasoningSignatureScope;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 const ERROR_SOURCE_CLIENT: &str = "client";
@@ -1767,7 +1768,7 @@ pub(super) async fn proxy_standard_request(
     };
     let config = config_snapshot(&state);
     let request_payload_storage = request_payload_storage_enabled(&config);
-    let client_request_payload = if request_payload_storage {
+    let mut client_request_payload = if request_payload_storage {
         serde_json::to_string(&body).ok()
     } else {
         None
@@ -1909,43 +1910,69 @@ pub(super) async fn proxy_standard_request(
         // path has a row to finalize. The actually-serving backend is
         // rewritten at finalize time via `RequestLogUpdate`.
         if request_log_id.is_none() {
-            request_log_id = insert_request_log(
-                &state.paths.db_path,
-                &RequestLogInput {
-                    timestamp: started_at,
-                    session_id: session_id.clone(),
-                    source_ip: source_ip.clone(),
-                    client_kind: Some(client_kind.clone()),
-                    user_agent: user_agent.as_deref().map(truncate_user_agent),
-                    endpoint: endpoint_id.clone(),
-                    provider: target.provider_id.clone(),
-                    model: target.model_id.clone(),
-                    client_model: requested_model.map(ToString::to_string),
-                    stream,
-                    api_key_id: Some(api_key_context.id),
-                    api_key_name: Some(api_key_context.name.clone()),
-                    api_key_value: encrypted_api_key_value.clone(),
-                },
-            )
-            .ok();
-            request_log_finalizer = request_log_id.map(|log_id| {
-                RequestLogFinalizer::new(state.paths.db_path.clone(), log_id, started_instant)
-            });
-            if let (Some(log_id), true) = (request_log_id, request_payload_storage)
-                && let Err(error) = upsert_request_payload(
-                    &state.paths.db_path,
-                    log_id,
-                    &LogPayloadUpdate {
-                        client_request: client_request_payload.as_deref(),
-                        ..LogPayloadUpdate::default()
-                    },
-                )
+            // The row insert is on the hot path but must complete before the
+            // request is forwarded: later finalization and payload writes key
+            // off this id. Run it on the shared blocking pool and keep the
+            // request flowing even if logging fails (telemetry must never
+            // change the client-visible outcome).
+            let db_path = state.paths.db_path.clone();
+            let input = RequestLogInput {
+                timestamp: started_at,
+                session_id: session_id.clone(),
+                source_ip: source_ip.clone(),
+                client_kind: Some(client_kind.clone()),
+                user_agent: user_agent.as_deref().map(truncate_user_agent),
+                endpoint: endpoint_id.clone(),
+                provider: target.provider_id.clone(),
+                model: target.model_id.clone(),
+                client_model: requested_model.map(ToString::to_string),
+                stream,
+                api_key_id: Some(api_key_context.id),
+                api_key_name: Some(api_key_context.name.clone()),
+                api_key_value: encrypted_api_key_value.clone(),
+            };
+            match state
+                .blocking
+                .run("insert_request_log", move || {
+                    insert_request_log(&db_path, &input)
+                })
+                .await
             {
-                tracing::warn!(
-                    error = %error,
+                Ok(Ok(log_id)) => request_log_id = Some(log_id),
+                Ok(Err(error)) => {
+                    tracing::warn!(error = %error, "failed to insert request log");
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "failed to insert request log");
+                }
+            }
+            request_log_finalizer = request_log_id.map(|log_id| {
+                RequestLogFinalizer::new(
+                    state.paths.db_path.clone(),
                     log_id,
-                    "failed to store client request payload"
-                );
+                    started_instant,
+                    state.blocking.clone(),
+                    state.telemetry.clone(),
+                )
+            });
+            if let (Some(log_id), true) = (request_log_id, request_payload_storage) {
+                // Diagnostic body capture: compress in the background so the
+                // request is not delayed and max payload size stays bounded.
+                let db_path = state.paths.db_path.clone();
+                let payload = client_request_payload.take();
+                let _ = state
+                    .telemetry
+                    .enqueue("upsert_client_request_payload", move || {
+                        upsert_request_payload(
+                            &db_path,
+                            log_id,
+                            &LogPayloadUpdate {
+                                client_request: payload.as_deref(),
+                                ..LogPayloadUpdate::default()
+                            },
+                        )
+                        .map_err(|error| error.to_string())
+                    });
             }
         }
 
@@ -2047,21 +2074,22 @@ pub(super) async fn proxy_standard_request(
         } else {
             None
         };
-        if let (Some(log_id), true) = (request_log_id, request_payload_storage)
-            && let Err(error) = upsert_request_payload(
-                &state.paths.db_path,
-                log_id,
-                &LogPayloadUpdate {
-                    upstream_request: upstream_request_payload.as_deref(),
-                    ..LogPayloadUpdate::default()
-                },
-            )
-        {
-            tracing::warn!(
-                error = %error,
-                log_id,
-                "failed to store upstream request payload"
-            );
+        if let (Some(log_id), true) = (request_log_id, request_payload_storage) {
+            let db_path = state.paths.db_path.clone();
+            let payload = upstream_request_payload;
+            let _ = state
+                .telemetry
+                .enqueue("upsert_upstream_request_payload", move || {
+                    upsert_request_payload(
+                        &db_path,
+                        log_id,
+                        &LogPayloadUpdate {
+                            upstream_request: payload.as_deref(),
+                            ..LogPayloadUpdate::default()
+                        },
+                    )
+                    .map_err(|error| error.to_string())
+                });
         }
 
         let attempt_started_at = now_millis();
@@ -2205,20 +2233,22 @@ pub(super) async fn proxy_standard_request(
                             } else {
                                 None
                             };
-                        if let (Some(log_id), true) = (request_log_id, request_payload_storage)
-                            && let Err(error) = upsert_request_payload(
-                                &state.paths.db_path,
-                                log_id,
-                                &LogPayloadUpdate {
-                                    upstream_request: retry_payload.as_deref(),
-                                    ..LogPayloadUpdate::default()
+                        if let (Some(log_id), true) = (request_log_id, request_payload_storage) {
+                            let db_path = state.paths.db_path.clone();
+                            let payload = retry_payload;
+                            let _ = state.telemetry.enqueue(
+                                "upsert_retried_upstream_request_payload",
+                                move || {
+                                    upsert_request_payload(
+                                        &db_path,
+                                        log_id,
+                                        &LogPayloadUpdate {
+                                            upstream_request: payload.as_deref(),
+                                            ..LogPayloadUpdate::default()
+                                        },
+                                    )
+                                    .map_err(|error| error.to_string())
                                 },
-                            )
-                        {
-                            tracing::warn!(
-                                error = %error,
-                                log_id,
-                                "failed to store retried upstream request payload"
                             );
                         }
                         break;
@@ -2369,13 +2399,15 @@ pub(super) async fn proxy_standard_request(
                         ..RequestLogUpdate::default()
                     };
                     // Transport failures were never attributed to an API key.
-                    finalizer.finish_bundle(
-                        &endpoint_id,
-                        latency_ms,
-                        &UsageStats::default(),
-                        None,
-                        &update,
-                    );
+                    finalizer
+                        .finish_bundle(
+                            &endpoint_id,
+                            latency_ms,
+                            &UsageStats::default(),
+                            None,
+                            &update,
+                        )
+                        .await;
                 }
                 if total_candidates > 1 {
                     emit_provider_failover_event(
@@ -2456,6 +2488,8 @@ pub(super) async fn proxy_standard_request(
             backend_provider: Some(candidate.provider_id.clone()),
             backend_model: Some(candidate.model_id.clone()),
             failover_attempts: failover_attempts_value(&attempts),
+            blocking: state.blocking.clone(),
+            telemetry: state.telemetry.clone(),
         });
         if stream {
             // Log ownership moves to the streaming finalizer inside the
@@ -2549,33 +2583,37 @@ pub(super) async fn proxy_standard_request(
                 };
                 let usage_totals = usage.clone().unwrap_or_default();
                 if let Some(finalizer) = request_log_finalizer.as_mut() {
-                    finalizer.finish_bundle(
-                        &endpoint_id,
-                        latency_ms,
-                        &usage_totals,
-                        Some(api_key_context.id),
-                        &update,
-                    );
+                    finalizer
+                        .finish_bundle(
+                            &endpoint_id,
+                            latency_ms,
+                            &usage_totals,
+                            Some(api_key_context.id),
+                            &update,
+                        )
+                        .await;
                 }
                 let store_response_payload = response_payload_storage_enabled(&config);
-                if store_response_payload
-                    && let Err(error) = upsert_request_payload(
-                        &state.paths.db_path,
-                        log_id,
-                        &LogPayloadUpdate {
-                            upstream_response: upstream_response_payload.as_deref().filter(
-                                |payload| Some(*payload) != client_response_payload.as_deref(),
-                            ),
-                            client_response: client_response_payload.as_deref(),
-                            ..LogPayloadUpdate::default()
-                        },
-                    )
-                {
-                    tracing::warn!(
-                        error = %error,
-                        log_id,
-                        "failed to store request response payload"
-                    );
+                if store_response_payload {
+                    // Compression happens on the blocking worker; the
+                    // response is already built, so forwarding does not wait.
+                    let db_path = state.paths.db_path.clone();
+                    let upstream_payload = upstream_response_payload;
+                    let client_payload = client_response_payload;
+                    let _ = state.telemetry.enqueue("upsert_response_payload", move || {
+                        let upstream = upstream_payload
+                            .filter(|payload| Some(payload.as_str()) != client_payload.as_deref());
+                        upsert_request_payload(
+                            &db_path,
+                            log_id,
+                            &LogPayloadUpdate {
+                                upstream_response: upstream.as_deref(),
+                                client_response: client_payload.as_deref(),
+                                ..LogPayloadUpdate::default()
+                            },
+                        )
+                        .map_err(|error| error.to_string())
+                    });
                 }
             }
             result
@@ -2653,33 +2691,37 @@ pub(super) async fn proxy_standard_request(
                 };
                 let usage_totals = usage.clone().unwrap_or_default();
                 if let Some(finalizer) = request_log_finalizer.as_mut() {
-                    finalizer.finish_bundle(
-                        &endpoint_id,
-                        latency_ms,
-                        &usage_totals,
-                        Some(api_key_context.id),
-                        &update,
-                    );
+                    finalizer
+                        .finish_bundle(
+                            &endpoint_id,
+                            latency_ms,
+                            &usage_totals,
+                            Some(api_key_context.id),
+                            &update,
+                        )
+                        .await;
                 }
                 let store_response_payload = response_payload_storage_enabled(&config);
-                if store_response_payload
-                    && let Err(error) = upsert_request_payload(
-                        &state.paths.db_path,
-                        log_id,
-                        &LogPayloadUpdate {
-                            upstream_response: upstream_response_payload.as_deref().filter(
-                                |payload| Some(*payload) != client_response_payload.as_deref(),
-                            ),
-                            client_response: client_response_payload.as_deref(),
-                            ..LogPayloadUpdate::default()
-                        },
-                    )
-                {
-                    tracing::warn!(
-                        error = %error,
-                        log_id,
-                        "failed to store request response payload"
-                    );
+                if store_response_payload {
+                    // Compression happens on the blocking worker; the
+                    // response is already built, so forwarding does not wait.
+                    let db_path = state.paths.db_path.clone();
+                    let upstream_payload = upstream_response_payload;
+                    let client_payload = client_response_payload;
+                    let _ = state.telemetry.enqueue("upsert_response_payload", move || {
+                        let upstream = upstream_payload
+                            .filter(|payload| Some(payload.as_str()) != client_payload.as_deref());
+                        upsert_request_payload(
+                            &db_path,
+                            log_id,
+                            &LogPayloadUpdate {
+                                upstream_response: upstream.as_deref(),
+                                client_response: client_payload.as_deref(),
+                                ..LogPayloadUpdate::default()
+                            },
+                        )
+                        .map_err(|error| error.to_string())
+                    });
                 }
             }
             result
@@ -2722,30 +2764,31 @@ pub(super) async fn proxy_standard_request(
                 };
                 let usage_totals = usage.clone().unwrap_or_default();
                 if let Some(finalizer) = request_log_finalizer.as_mut() {
-                    finalizer.finish_bundle(
-                        &endpoint_id,
-                        latency_ms,
-                        &usage_totals,
-                        Some(api_key_context.id),
-                        &update,
-                    );
+                    finalizer
+                        .finish_bundle(
+                            &endpoint_id,
+                            latency_ms,
+                            &usage_totals,
+                            Some(api_key_context.id),
+                            &update,
+                        )
+                        .await;
                 }
                 let store_response_payload = response_payload_storage_enabled(&config);
-                if store_response_payload
-                    && let Err(error) = upsert_request_payload(
-                        &state.paths.db_path,
-                        log_id,
-                        &LogPayloadUpdate {
-                            client_response: response_payload.as_deref(),
-                            ..LogPayloadUpdate::default()
-                        },
-                    )
-                {
-                    tracing::warn!(
-                        error = %error,
-                        log_id,
-                        "failed to store request response payload"
-                    );
+                if store_response_payload {
+                    let db_path = state.paths.db_path.clone();
+                    let client_payload = response_payload;
+                    let _ = state.telemetry.enqueue("upsert_response_payload", move || {
+                        upsert_request_payload(
+                            &db_path,
+                            log_id,
+                            &LogPayloadUpdate {
+                                client_response: client_payload.as_deref(),
+                                ..LogPayloadUpdate::default()
+                            },
+                        )
+                        .map_err(|error| error.to_string())
+                    });
                 }
             }
             result
@@ -3251,7 +3294,9 @@ async fn into_streaming_converted_response(
             None,
             upstream_error_source_for_status(status_code),
             error_detail,
-        );
+            None,
+        )
+        .await;
         drop(activity_guard);
         return result;
     }
@@ -3311,7 +3356,9 @@ async fn into_streaming_converted_response(
                         None,
                         None,
                     ),
-                );
+                    None,
+                )
+                .await;
                 drop(activity_guard);
                 return result;
             }
@@ -3346,7 +3393,7 @@ async fn into_streaming_converted_response(
                     );
                     if observer.is_complete() {
                         finalizer.record_usage(observer.observed_usage_stats());
-                        finalizer.finish();
+                        finalizer.finish().await;
                         tracing::warn!(error = %message, "ignoring idle timeout after terminal SSE event");
                         return;
                     }
@@ -3361,7 +3408,7 @@ async fn into_streaming_converted_response(
                         StatusCode::BAD_GATEWAY.as_u16() as i64,
                         message.clone(),
                         ERROR_SOURCE_UPSTREAM.to_string(),
-                    );
+                    ).await;
                     yield Err::<Bytes, std::io::Error>(std::io::Error::other(message));
                     return;
                 }
@@ -3416,7 +3463,7 @@ async fn into_streaming_converted_response(
                     let message = format!("upstream stream read failed: {error}");
                     if observer.is_complete() {
                         finalizer.record_usage(observer.observed_usage_stats());
-                        finalizer.finish();
+                        finalizer.finish().await;
                         tracing::warn!(error = %message, "ignoring upstream stream read error after terminal SSE event");
                         return;
                     }
@@ -3431,7 +3478,7 @@ async fn into_streaming_converted_response(
                         StatusCode::BAD_GATEWAY.as_u16() as i64,
                         message.clone(),
                         ERROR_SOURCE_UPSTREAM.to_string(),
-                    );
+                    ).await;
                     yield Err::<Bytes, std::io::Error>(std::io::Error::other(message));
                     return;
                 }
@@ -3483,7 +3530,7 @@ async fn into_streaming_converted_response(
                 status.as_u16() as i64,
                 format!("upstream stream error event: {message}"),
                 ERROR_SOURCE_UPSTREAM.to_string(),
-            );
+            ).await;
             return;
         }
 
@@ -3494,7 +3541,7 @@ async fn into_streaming_converted_response(
         }
 
         finalizer.record_usage(observer.observed_usage_stats());
-        finalizer.finish();
+        finalizer.finish().await;
     };
 
     let mut builder = Response::builder()
@@ -3893,7 +3940,9 @@ async fn into_streaming_proxy_response(
             None,
             upstream_error_source_for_status(status_code),
             error_detail,
-        );
+            None,
+        )
+        .await;
         drop(activity_guard);
         return result;
     }
@@ -3929,7 +3978,7 @@ async fn into_streaming_proxy_response(
                     );
                     if observer.is_complete() {
                         finalizer.record_usage(observer.observed_usage_stats());
-                        finalizer.finish();
+                        finalizer.finish().await;
                         tracing::warn!(error = %message, "ignoring idle timeout after terminal SSE event");
                         return;
                     }
@@ -3944,7 +3993,7 @@ async fn into_streaming_proxy_response(
                         StatusCode::BAD_GATEWAY.as_u16() as i64,
                         message.clone(),
                         ERROR_SOURCE_UPSTREAM.to_string(),
-                    );
+                    ).await;
                     yield Err::<Bytes, std::io::Error>(std::io::Error::other(message));
                     return;
                 }
@@ -3972,7 +4021,7 @@ async fn into_streaming_proxy_response(
                     let message = format!("upstream stream read failed: {error}");
                     if observer.is_complete() {
                         finalizer.record_usage(observer.observed_usage_stats());
-                        finalizer.finish();
+                        finalizer.finish().await;
                         tracing::warn!(error = %message, "ignoring upstream stream read error after terminal SSE event");
                         return;
                     }
@@ -3987,7 +4036,7 @@ async fn into_streaming_proxy_response(
                         StatusCode::BAD_GATEWAY.as_u16() as i64,
                         message.clone(),
                         ERROR_SOURCE_UPSTREAM.to_string(),
-                    );
+                    ).await;
                     yield Err::<Bytes, std::io::Error>(std::io::Error::other(message));
                     return;
                 }
@@ -4034,12 +4083,12 @@ async fn into_streaming_proxy_response(
                 status.as_u16() as i64,
                 format!("upstream stream error event: {message}"),
                 ERROR_SOURCE_UPSTREAM.to_string(),
-            );
+            ).await;
             return;
         }
 
         finalizer.record_usage(observer.observed_usage_stats());
-        finalizer.finish();
+        finalizer.finish().await;
     };
 
     let mut builder = Response::builder().status(status);
@@ -4101,6 +4150,34 @@ fn compute_tpot_ms(total_latency_ms: i64, output_tokens: i64, ttft_ms: Option<i6
     Some((raw * 100.0).round() / 100.0)
 }
 
+/// Everything the terminal bundle needs, owned so it can be handed to a
+/// blocking worker or the telemetry queue without borrowing the handler.
+struct RequestFinalizeOwned {
+    db_path: std::path::PathBuf,
+    log_id: i64,
+    endpoint: String,
+    latency_ms: i64,
+    usage: UsageStats,
+    api_key_id: Option<i64>,
+    update: RequestLogUpdate,
+}
+
+impl RequestFinalizeOwned {
+    fn write(&self) -> anyhow::Result<()> {
+        finalize_request_log_bundle(
+            &self.db_path,
+            &RequestLogFinalizeBundle {
+                id: self.log_id,
+                update: &self.update,
+                endpoint: &self.endpoint,
+                latency_ms: self.latency_ms,
+                usage: &self.usage,
+                api_key_id: self.api_key_id,
+            },
+        )
+    }
+}
+
 /// RAII counterpart of `StreamingResponseFinalizer` for requests that are
 /// finalized synchronously inside the handler (non-streaming and
 /// materialized-stream paths). If the handler future is dropped before an
@@ -4110,16 +4187,28 @@ struct RequestLogFinalizer {
     db_path: std::path::PathBuf,
     log_id: i64,
     started_instant: std::time::Instant,
-    completed: bool,
+    blocking: crate::blocking::BlockingWork,
+    telemetry: crate::blocking::TelemetryWriter,
+    /// Shared with the spawned bundle so cancellation between "job queued" and
+    /// "join returned" does not make `Drop` write a second time.
+    completed: Arc<AtomicBool>,
 }
 
 impl RequestLogFinalizer {
-    fn new(db_path: std::path::PathBuf, log_id: i64, started_instant: std::time::Instant) -> Self {
+    fn new(
+        db_path: std::path::PathBuf,
+        log_id: i64,
+        started_instant: std::time::Instant,
+        blocking: crate::blocking::BlockingWork,
+        telemetry: crate::blocking::TelemetryWriter,
+    ) -> Self {
         Self {
             db_path,
             log_id,
             started_instant,
-            completed: false,
+            blocking,
+            telemetry,
+            completed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -4130,13 +4219,13 @@ impl RequestLogFinalizer {
 
     /// Disarm without writing: ownership of the request log moved to a
     /// `StreamingResponseFinalizer` for streaming passthrough responses.
-    fn disarm(mut self) {
-        self.completed = true;
+    fn disarm(self) {
+        self.completed.store(true, Ordering::SeqCst);
     }
 
     #[cfg(test)]
     fn complete_with(&mut self, update: &RequestLogUpdate) {
-        self.completed = true;
+        self.completed.store(true, Ordering::SeqCst);
         if let Err(error) = finalize_request_log(&self.db_path, self.log_id, update) {
             tracing::warn!(
                 error = %error,
@@ -4147,9 +4236,16 @@ impl RequestLogFinalizer {
     }
 
     /// Finalize the request log, daily metrics, and API-key usage in one
-    /// transaction. Telemetry failures stay warnings: they must never change
-    /// the client-visible response for a request the upstream already served.
-    fn finish_bundle(
+    /// transaction on the blocking pool. Telemetry failures stay warnings:
+    /// they must never change the client-visible response for a request the
+    /// upstream already served.
+    ///
+    /// Cancellation safety: the once-only flag is armed by `on_spawn`, i.e.
+    /// after the blocking job is queued. If this future is dropped while the
+    /// join is pending, the job still commits and `Drop` stays silent. If the
+    /// slot acquire itself is cancelled/fails first, the same job is enqueued
+    /// on the bounded writer instead so terminal usage is not lost.
+    async fn finish_bundle(
         &mut self,
         endpoint: &str,
         latency_ms: i64,
@@ -4157,30 +4253,74 @@ impl RequestLogFinalizer {
         api_key_id: Option<i64>,
         update: &RequestLogUpdate,
     ) {
-        self.completed = true;
-        let bundle = RequestLogFinalizeBundle {
-            id: self.log_id,
-            update,
-            endpoint,
+        let log_id = self.log_id;
+        let job = Arc::new(RequestFinalizeOwned {
+            db_path: self.db_path.clone(),
+            log_id,
+            endpoint: endpoint.to_string(),
             latency_ms,
-            usage,
+            usage: usage.clone(),
             api_key_id,
-        };
-        if let Err(error) = finalize_request_log_bundle(&self.db_path, &bundle) {
-            tracing::warn!(
-                error = %error,
-                log_id = self.log_id,
-                "failed to finalize request log bundle"
-            );
+            update: update.clone(),
+        });
+        let completed = self.completed.clone();
+        let armed = completed.clone();
+        let bundle = job.clone();
+        let result = self
+            .blocking
+            .clone()
+            .run_with_start_hook(
+                "finalize_request_log_bundle",
+                move || bundle.write(),
+                move || armed.store(true, Ordering::SeqCst),
+            )
+            .await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    error = %error,
+                    log_id,
+                    "failed to finalize request log bundle"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    log_id,
+                    "failed to finalize request log bundle; queueing instead"
+                );
+                let fallback = job.clone();
+                if self
+                    .telemetry
+                    .enqueue("finalize_request_log_bundle", move || {
+                        fallback.write().map_err(|error| error.to_string())
+                    })
+                {
+                    completed.store(true, Ordering::SeqCst);
+                } else {
+                    // Both the pool and the queue are unavailable. Still mark
+                    // the finalizer complete: a later 499 write would report a
+                    // served request as cancelled, which is worse than losing
+                    // telemetry that the operator was already warned about.
+                    completed.store(true, Ordering::SeqCst);
+                    tracing::error!(
+                        log_id,
+                        "dropped terminal request log bundle: blocking pool and telemetry queue unavailable"
+                    );
+                }
+            }
         }
     }
 }
 
 impl Drop for RequestLogFinalizer {
     fn drop(&mut self) {
-        if self.completed {
+        if self.completed.load(Ordering::SeqCst) {
             return;
         }
+        let db_path = self.db_path.clone();
+        let log_id = self.log_id;
         let update = RequestLogUpdate {
             latency_ms: Some(elapsed_millis_since(
                 self.started_instant,
@@ -4191,12 +4331,33 @@ impl Drop for RequestLogFinalizer {
             error_source: Some(ERROR_SOURCE_CLIENT.to_string()),
             ..RequestLogUpdate::default()
         };
-        if let Err(error) = finalize_request_log(&self.db_path, self.log_id, &update) {
-            tracing::warn!(
-                error = %error,
-                log_id = self.log_id,
-                "failed to record cancelled request"
-            );
+        // Drop runs on whatever thread owns the handler future — often a
+        // Tokio worker. It cannot `.await`, and a synchronous SQLite write here
+        // would reintroduce exactly the worker-thread blocking this module
+        // exists to remove. Enqueue instead; the single FIFO worker preserves
+        // insert → finalize ordering and the shutdown drain flushes before
+        // exit. If the bounded queue is full we log an error (never silently)
+        // and make one non-blocking attempt on the pool directly.
+        let enqueued = self.telemetry.enqueue("finalize_cancelled_request", {
+            let db_path = db_path.clone();
+            let update = update.clone();
+            move || {
+                finalize_request_log(&db_path, log_id, &update).map_err(|error| error.to_string())
+            }
+        });
+        if !enqueued {
+            let db_path = self.db_path.clone();
+            let log_id = self.log_id;
+            self.blocking
+                .try_run_detached("finalize_cancelled_request", move || {
+                    if let Err(error) = finalize_request_log(&db_path, log_id, &update) {
+                        tracing::warn!(
+                            error = %error,
+                            log_id,
+                            "failed to record cancelled request"
+                        );
+                    }
+                });
         }
     }
 }
@@ -4214,7 +4375,9 @@ struct StreamingResponseFinalizer {
     client_response_truncated: bool,
     error_source: Option<String>,
     error_detail: Option<String>,
-    completed: bool,
+    /// Shared with the spawned terminal bundle see
+    /// [`RequestLogFinalizer::completed`].
+    completed: Arc<AtomicBool>,
 }
 
 /// Append forwarded text to a diagnostic capture buffer without exceeding the
@@ -4283,7 +4446,7 @@ impl StreamingResponseFinalizer {
             client_response_truncated: false,
             error_source,
             error_detail: None,
-            completed: false,
+            completed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -4333,13 +4496,12 @@ impl StreamingResponseFinalizer {
         );
     }
 
-    fn finish(mut self) {
+    async fn finish(mut self) {
         let latency_ms = self
             .log_context
             .as_ref()
             .map(|context| elapsed_millis_since(context.started_instant, std::time::Instant::now()))
             .unwrap_or_default();
-        self.completed = true;
         finalize_stream_logging(
             self.log_context.take(),
             self.client_response_protocol,
@@ -4355,16 +4517,17 @@ impl StreamingResponseFinalizer {
             None,
             self.error_source.take(),
             self.error_detail.take(),
-        );
+            Some(self.completed.clone()),
+        )
+        .await;
     }
 
-    fn fail(mut self, status_code: i64, error: String, error_source: String) {
+    async fn fail(mut self, status_code: i64, error: String, error_source: String) {
         let latency_ms = self
             .log_context
             .as_ref()
             .map(|context| elapsed_millis_since(context.started_instant, std::time::Instant::now()))
             .unwrap_or_default();
-        self.completed = true;
         finalize_stream_logging(
             self.log_context.take(),
             self.client_response_protocol,
@@ -4380,13 +4543,15 @@ impl StreamingResponseFinalizer {
             Some(error),
             Some(error_source),
             self.error_detail.take(),
-        );
+            Some(self.completed.clone()),
+        )
+        .await;
     }
 }
 
 impl Drop for StreamingResponseFinalizer {
     fn drop(&mut self) {
-        if self.completed {
+        if self.completed.load(Ordering::SeqCst) {
             return;
         }
 
@@ -4395,7 +4560,13 @@ impl Drop for StreamingResponseFinalizer {
             .as_ref()
             .map(|context| elapsed_millis_since(context.started_instant, std::time::Instant::now()))
             .unwrap_or_default();
-        finalize_stream_logging(
+        // Drop cannot await. The terminal bundle (log row + daily metrics +
+        // API-key counters in one transaction) and the diagnostic payload are
+        // enqueued on the bounded FIFO writer, which preserves ordering; the
+        // shutdown drain flushes them before exit. Surfacing any drop is the
+        // writer's job (rate-limited `error!`), so a saturated queue is never
+        // silent.
+        finalize_stream_logging_detached(
             self.log_context.take(),
             self.client_response_protocol,
             499,
@@ -4414,7 +4585,91 @@ impl Drop for StreamingResponseFinalizer {
     }
 }
 
-fn finalize_stream_logging(
+/// Owned snapshot of everything a stream's terminal write needs. Owning it
+/// lets the bundle run through `spawn_blocking` (and lets `Drop` hand it to
+/// the telemetry queue) without borrowing the handler future.
+struct StreamFinalizeOwned {
+    db_path: std::path::PathBuf,
+    log_id: i64,
+    endpoint: String,
+    api_key_id: Option<i64>,
+    update: RequestLogUpdate,
+    latency_ms: i64,
+    usage: UsageStats,
+    store_response_payload: bool,
+    client_response_protocol: ProviderProtocol,
+    upstream_response_protocol: Option<ProviderProtocol>,
+    client_response_payload: Option<String>,
+    client_response_truncated: bool,
+    upstream_response_payload: Option<String>,
+    upstream_response_truncated: bool,
+    blocking: crate::blocking::BlockingWork,
+    telemetry: crate::blocking::TelemetryWriter,
+}
+
+impl StreamFinalizeOwned {
+    /// One transaction: request log row + daily metrics + API-key usage.
+    fn write_bundle(&self) -> anyhow::Result<()> {
+        finalize_request_log_bundle(
+            &self.db_path,
+            &RequestLogFinalizeBundle {
+                id: self.log_id,
+                update: &self.update,
+                endpoint: &self.endpoint,
+                latency_ms: self.latency_ms,
+                usage: &self.usage,
+                api_key_id: self.api_key_id,
+            },
+        )
+    }
+
+    /// Brotli/JSON work for stored stream diagnostics. Runs after the bundle
+    /// (or independently when a Drop happened); errors are logged by the
+    /// writer instead of propagating.
+    fn write_payload(&self) -> Result<(), String> {
+        if !self.store_response_payload {
+            return Ok(());
+        }
+        let client_response_payload = self.client_response_payload.as_ref().map(|payload| {
+            let materialized =
+                materialize_stream_response(self.client_response_protocol, payload.as_str())
+                    .unwrap_or_else(|| payload.clone());
+            // Append after materialization so the marker cannot be dropped by
+            // the SSE-to-JSON conversion of an otherwise complete prefix.
+            if self.client_response_truncated {
+                format!("{materialized}{STREAM_DIAGNOSTIC_TRUNCATED_MARKER}")
+            } else {
+                materialized
+            }
+        });
+        let upstream_response_payload = self
+            .upstream_response_payload
+            .as_ref()
+            .zip(self.upstream_response_protocol)
+            .map(|(payload, protocol)| {
+                let materialized = materialize_stream_response(protocol, payload.as_str())
+                    .unwrap_or_else(|| payload.clone());
+                if self.upstream_response_truncated {
+                    format!("{materialized}{STREAM_DIAGNOSTIC_TRUNCATED_MARKER}")
+                } else {
+                    materialized
+                }
+            })
+            .filter(|payload| Some(payload.as_str()) != client_response_payload.as_deref());
+        upsert_request_payload(
+            &self.db_path,
+            self.log_id,
+            &LogPayloadUpdate {
+                upstream_response: upstream_response_payload.as_deref(),
+                client_response: client_response_payload.as_deref(),
+                ..LogPayloadUpdate::default()
+            },
+        )
+        .map_err(|error| error.to_string())
+    }
+}
+
+fn build_stream_finalize(
     log_context: Option<StreamingLogContext>,
     client_response_protocol: ProviderProtocol,
     status_code: i64,
@@ -4429,10 +4684,8 @@ fn finalize_stream_logging(
     error: Option<String>,
     error_source: Option<String>,
     mut error_detail: Option<String>,
-) {
-    let Some(context) = log_context else {
-        return;
-    };
+) -> Option<StreamFinalizeOwned> {
+    let context = log_context?;
 
     // On failures, fold the aggregate failover attempt chain into the
     // persisted detail — the row itself only names the final backend.
@@ -4471,7 +4724,7 @@ fn finalize_stream_logging(
             usage.as_ref().map(|stats| stats.output_tokens).unwrap_or(0),
             ttft_ms,
         ),
-        error: error.clone(),
+        error,
         error_source,
         error_detail,
         provider: context.backend_provider.clone(),
@@ -4480,63 +4733,186 @@ fn finalize_stream_logging(
     };
     // Aggregate counters keep their historical semantics: a request whose
     // upstream reported no usage contributes zeros, exactly like before.
-    let usage_totals = usage.clone().unwrap_or_default();
-    let bundle = RequestLogFinalizeBundle {
-        id: context.log_id,
-        update: &update,
-        endpoint: &context.endpoint_id,
-        latency_ms,
-        usage: &usage_totals,
+    let usage_totals = usage.unwrap_or_default();
+    Some(StreamFinalizeOwned {
+        db_path: context.db_path,
+        log_id: context.log_id,
+        endpoint: context.endpoint_id,
         api_key_id: Some(context.api_key_id),
-    };
-    if let Err(error) = finalize_request_log_bundle(&context.db_path, &bundle) {
-        tracing::warn!(
-            error = %error,
-            log_id = context.log_id,
-            "failed to finalize streamed request log bundle"
-        );
-    }
+        update,
+        latency_ms,
+        usage: usage_totals,
+        store_response_payload: context.store_response_payload,
+        client_response_protocol,
+        upstream_response_protocol,
+        client_response_payload,
+        client_response_truncated,
+        upstream_response_payload,
+        upstream_response_truncated,
+        blocking: context.blocking,
+        telemetry: context.telemetry,
+    })
+}
 
-    if context.store_response_payload {
-        let client_response_payload = client_response_payload.map(|payload| {
-            let materialized =
-                materialize_stream_response(client_response_protocol, &payload).unwrap_or(payload);
-            // Append after materialization so the marker cannot be dropped by
-            // the SSE-to-JSON conversion of an otherwise complete prefix.
-            if client_response_truncated {
-                format!("{materialized}{STREAM_DIAGNOSTIC_TRUNCATED_MARKER}")
-            } else {
-                materialized
-            }
-        });
-        let upstream_response_payload = upstream_response_payload
-            .zip(upstream_response_protocol)
-            .map(|(payload, protocol)| {
-                let materialized =
-                    materialize_stream_response(protocol, &payload).unwrap_or(payload);
-                if upstream_response_truncated {
-                    format!("{materialized}{STREAM_DIAGNOSTIC_TRUNCATED_MARKER}")
-                } else {
-                    materialized
+/// Async terminal path used by explicit `finish`/`fail` and the non-success
+/// early returns. Awaits only the transactional bundle — the diagnostic
+/// payload is enqueued so forwarding/stream termination is not delayed by
+/// Brotli/JSON work.
+///
+/// `completed` is the finalizer's one-shot flag (None on early returns that
+/// have no finalizer). It is armed by the blocking pool's start hook, after
+/// the transaction has been queued, so dropping this future mid-join cannot
+/// cause `Drop` to write a second terminal bundle.
+#[allow(clippy::too_many_arguments)]
+async fn finalize_stream_logging(
+    log_context: Option<StreamingLogContext>,
+    client_response_protocol: ProviderProtocol,
+    status_code: i64,
+    latency_ms: i64,
+    usage: Option<UsageStats>,
+    ttft_ms: Option<i64>,
+    upstream_response_protocol: Option<ProviderProtocol>,
+    upstream_response_payload: Option<String>,
+    upstream_response_truncated: bool,
+    client_response_payload: Option<String>,
+    client_response_truncated: bool,
+    error: Option<String>,
+    error_source: Option<String>,
+    error_detail: Option<String>,
+    completed: Option<Arc<AtomicBool>>,
+) {
+    let Some(job) = build_stream_finalize(
+        log_context,
+        client_response_protocol,
+        status_code,
+        latency_ms,
+        usage,
+        ttft_ms,
+        upstream_response_protocol,
+        upstream_response_payload,
+        upstream_response_truncated,
+        client_response_payload,
+        client_response_truncated,
+        error,
+        error_source,
+        error_detail,
+    ) else {
+        return;
+    };
+    let job = std::sync::Arc::new(job);
+    let log_id = job.log_id;
+    let armed = completed.clone();
+    let bundle_job = job.clone();
+    let result = job
+        .blocking
+        .clone()
+        .run_with_start_hook(
+            "finalize_streamed_request",
+            move || bundle_job.write_bundle(),
+            move || {
+                if let Some(flag) = armed {
+                    flag.store(true, Ordering::SeqCst);
                 }
-            })
-            .filter(|payload| Some(payload.as_str()) != client_response_payload.as_deref());
-        if let Err(error) = upsert_request_payload(
-            &context.db_path,
-            context.log_id,
-            &LogPayloadUpdate {
-                upstream_response: upstream_response_payload.as_deref(),
-                client_response: client_response_payload.as_deref(),
-                ..LogPayloadUpdate::default()
             },
-        ) {
+        )
+        .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
             tracing::warn!(
                 error = %error,
-                log_id = context.log_id,
-                "failed to store streamed request response payload"
+                log_id,
+                "failed to finalize streamed request log bundle"
             );
         }
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                log_id,
+                "failed to finalize streamed request log bundle; queueing instead"
+            );
+            let fallback = job.clone();
+            let enqueued = job.telemetry.enqueue("finalize_streamed_request", move || {
+                fallback.write_bundle().map_err(|error| error.to_string())
+            });
+            if let Some(flag) = completed {
+                flag.store(true, Ordering::SeqCst);
+            }
+            if !enqueued {
+                tracing::error!(
+                    log_id,
+                    "dropped terminal streamed log bundle: blocking pool and telemetry queue unavailable"
+                );
+            }
+        }
     }
+    let payload_job = job.clone();
+    let _ = job.telemetry.enqueue("stream_response_payload", move || {
+        payload_job.write_payload()
+    });
+}
+
+/// `Drop` counterpart of [`finalize_stream_logging`]: cannot await, so both
+/// writes go through the bounded writer. The shutdown drain flushes them.
+fn finalize_stream_logging_detached(
+    log_context: Option<StreamingLogContext>,
+    client_response_protocol: ProviderProtocol,
+    status_code: i64,
+    latency_ms: i64,
+    usage: Option<UsageStats>,
+    ttft_ms: Option<i64>,
+    upstream_response_protocol: Option<ProviderProtocol>,
+    upstream_response_payload: Option<String>,
+    upstream_response_truncated: bool,
+    client_response_payload: Option<String>,
+    client_response_truncated: bool,
+    error: Option<String>,
+    error_source: Option<String>,
+    error_detail: Option<String>,
+) {
+    let Some(job) = build_stream_finalize(
+        log_context,
+        client_response_protocol,
+        status_code,
+        latency_ms,
+        usage,
+        ttft_ms,
+        upstream_response_protocol,
+        upstream_response_payload,
+        upstream_response_truncated,
+        client_response_payload,
+        client_response_truncated,
+        error,
+        error_source,
+        error_detail,
+    ) else {
+        return;
+    };
+    let job = std::sync::Arc::new(job);
+    let log_id = job.log_id;
+    let bundle_job = job.clone();
+    let enqueued = job.telemetry.enqueue("finalize_streamed_request", move || {
+        bundle_job.write_bundle().map_err(|error| error.to_string())
+    });
+    if !enqueued {
+        // Queue full or worker gone: make one non-blocking attempt so a
+        // terminal bundle is not lost merely because the queue was saturated.
+        let detached_job = job.clone();
+        job.blocking
+            .try_run_detached("finalize_streamed_request", move || {
+                if let Err(error) = detached_job.write_bundle() {
+                    tracing::warn!(
+                        error = %error,
+                        log_id,
+                        "failed to finalize streamed request log bundle"
+                    );
+                }
+            });
+    }
+    let payload_job = job.clone();
+    let _ = job.telemetry.enqueue("stream_response_payload", move || {
+        payload_job.write_payload()
+    });
 }
 
 #[cfg(test)]
@@ -4553,6 +4929,8 @@ mod tests {
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
         ));
         let log_dir = home_dir.join("logs");
+        let blocking = crate::blocking::BlockingWork::new();
+        let telemetry = crate::blocking::TelemetryWriter::new(blocking.clone());
         AppState {
             config: Arc::new(RwLock::new(ConfigState {
                 config: GatewayConfig::default(),
@@ -4599,11 +4977,14 @@ mod tests {
             draining: Arc::new(AtomicBool::new(false)),
             upgrade_start_lock: Arc::new(tokio::sync::Mutex::new(())),
             shutdown_tx: tokio::sync::watch::channel(false).0,
+            blocking,
+            telemetry,
+            maintenance_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
-    #[test]
-    fn dropped_request_log_finalizer_marks_log_interrupted() {
+    #[tokio::test]
+    async fn dropped_request_log_finalizer_marks_log_interrupted() {
         let root = std::env::temp_dir().join(format!(
             "cc-gw2-request-log-finalizer-tests-{}",
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
@@ -4633,11 +5014,16 @@ mod tests {
         )
         .expect("insert request log");
 
+        let blocking = crate::blocking::BlockingWork::new();
+        let telemetry = crate::blocking::TelemetryWriter::new(blocking.clone());
         drop(RequestLogFinalizer::new(
             db_path.clone(),
             log_id,
             std::time::Instant::now(),
+            blocking,
+            telemetry.clone(),
         ));
+        telemetry.flush().await.expect("flush telemetry");
 
         let logs = query_logs(&db_path, &LogQuery::default()).expect("query logs");
         let record = logs
@@ -4656,8 +5042,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn finished_request_log_finalizer_does_not_overwrite_on_drop() {
+    #[tokio::test]
+    async fn finished_request_log_finalizer_does_not_overwrite_on_drop() {
         let root = std::env::temp_dir().join(format!(
             "cc-gw2-request-log-finalizer-finish-tests-{}",
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
@@ -4687,14 +5073,22 @@ mod tests {
         )
         .expect("insert request log");
 
-        let mut finalizer =
-            RequestLogFinalizer::new(db_path.clone(), log_id, std::time::Instant::now());
+        let blocking = crate::blocking::BlockingWork::new();
+        let telemetry = crate::blocking::TelemetryWriter::new(blocking.clone());
+        let mut finalizer = RequestLogFinalizer::new(
+            db_path.clone(),
+            log_id,
+            std::time::Instant::now(),
+            blocking,
+            telemetry.clone(),
+        );
         finalizer.finish(&RequestLogUpdate {
             latency_ms: Some(120),
             status_code: Some(200),
             ..RequestLogUpdate::default()
         });
         drop(finalizer);
+        telemetry.flush().await.expect("flush telemetry");
 
         let logs = query_logs(&db_path, &LogQuery::default()).expect("query logs");
         let record = logs
@@ -4705,6 +5099,191 @@ mod tests {
         assert_eq!(record.status_code, Some(200));
         assert_eq!(record.error, None);
         assert_eq!(record.error_source, None);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// (request_logs row, daily_metrics totals, api_keys counters) for the
+    /// exactly-once finalization tests. The tables are queried through the
+    /// same connection helper production uses so these assertions cannot drift
+    /// from the schema.
+    fn finalization_snapshot(
+        db_path: &std::path::Path,
+        log_id: i64,
+        api_key_id: i64,
+    ) -> (
+        (Option<i64>, Option<i64>, Option<i64>, Option<String>),
+        (i64, i64, i64),
+        (i64, i64, i64),
+    ) {
+        let conn = cc_gw_core::storage::open_connection(db_path).expect("open db");
+        let log_row = conn
+            .query_row(
+                &format!(
+                    "SELECT status_code, input_tokens, output_tokens, error
+                     FROM request_logs WHERE id = {log_id}"
+                ),
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("query request log");
+        let daily = conn
+            .query_row(
+                "SELECT COALESCE(SUM(request_count), 0),
+                        COALESCE(SUM(total_input_tokens), 0),
+                        COALESCE(SUM(total_output_tokens), 0)
+                 FROM daily_metrics",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("query daily metrics");
+        let key = conn
+            .query_row(
+                &format!(
+                    "SELECT request_count, total_input_tokens, total_output_tokens
+                     FROM api_keys WHERE id = {api_key_id}"
+                ),
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("query api key counters");
+        (log_row, daily, key)
+    }
+
+    fn seed_finalization_test() -> (std::path::PathBuf, i64, i64) {
+        let root = std::env::temp_dir().join(format!(
+            "cc-gw2-finalize-once-tests-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let db_path = root.join("gateway.db");
+        initialize_database(&db_path).expect("init database");
+        let created = cc_gw_core::api_keys::create_api_key(
+            &db_path,
+            &root,
+            "exactly-once-key",
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create api key");
+        let log_id = insert_request_log(
+            &db_path,
+            &RequestLogInput {
+                timestamp: chrono::Utc::now().timestamp_millis(),
+                session_id: None,
+                source_ip: None,
+                client_kind: None,
+                user_agent: None,
+                endpoint: "anthropic".to_string(),
+                provider: "mock".to_string(),
+                model: "mock-model".to_string(),
+                client_model: None,
+                stream: true,
+                api_key_id: Some(created.id),
+                api_key_name: Some(created.name.clone()),
+                api_key_value: None,
+            },
+        )
+        .expect("insert request log");
+        (root, log_id, created.id)
+    }
+
+    fn streaming_finalizer_for_test(
+        root: &std::path::Path,
+        log_id: i64,
+        api_key_id: i64,
+    ) -> (StreamingResponseFinalizer, crate::blocking::TelemetryWriter) {
+        let db_path = root.join("gateway.db");
+        let blocking = crate::blocking::BlockingWork::new();
+        let telemetry = crate::blocking::TelemetryWriter::new(blocking.clone());
+        let context = StreamingLogContext {
+            db_path,
+            log_id,
+            endpoint_id: "anthropic".to_string(),
+            api_key_id,
+            started_instant: std::time::Instant::now(),
+            store_response_payload: false,
+            backend_provider: None,
+            backend_model: None,
+            failover_attempts: None,
+            blocking,
+            telemetry: telemetry.clone(),
+        };
+        let mut finalizer = StreamingResponseFinalizer::new(
+            Some(context),
+            ProviderProtocol::AnthropicMessages,
+            200,
+            false,
+            false,
+            Some(ProviderProtocol::AnthropicMessages),
+            None,
+        );
+        finalizer.record_usage(Some(UsageStats {
+            input_tokens: 11,
+            output_tokens: 2,
+            ..UsageStats::default()
+        }));
+        (finalizer, telemetry)
+    }
+
+    #[tokio::test]
+    async fn streaming_finish_finalizes_log_metrics_and_key_once() {
+        let (root, log_id, api_key_id) = seed_finalization_test();
+        let (finalizer, telemetry) = streaming_finalizer_for_test(&root, log_id, api_key_id);
+
+        finalizer.finish().await;
+        telemetry.flush().await.expect("flush telemetry");
+
+        let expected_log = (Some(200), Some(11), Some(2), None);
+        let expected_daily = (1, 11, 2);
+        let expected_key = (1, 11, 2);
+        assert_eq!(
+            finalization_snapshot(&root.join("gateway.db"), log_id, api_key_id),
+            (expected_log.clone(), expected_daily, expected_key)
+        );
+
+        // A second drain must not duplicate the rollup: `finish` consumed the
+        // finalizer and the bundle is one transaction.
+        telemetry.flush().await.expect("flush telemetry again");
+        assert_eq!(
+            finalization_snapshot(&root.join("gateway.db"), log_id, api_key_id),
+            (expected_log.clone(), expected_daily, expected_key)
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn dropped_streaming_finalizer_finalizes_log_metrics_and_key_once() {
+        let (root, log_id, api_key_id) = seed_finalization_test();
+        let (finalizer, telemetry) = streaming_finalizer_for_test(&root, log_id, api_key_id);
+
+        // Client disconnected mid-stream: Drop cannot await, so the bundle
+        // goes through the bounded FIFO writer and the shutdown-style flush
+        // below is what makes it observable.
+        drop(finalizer);
+        telemetry.flush().await.expect("flush telemetry");
+
+        let expected_log = (
+            Some(499),
+            Some(11),
+            Some(2),
+            Some("stream terminated before completion".to_string()),
+        );
+        let expected_daily = (1, 11, 2);
+        let expected_key = (1, 11, 2);
+        assert_eq!(
+            finalization_snapshot(&root.join("gateway.db"), log_id, api_key_id),
+            (expected_log.clone(), expected_daily, expected_key)
+        );
+
+        telemetry.flush().await.expect("flush telemetry again");
+        assert_eq!(
+            finalization_snapshot(&root.join("gateway.db"), log_id, api_key_id),
+            (expected_log.clone(), expected_daily, expected_key)
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -5535,8 +6114,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn truncated_stream_payload_marker_is_persisted_in_database() {
+    #[tokio::test]
+    async fn truncated_stream_payload_marker_is_persisted_in_database() {
         let root = std::env::temp_dir().join(format!(
             "cc-gw2-stream-capture-tests-{}",
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
@@ -5564,6 +6143,8 @@ mod tests {
         )
         .expect("insert log");
 
+        let blocking = crate::blocking::BlockingWork::new();
+        let telemetry = crate::blocking::TelemetryWriter::new(blocking.clone());
         let context = StreamingLogContext {
             db_path: db_path.clone(),
             log_id,
@@ -5574,6 +6155,8 @@ mod tests {
             backend_provider: None,
             backend_model: None,
             failover_attempts: None,
+            blocking: blocking.clone(),
+            telemetry: telemetry.clone(),
         };
         let mut finalizer = StreamingResponseFinalizer::new(
             Some(context),
@@ -5590,7 +6173,8 @@ mod tests {
             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"m\"}}\n\n",
         );
         finalizer.push_client_response(&"a".repeat(STREAM_DIAGNOSTIC_CAPTURE_LIMIT_BYTES));
-        finalizer.finish();
+        finalizer.finish().await;
+        telemetry.flush().await.expect("flush telemetry");
 
         let detail = get_log_detail(&db_path, log_id)
             .expect("read detail")
