@@ -259,6 +259,8 @@ export default {
       useAbsoluteUrlHint: '勾选后,Base URL 将原样作为上游请求地址(需填完整端点,如 https://x/internal/v1/messages),网关不再自动追加 /v1/messages、/v1/chat/completions 等后缀。协议(请求体格式)仍由提供商类型决定,互不影响。',
       streamUsage: '流式请求携带 usage 统计（默认关闭）',
       streamUsageHint: '⚠️ 兼容性风险：开启后网关会向上游附加 stream_options.include_usage 参数。部分 OpenAI 兼容模型服务不认识该参数，可能导致报错或流式返回为空。默认关闭；若开启后请求异常，请关闭此开关。多数上游本身就会返回 usage，无需开启。',
+      promptCacheKey: '注入稳定提示词缓存键（默认关闭）',
+      promptCacheKeyHint: '开启后，Responses 请求若未自带 prompt_cache_key，网关会按「下游 API Key + 提供商 + 模型 + 上游凭证」派生一个哈希后的稳定键。仅在确认上游支持该字段时开启；不支持的兼容服务可能报错。客户端自带的键不会被覆盖。',
       models: '模型配置',
       showAdvanced: '显示高级选项',
       hideAdvanced: '隐藏高级选项',

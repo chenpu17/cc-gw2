@@ -186,6 +186,11 @@ pub struct ProviderConfig {
     /// Opt-in: some OpenAI-compatible upstreams reject/truncate the stream
     /// when they see it, yielding an empty response.
     pub stream_usage: Option<bool>,
+    /// When true, Responses requests to this provider carry a stable,
+    /// gateway-derived `prompt_cache_key` (scoped to the downstream API key,
+    /// provider, model, protocol and upstream credential). Opt-in: only
+    /// upstreams that accept the field should enable it.
+    pub prompt_cache_key_enabled: Option<bool>,
     /// Per-minute upstream request cap for this provider; None or 0 = unlimited.
     /// When reached, further requests are held in queue (see `ratelimit`) until
     /// a window slot frees, instead of letting the upstream return 429.
@@ -211,6 +216,11 @@ impl ProviderConfig {
     /// expand to real backends during routing and never forward requests.
     pub fn is_aggregate(&self) -> bool {
         self.provider_type.as_deref() == Some(AGGREGATE_PROVIDER_TYPE)
+    }
+
+    /// Whether gateway-derived prompt cache keys may be sent to this provider.
+    pub fn prompt_cache_key_enabled(&self) -> bool {
+        self.prompt_cache_key_enabled.unwrap_or(false)
     }
 
     /// Request-scoped view of this provider for `request_protocol`:
@@ -303,6 +313,7 @@ impl Default for ProviderConfig {
             non_stream_via_stream: None,
             use_absolute_url: None,
             stream_usage: None,
+            prompt_cache_key_enabled: None,
             rpm_limit: None,
             rpm_max_wait_seconds: None,
             models: Vec::new(),

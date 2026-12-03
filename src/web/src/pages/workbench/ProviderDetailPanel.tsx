@@ -143,6 +143,7 @@ export function ProviderDetailPanel({
     onNonStreamViaStreamChange: providerForm.handleProviderNonStreamViaStreamChange,
     onUseAbsoluteUrlChange: providerForm.handleUseAbsoluteUrlChange,
     onStreamUsageChange: providerForm.handleStreamUsageChange,
+    onPromptCacheKeyEnabledChange: providerForm.handlePromptCacheKeyEnabledChange,
     onAddHeader: providerForm.handleAddHeader,
     onRemoveHeader: providerForm.handleRemoveHeader,
     onHeaderChange: providerForm.handleHeaderChange,

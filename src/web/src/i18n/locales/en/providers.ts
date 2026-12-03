@@ -261,6 +261,8 @@ export default {
       useAbsoluteUrlHint: 'When on, the Base URL is used verbatim as the upstream URL; the gateway will not append any suffix (e.g. /v1/messages, /v1/chat/completions). Use this for providers that expose a fully-qualified endpoint. The protocol (request body format) is still determined by the provider type and is unaffected.',
       streamUsage: 'Request usage stats on streams (default off)',
       streamUsageHint: '⚠️ Compatibility risk: when on, the gateway sends the stream_options.include_usage parameter upstream. Some OpenAI-compatible model services do not recognize it and may return errors or empty streams. Off by default; if requests start failing after enabling, turn this off. Most upstreams already return usage on their own and do not need this.',
+      promptCacheKey: 'Inject a stable prompt cache key (default off)',
+      promptCacheKeyHint: 'When on, Responses requests without their own prompt_cache_key get a hashed, stable key derived from the downstream API key, provider, model and upstream credential. Enable only when the upstream supports the field; compatible services that do not may reject it. A client-supplied key is never overridden.',
       models: 'Model configuration',
       showAdvanced: 'Show advanced options',
       hideAdvanced: 'Hide advanced options',

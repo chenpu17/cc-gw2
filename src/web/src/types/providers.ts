@@ -66,6 +66,8 @@ export interface ProviderConfig {
   nonStreamViaStream?: boolean
   useAbsoluteUrl?: boolean
   streamUsage?: boolean
+  /** Opt-in: send a gateway-derived, scoped `prompt_cache_key` on Responses requests. */
+  promptCacheKeyEnabled?: boolean
   /** Per-minute upstream request cap; undefined/0 = unlimited. Held in queue when reached. */
   rpmLimit?: number
   /** Max seconds a request may be held once the RPM cap is hit; undefined = 30s default. */

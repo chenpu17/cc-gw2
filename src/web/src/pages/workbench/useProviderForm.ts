@@ -261,6 +261,13 @@ export function useProviderForm({ mode, provider, existingProviderIds, providers
     }))
   }
 
+  const handlePromptCacheKeyEnabledChange = (checked: boolean) => {
+    setForm((prev) => ({
+      ...prev,
+      promptCacheKeyEnabled: checked
+    }))
+  }
+
   const handleModelNonStreamViaStreamChange = (index: number, value: string) => {
     const nextValue = value === 'inherit' ? undefined : value === 'enabled'
     handleModelChange(index, { nonStreamViaStream: nextValue })
@@ -689,6 +696,9 @@ export function useProviderForm({ mode, provider, existingProviderIds, providers
     if (form.streamUsage) {
       payload.streamUsage = true
     }
+    if (form.promptCacheKeyEnabled) {
+      payload.promptCacheKeyEnabled = true
+    }
     // Empty inputs omit the fields entirely: absent keeps the unlimited /
     // default-wait behavior on the backend.
     const rpmLimit = Number(form.rpmLimit.trim())
@@ -732,6 +742,7 @@ export function useProviderForm({ mode, provider, existingProviderIds, providers
     handleProviderNonStreamViaStreamChange,
     handleUseAbsoluteUrlChange,
     handleStreamUsageChange,
+    handlePromptCacheKeyEnabledChange,
     handleModelNonStreamViaStreamChange,
     handleSetDefaultModel,
     handleAddMember,

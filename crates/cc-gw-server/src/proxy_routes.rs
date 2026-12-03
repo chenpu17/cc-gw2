@@ -1148,6 +1148,26 @@ fn downgrade_openai_responses_body_for_tool_history_compatibility(body: &mut Val
     summarize_response_input_items_for_custom_provider(body);
 }
 
+/// Insert the gateway-derived cache key without ever overriding a key the
+/// client authored. Only the Responses API defines this field.
+fn apply_prompt_cache_key(
+    body: &mut Value,
+    target_protocol: ProviderProtocol,
+    prompt_cache_key: Option<&str>,
+) {
+    if target_protocol != ProviderProtocol::OpenAiResponses {
+        return;
+    }
+    let Some(prompt_cache_key) = prompt_cache_key else {
+        return;
+    };
+    if let Some(object) = body.as_object_mut() {
+        object
+            .entry("prompt_cache_key".to_string())
+            .or_insert_with(|| json!(prompt_cache_key));
+    }
+}
+
 fn build_request_body_for_target(
     original_body: &Value,
     request_protocol: ProviderProtocol,
@@ -1912,7 +1932,23 @@ pub(super) async fn proxy_standard_request(
         // across candidates.
         let reasoning_context =
             reasoning_signature_context_for(&state, target, target_protocol, api_key_context.id);
-        let converted_request_body = build_request_body_for_target(
+        // Scoped to the downstream key, provider, model, target protocol and
+        // effective upstream credential so tenants never share a cache
+        // namespace. Opt-in per provider: unknown upstreams may reject the
+        // field.
+        let prompt_cache_key = (target_protocol == ProviderProtocol::OpenAiResponses
+            && target.provider.prompt_cache_key_enabled())
+        .then(|| {
+            cc_gw_core::convert::prompt_cache_key_for_scope(
+                api_key_context.id,
+                &target.provider_id,
+                &target.model_id,
+                provider_protocol_name(target_protocol),
+                target.provider.api_key.as_deref(),
+                &target.provider.base_url,
+            )
+        });
+        let mut converted_request_body = build_request_body_for_target(
             &body,
             protocol,
             target_protocol,
@@ -1923,6 +1959,11 @@ pub(super) async fn proxy_standard_request(
             endpoint_compatibility_enabled,
             target.provider.stream_usage.unwrap_or(false),
             Some(&reasoning_context),
+        );
+        apply_prompt_cache_key(
+            &mut converted_request_body,
+            target_protocol,
+            prompt_cache_key.as_deref(),
         );
         let cross_protocol = !matches!(
             (protocol, target_protocol),
@@ -4705,6 +4746,45 @@ mod tests {
             json!("Stable instructions")
         );
         assert_eq!(converted["input"][1]["role"], json!("user"));
+    }
+
+    #[test]
+    fn prompt_cache_key_is_added_only_for_responses_without_client_value() {
+        let mut responses = json!({"input": "hi"});
+        apply_prompt_cache_key(
+            &mut responses,
+            ProviderProtocol::OpenAiResponses,
+            Some("ccgw-derived"),
+        );
+        assert_eq!(responses["prompt_cache_key"], json!("ccgw-derived"));
+
+        let mut client_key = json!({"input": "hi", "prompt_cache_key": "client-chosen"});
+        apply_prompt_cache_key(
+            &mut client_key,
+            ProviderProtocol::OpenAiResponses,
+            Some("ccgw-derived"),
+        );
+        assert_eq!(
+            client_key["prompt_cache_key"],
+            json!("client-chosen"),
+            "the client's own key wins"
+        );
+
+        for protocol in [
+            ProviderProtocol::OpenAiChatCompletions,
+            ProviderProtocol::AnthropicMessages,
+        ] {
+            let mut body = json!({"input": "hi"});
+            apply_prompt_cache_key(&mut body, protocol, Some("ccgw-derived"));
+            assert!(
+                body.get("prompt_cache_key").is_none(),
+                "{protocol:?} must not receive a Responses-only field"
+            );
+        }
+
+        let mut disabled = json!({"input": "hi"});
+        apply_prompt_cache_key(&mut disabled, ProviderProtocol::OpenAiResponses, None);
+        assert!(disabled.get("prompt_cache_key").is_none());
     }
 
     #[test]

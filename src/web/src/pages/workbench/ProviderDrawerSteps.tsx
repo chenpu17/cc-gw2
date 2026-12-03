@@ -95,6 +95,7 @@ export interface FormState {
   nonStreamViaStream: boolean
   useAbsoluteUrl: boolean
   streamUsage: boolean
+  promptCacheKeyEnabled: boolean
   rpmLimit: string
   rpmMaxWaitSeconds: string
   extraHeaders: FormHeader[]
@@ -134,6 +135,7 @@ export interface ProviderStepShared {
   onNonStreamViaStreamChange: (checked: boolean) => void
   onUseAbsoluteUrlChange: (checked: boolean) => void
   onStreamUsageChange: (checked: boolean) => void
+  onPromptCacheKeyEnabledChange: (checked: boolean) => void
   onAddHeader: () => void
   onRemoveHeader: (index: number) => void
   onHeaderChange: (index: number, patch: Partial<FormHeader>) => void
@@ -337,6 +339,7 @@ export function buildInitialState(provider?: ProviderConfig): FormState {
       nonStreamViaStream: false,
       useAbsoluteUrl: false,
       streamUsage: false,
+      promptCacheKeyEnabled: false,
       rpmLimit: '',
       rpmMaxWaitSeconds: '',
       extraHeaders: [],
@@ -370,6 +373,7 @@ export function buildInitialState(provider?: ProviderConfig): FormState {
     useAbsoluteUrl: provider.useAbsoluteUrl ?? false,
     // Older backends don't return this field; missing/null both map to off.
     streamUsage: provider.streamUsage === true,
+    promptCacheKeyEnabled: provider.promptCacheKeyEnabled === true,
     // Rust serializes unset Option fields as null; missing/null both map to unset.
     rpmLimit: provider.rpmLimit != null ? String(provider.rpmLimit) : '',
     rpmMaxWaitSeconds:
@@ -422,6 +426,7 @@ export function BasicsStep({
   onNonStreamViaStreamChange,
   onUseAbsoluteUrlChange,
   onStreamUsageChange,
+  onPromptCacheKeyEnabledChange,
   onAddHeader,
   onRemoveHeader,
   onHeaderChange,
@@ -636,6 +641,22 @@ export function BasicsStep({
                 checked={form.streamUsage}
                 onCheckedChange={onStreamUsageChange}
                 aria-label={t('providers.drawer.fields.streamUsage')}
+              />
+            </div>
+          </div>
+
+          <div className="mt-4 border-t border-border pt-4">
+            <div className="flex items-start justify-between gap-4">
+              <div className="space-y-1">
+                <p className="text-sm font-medium">{t('providers.drawer.fields.promptCacheKey')}</p>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {t('providers.drawer.fields.promptCacheKeyHint')}
+                </p>
+              </div>
+              <Switch
+                checked={form.promptCacheKeyEnabled}
+                onCheckedChange={onPromptCacheKeyEnabledChange}
+                aria-label={t('providers.drawer.fields.promptCacheKey')}
               />
             </div>
           </div>

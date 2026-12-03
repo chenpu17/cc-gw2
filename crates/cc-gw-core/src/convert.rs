@@ -872,6 +872,43 @@ pub fn upstream_credential_fingerprint(api_key: Option<&str>) -> String {
     fingerprint
 }
 
+/// Stable, non-reversible `prompt_cache_key` for one reuse scope.
+///
+/// Cache namespaces must never be shared across tenants or upstream accounts:
+/// the key binds the downstream API key id, provider, model, target protocol,
+/// upstream credential fingerprint and base URL, then hashes the binding so no
+/// plaintext credential or routing detail reaches the upstream. Deterministic
+/// across restarts, which is what makes the cache reusable at all.
+pub fn prompt_cache_key_for_scope(
+    client_key_id: i64,
+    provider_id: &str,
+    model: &str,
+    target_protocol: &str,
+    upstream_api_key: Option<&str>,
+    base_url: &str,
+) -> String {
+    let binding = [
+        "cc-gw-prompt-cache-v1".to_string(),
+        client_key_id.to_string(),
+        provider_id.to_string(),
+        model.to_string(),
+        target_protocol.to_string(),
+        upstream_credential_fingerprint(upstream_api_key),
+        base_url.to_string(),
+    ]
+    .join("\u{1f}");
+    let digest = Sha256::digest(binding.as_bytes());
+    let mut suffix = String::with_capacity(32);
+    for byte in digest.iter() {
+        use std::fmt::Write as _;
+        let _ = write!(suffix, "{byte:02x}");
+        if suffix.len() == 32 {
+            break;
+        }
+    }
+    format!("ccgw-{suffix}")
+}
+
 /// Identity of the Responses backend that produced a reasoning item, packed
 /// into the signature. A conversation replayed against a different
 /// provider/model/credential must not send an `encrypted_content` blob that
@@ -4808,6 +4845,80 @@ mod tests {
             decode_openai_reasoning_signature(&signature, Some(&context)),
             Some(item)
         );
+    }
+
+    #[test]
+    fn prompt_cache_key_is_stable_scoped_and_opaque() {
+        let key = prompt_cache_key_for_scope(
+            7,
+            "openai",
+            "gpt-6.2-sol",
+            "openai-responses",
+            Some("sk-upstream-secret"),
+            "https://api.openai.com/v1",
+        );
+        assert!(key.starts_with("ccgw-"));
+        assert_eq!(key.len(), 37, "prefix + 32 hex chars");
+        assert!(!key.contains("sk-upstream-secret"));
+        assert!(!key.contains("gpt-6.2-sol"));
+
+        assert_eq!(
+            key,
+            prompt_cache_key_for_scope(
+                7,
+                "openai",
+                "gpt-6.2-sol",
+                "openai-responses",
+                Some("sk-upstream-secret"),
+                "https://api.openai.com/v1",
+            ),
+            "same scope must derive the same key"
+        );
+
+        for changed in [
+            prompt_cache_key_for_scope(
+                8,
+                "openai",
+                "gpt-6.2-sol",
+                "openai-responses",
+                Some("sk-upstream-secret"),
+                "https://api.openai.com/v1",
+            ),
+            prompt_cache_key_for_scope(
+                7,
+                "other",
+                "gpt-6.2-sol",
+                "openai-responses",
+                Some("sk-upstream-secret"),
+                "https://api.openai.com/v1",
+            ),
+            prompt_cache_key_for_scope(
+                7,
+                "openai",
+                "gpt-6.2-astra",
+                "openai-responses",
+                Some("sk-upstream-secret"),
+                "https://api.openai.com/v1",
+            ),
+            prompt_cache_key_for_scope(
+                7,
+                "openai",
+                "gpt-6.2-sol",
+                "openai-responses",
+                Some("sk-rotated"),
+                "https://api.openai.com/v1",
+            ),
+            prompt_cache_key_for_scope(
+                7,
+                "openai",
+                "gpt-6.2-sol",
+                "openai-responses",
+                Some("sk-upstream-secret"),
+                "https://relay.example.com/v1",
+            ),
+        ] {
+            assert_ne!(key, changed, "every scope dimension must isolate the key");
+        }
     }
 
     #[test]

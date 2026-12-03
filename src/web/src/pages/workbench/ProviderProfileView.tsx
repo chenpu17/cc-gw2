@@ -100,6 +100,7 @@ export function ProviderProfileView({ provider }: { provider: ProviderConfig }) 
     if (provider.nonStreamViaStream) flags.push(t('providers.drawer.fields.nonStreamViaStream'))
     if (provider.useAbsoluteUrl) flags.push(t('providers.drawer.fields.useAbsoluteUrl'))
     if (provider.streamUsage) flags.push(t('providers.drawer.fields.streamUsage'))
+    if (provider.promptCacheKeyEnabled) flags.push(t('providers.drawer.fields.promptCacheKey'))
     if (provider.rpmLimit) flags.push(`RPM ${provider.rpmLimit}`)
     if (provider.rpmMaxWaitSeconds) flags.push(t('providers.profile.rpmWait', { seconds: provider.rpmMaxWaitSeconds }))
     const headerCount = Object.keys(provider.extraHeaders ?? {}).length

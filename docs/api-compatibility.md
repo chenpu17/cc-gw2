@@ -177,6 +177,15 @@ Dashboard 与事件流接口补充说明：
   `CC_GW_RESPONSES_DEVELOPER_INSTRUCTIONS=0` 回滚到顶层 instructions；
   已知兼容的第三方 Responses 中转（例如转发官方 GPT-6.2 的代理）可显式设置
   `CC_GW_RESPONSES_DEVELOPER_INSTRUCTIONS_FORCE=1` 启用同一策略，默认关闭。
+- Provider 可选字段 `promptCacheKeyEnabled`（默认 `false`）：开启后，发往该
+  provider 的 Responses 请求若没有自带 `prompt_cache_key`，网关会注入一个
+  稳定键（`ccgw-` + 32 位 SHA-256 十六进制），scope 绑定下游 API Key id、
+  provider、模型、目标协议与有效上游凭证指纹，不含明文，也不跨租户共享。
+  客户端自带的键不会被覆盖；非 Responses 协议不注入。仅在确认上游接受该字段
+  时开启（第三方兼容服务可能报未知字段）。`prompt_cache_breakpoint`、内容
+  级 `cache_control` 与 `prompt_cache_options` 上游均拒绝，网关不生成；
+  `prompt_cache_retention` 仅接受 `in_memory` / `24h` 且受模型限制，也不做
+  30m/12h 的请求侧映射。
 - OpenAI Chat Completions 目标的推理参数是扁平 `reasoning_effort`：Anthropic
   请求的 `thinking.budget_tokens`（≤1024 → `low`，≤8192 → `medium`，其余
   `high`）或 `output_config.effort` 会映射为该字段，再按目标模型阶梯收敛；
