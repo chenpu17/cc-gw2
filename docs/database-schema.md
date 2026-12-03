@@ -46,8 +46,16 @@
 5. 对旧表执行补列
 6. 对 `daily_metrics` 执行结构迁移
 7. 补默认 wildcard API Key
+8. 清理历史孤儿 `request_payloads`（`request_id` 已不存在的行）
 
 这意味着旧数据库不会被整体重建，而是尽量原地迁移。
+
+运行期注意：
+
+- `foreign_keys` 是**逐连接**设置，不会持久化在数据库文件中。所有生产连接统一通过 `storage::open_connection` 打开，同时启用 `foreign_keys = ON`、30s `busy_timeout` 与 `synchronous = NORMAL`；不要用裸 `Connection::open` 访问运行期数据库。
+- `synchronous = NORMAL` 在 WAL 下保证进程崩溃不损坏数据库；OS 崩溃/断电可能丢失最近若干次 telemetry 提交，这是请求热路径避免每事务 fsync 的取舍。
+- 旧版本创建的 `request_payloads` 可能没有实际 FK 约束（`CREATE TABLE IF NOT EXISTS` 不会补约束）。日志清理会显式删除关联 payload，启动时也会清理孤儿，因此不依赖该约束仍然生效；不会自动重建表。
+- 一次请求的终态写入（`request_logs` 终态、`daily_metrics` 增量、API Key 用量）在单个事务中提交，任一步失败会整体回滚；payload 写入在终态事务之后单独执行，失败只记录告警，不影响客户端响应。
 
 ## 3. 主要数据表
 
@@ -120,7 +128,7 @@
 - 历史数据里的 `prompt`、`response` 仍兼容读取，并回填为 `client_request`、`client_response`
 - 没有协议改写时通常只会出现 `client_request` 与 `client_response`
 - 发生协议改写时，同一条日志可以同时保存 4 个独立 payload 区块
-- `request_logs` 删除时，payload 会级联删除
+- 新库通过 FK `ON DELETE CASCADE` 随 `request_logs` 删除；旧库即使缺少该约束，清理路径也会显式删除并在启动时扫除孤儿（见第 2 节）
 
 ## 3.3 `daily_metrics`
 
