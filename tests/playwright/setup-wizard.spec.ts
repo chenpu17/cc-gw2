@@ -47,6 +47,10 @@ test('setup wizard creates a provider via the shared form primitives', async ({ 
   const provider = savedConfig.providers.find((item: any) => item.id === 'wizard-provider')
   expect(provider).toBeTruthy()
   expect(provider.baseUrl).toBe(stubBase)
-  expect(provider.apiKey).toBe('stub-key')
+  // Admin reads are write-only for upstream credentials: the stored key is
+  // confirmed via the additive hint, never echoed in cleartext.
+  expect(provider.apiKeyConfigured).toBe(true)
+  expect(provider.apiKey).not.toBe('stub-key')
+  expect(JSON.stringify(savedConfig)).not.toContain('stub-key')
   expect(provider.models.map((model: any) => model.id)).toEqual(['stub-model'])
 })

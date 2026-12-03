@@ -16,6 +16,32 @@ pub const DEFAULT_PORT: u16 = 4100;
 pub const DEFAULT_HTTPS_PORT: u16 = 4443;
 pub const DEFAULT_BODY_LIMIT: u64 = 10 * 1024 * 1024;
 
+/// Placeholder returned to the admin console in place of a stored credential.
+/// It is a write-only sentinel: clients may echo it back (the server merges
+/// the stored value), but it is never persisted or sent upstream. Any
+/// credential equal to this string is treated as "not provided".
+pub const REDACTED_SECRET: &str = "__CC_GW_REDACTED__";
+
+/// True when `value` is the redaction sentinel (whitespace tolerated).
+pub fn is_redacted_secret(value: &str) -> bool {
+    value.trim() == REDACTED_SECRET
+}
+
+/// Header names whose values are credentials. Extra headers with these names
+/// are redacted on read and preserved on write when the incoming value is
+/// omitted, blank, or the redaction sentinel.
+pub fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "authorization"
+        || lower == "proxy-authorization"
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("password")
+        || lower.contains("credential")
+}
+
 #[derive(Debug, Clone)]
 pub struct GatewayPaths {
     pub home_dir: PathBuf,
@@ -134,6 +160,10 @@ pub struct ProviderKeyConfig {
     pub label: Option<String>,
     pub value: String,
     pub active: Option<bool>,
+    /// Additive web-console hint: true when this named key has a value
+    /// upstream. Only meaningful in redacted responses; never persisted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub configured: bool,
 }
 
 /// The named key that should authenticate requests: the first entry marked
@@ -212,6 +242,15 @@ pub struct ProviderConfig {
     /// Balance/quota adapter id ("deepseek" | "moonshot" | "siliconflow" |
     /// "openrouter"); None = no balance support for this provider.
     pub balance_adapter: Option<String>,
+    /// Additive web-console hint: true when `api_key` holds a non-empty
+    /// credential upstream. Only meaningful in redacted responses; never
+    /// persisted (see `sanitize_for_web`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub api_key_configured: bool,
+    /// Request-only instruction from the console: delete the stored API key.
+    /// Deserialized from PUT bodies, never written to disk or returned by GET.
+    #[serde(default, skip_serializing)]
+    pub clear_api_key: bool,
 }
 
 impl ProviderConfig {
@@ -219,6 +258,129 @@ impl ProviderConfig {
     /// expand to real backends during routing and never forward requests.
     pub fn is_aggregate(&self) -> bool {
         self.provider_type.as_deref() == Some(AGGREGATE_PROVIDER_TYPE)
+    }
+
+    /// Replace every credential with a redaction sentinel and expose additive
+    /// `*Configured` booleans. Called by `GatewayConfig::sanitize_for_web`
+    /// before any config is serialized to the admin browser.
+    fn redact_secrets_for_web(&mut self) {
+        self.clear_api_key = false;
+        self.api_key_configured = self
+            .api_key
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
+        self.api_key = if self.api_key_configured {
+            Some(REDACTED_SECRET.to_string())
+        } else {
+            None
+        };
+
+        for key in &mut self.keys {
+            key.configured = !key.value.trim().is_empty();
+            if key.configured {
+                key.value = REDACTED_SECRET.to_string();
+            } else {
+                key.value.clear();
+            }
+        }
+
+        for (name, value) in &mut self.extra_headers {
+            if is_sensitive_header_name(name) && !value.trim().is_empty() {
+                *value = REDACTED_SECRET.to_string();
+            }
+        }
+    }
+
+    /// Merge credentials from an already-stored provider into this incoming
+    /// one (server-side write-only contract):
+    /// - omitted / blank / redacted `api_key` keeps the stored value;
+    /// - `clear_api_key = true` deletes the stored legacy key;
+    /// - a genuine non-empty value replaces the stored value;
+    /// - named keys are matched by id; a blank/redacted `value` keeps the
+    ///   stored value, and keys absent from the list stay deleted;
+    /// - sensitive extra headers (auth/token/secret) with a blank or redacted
+    ///   value keep the stored value; deleting the header row removes it.
+    ///
+    /// Never resurrects a secret for a provider or named key that is absent
+    /// from the incoming list, and never persists a sentinel.
+    pub fn merge_secrets_from(&mut self, current: &ProviderConfig) {
+        if self.clear_api_key {
+            self.api_key = None;
+        } else if self.api_key.as_deref().map_or(true, |value| {
+            value.trim().is_empty() || is_redacted_secret(value)
+        }) {
+            self.api_key = current.api_key.clone();
+        }
+        self.clear_api_key = false;
+        self.api_key_configured = false;
+
+        for key in &mut self.keys {
+            if is_redacted_secret(&key.value) || key.value.trim().is_empty() {
+                match current.keys.iter().find(|item| item.id == key.id) {
+                    Some(current_key) => key.value = current_key.value.clone(),
+                    // No stored counterpart (renamed/new id): a sentinel must
+                    // never reach disk. Clearing it lets validation reject the
+                    // key instead of persisting the placeholder.
+                    None if is_redacted_secret(&key.value) => key.value.clear(),
+                    None => {}
+                }
+            }
+            key.configured = false;
+        }
+
+        let mut drop_headers: Vec<String> = Vec::new();
+        for (name, value) in self.extra_headers.iter_mut() {
+            let is_sentinel = is_redacted_secret(value);
+            let preserve =
+                is_sentinel || (is_sensitive_header_name(name) && value.trim().is_empty());
+            if !preserve {
+                continue;
+            }
+            match current
+                .extra_headers
+                .iter()
+                .find(|(current_name, _)| current_name.eq_ignore_ascii_case(name))
+            {
+                Some((_, current_value)) => *value = current_value.clone(),
+                // A sentinel with no stored counterpart (renamed/cleared
+                // header) must never reach disk. A blank new header may stay.
+                None if is_sentinel => drop_headers.push(name.clone()),
+                None => {}
+            }
+        }
+        for name in drop_headers {
+            self.extra_headers.remove(&name);
+        }
+    }
+
+    /// Drop request-only placeholders for a provider that is not present in
+    /// the stored config (fresh provider): there is no secret to preserve, so
+    /// a sentinel must not be saved or forwarded.
+    fn clear_request_only_flags(&mut self) {
+        self.clear_api_key = false;
+        self.api_key_configured = false;
+        if self.api_key.as_deref().is_some_and(is_redacted_secret) {
+            self.api_key = None;
+        }
+        for key in &mut self.keys {
+            key.configured = false;
+            if is_redacted_secret(&key.value) {
+                key.value.clear();
+            }
+        }
+        self.extra_headers
+            .retain(|_, value| !is_redacted_secret(value));
+    }
+
+    /// Resolve an incoming provider's credentials against the stored provider
+    /// (`None` = brand-new provider). Used by the full-config write path and
+    /// by admin draft endpoints (connection test / model probe) that accept an
+    /// unsaved, possibly redacted provider.
+    pub fn resolve_incoming_secrets(&mut self, current: Option<&ProviderConfig>) {
+        match current {
+            Some(current) => self.merge_secrets_from(current),
+            None => self.clear_request_only_flags(),
+        }
     }
 
     /// Whether gateway-derived prompt cache keys may be sent to this provider.
@@ -325,6 +487,8 @@ impl Default for ProviderConfig {
             endpoints: Vec::new(),
             keys: Vec::new(),
             balance_adapter: None,
+            api_key_configured: false,
+            clear_api_key: false,
         }
     }
 }
@@ -575,13 +739,40 @@ impl Default for GatewayConfig {
 }
 
 impl GatewayConfig {
+    /// Redacted, browser-safe view of this config: web-auth password material
+    /// and every provider credential are replaced with the redaction sentinel,
+    /// plus additive `*Configured` booleans. Read paths (`GET /api/config`,
+    /// config info, preset apply responses) must use this; write paths merge
+    /// the sentinel back via [`GatewayConfig::merge_redacted_secrets`].
     pub fn sanitize_for_web(&self) -> Self {
         let mut cloned = self.clone();
         if let Some(web_auth) = cloned.web_auth.as_mut() {
             web_auth.password_hash = None;
             web_auth.password_salt = None;
         }
+        for provider in &mut cloned.providers {
+            provider.redact_secrets_for_web();
+        }
         cloned
+    }
+
+    /// Normalize an incoming (possibly redacted) write against the stored
+    /// config. Call once on every full-config write path — provider CRUD,
+    /// preset apply, settings saves, auth updates — before validation/save.
+    ///
+    /// Providers are matched by id. Credentials omitted, blank, or equal to
+    /// [`REDACTED_SECRET`] inherit the stored value; genuine values replace
+    /// them. Providers and named keys absent from `incoming` stay deleted (no
+    /// resurrection), and a brand-new provider never persists a sentinel.
+    pub fn merge_redacted_secrets(&mut self, current: &GatewayConfig) {
+        for provider in &mut self.providers {
+            provider.resolve_incoming_secrets(
+                current
+                    .providers
+                    .iter()
+                    .find(|existing| existing.id == provider.id),
+            );
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1894,12 +2085,14 @@ mod tests {
                     label: Some("主力".to_string()),
                     value: "key-a".to_string(),
                     active: Some(false),
+                    ..Default::default()
                 },
                 ProviderKeyConfig {
                     id: "backup".to_string(),
                     label: None,
                     value: "key-b".to_string(),
                     active: Some(true),
+                    ..Default::default()
                 },
             ],
             ..ProviderConfig::default()
@@ -2173,5 +2366,214 @@ mod tests {
         assert_eq!(view.use_absolute_url, None);
         // The primary surface keeps its own mode untouched.
         assert_eq!(provider.use_absolute_url, Some(true));
+    }
+
+    fn secret_provider() -> ProviderConfig {
+        ProviderConfig {
+            id: "secret-provider".to_string(),
+            label: "Secret Provider".to_string(),
+            base_url: "https://api.example.com/v1".to_string(),
+            provider_type: Some("openai".to_string()),
+            default_model: Some("gpt-test".to_string()),
+            api_key: Some("sk-live-legacy".to_string()),
+            keys: vec![
+                ProviderKeyConfig {
+                    id: "main".to_string(),
+                    label: None,
+                    value: "sk-live-named".to_string(),
+                    active: Some(true),
+                    ..Default::default()
+                },
+                ProviderKeyConfig {
+                    id: "backup".to_string(),
+                    label: None,
+                    value: "sk-live-backup".to_string(),
+                    active: None,
+                    ..Default::default()
+                },
+            ],
+            extra_headers: [
+                ("Authorization".to_string(), "Bearer hdr-secret".to_string()),
+                ("X-Trace".to_string(), "trace-visible".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn config_with_secret_provider() -> GatewayConfig {
+        GatewayConfig {
+            providers: vec![secret_provider()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn web_config_redacts_every_provider_secret() {
+        let current = config_with_secret_provider();
+        let web = current.sanitize_for_web();
+        let json = serde_json::to_string(&web).expect("serialize web config");
+
+        for secret in [
+            "sk-live-legacy",
+            "sk-live-named",
+            "sk-live-backup",
+            "hdr-secret",
+        ] {
+            assert!(
+                !json.contains(secret),
+                "cleartext secret {secret} leaked into {json}"
+            );
+        }
+        assert!(json.contains(REDACTED_SECRET));
+        // Request-only flags never serialize.
+        assert!(!json.contains("clearApiKey"));
+
+        let provider = &web.providers[0];
+        assert!(provider.api_key_configured);
+        assert_eq!(provider.api_key.as_deref(), Some(REDACTED_SECRET));
+        assert!(
+            provider
+                .keys
+                .iter()
+                .all(|key| key.configured && key.value == REDACTED_SECRET),
+            "every stored named key should be marked configured and redacted"
+        );
+        // Non-sensitive headers are display values, not credentials.
+        assert_eq!(
+            provider.extra_headers.get("X-Trace").map(String::as_str),
+            Some("trace-visible")
+        );
+        // Redaction is a read-side projection; the live config keeps its keys.
+        assert_eq!(
+            current.providers[0].api_key.as_deref(),
+            Some("sk-live-legacy")
+        );
+        assert_eq!(current.providers[0].keys[0].value, "sk-live-named");
+    }
+
+    #[test]
+    fn merge_redacted_secrets_keeps_blank_and_sentinel_values() {
+        let current = config_with_secret_provider();
+        let mut incoming = current.sanitize_for_web();
+        {
+            let provider = &mut incoming.providers[0];
+            // Omitted legacy key + blank/sentinel named keys + sentinel header
+            // all mean "keep what is stored".
+            provider.api_key = None;
+            provider.keys[0].value.clear();
+            provider.keys[1].value = REDACTED_SECRET.to_string();
+            provider
+                .extra_headers
+                .insert("Authorization".to_string(), REDACTED_SECRET.to_string());
+            provider
+                .extra_headers
+                .insert("x-api-key".to_string(), REDACTED_SECRET.to_string());
+        }
+
+        incoming.merge_redacted_secrets(&current);
+        let merged = &incoming.providers[0];
+        assert_eq!(merged.api_key.as_deref(), Some("sk-live-legacy"));
+        assert_eq!(merged.keys[0].value, "sk-live-named");
+        assert_eq!(merged.keys[1].value, "sk-live-backup");
+        assert_eq!(
+            merged
+                .extra_headers
+                .get("Authorization")
+                .map(String::as_str),
+            Some("Bearer hdr-secret")
+        );
+        // No stored counterpart: a sentinel header is dropped, never persisted.
+        assert!(!merged.extra_headers.contains_key("x-api-key"));
+        // Read-side hints and request-only flags never survive the merge.
+        assert!(!merged.api_key_configured);
+        assert!(!merged.clear_api_key);
+        assert!(merged.keys.iter().all(|key| !key.configured));
+    }
+
+    #[test]
+    fn merge_redacted_secrets_replaces_and_clears_explicit_values() {
+        let current = config_with_secret_provider();
+
+        // A genuinely new value replaces the stored one.
+        let mut incoming = current.sanitize_for_web();
+        {
+            let provider = &mut incoming.providers[0];
+            provider.api_key = Some("sk-new-legacy".to_string());
+            provider.keys[0].value = "sk-new-named".to_string();
+            provider
+                .extra_headers
+                .insert("Authorization".to_string(), "Bearer new-header".to_string());
+        }
+        incoming.merge_redacted_secrets(&current);
+        let merged = &incoming.providers[0];
+        assert_eq!(merged.api_key.as_deref(), Some("sk-new-legacy"));
+        assert_eq!(merged.keys[0].value, "sk-new-named");
+        // Untouched keys still keep their stored values.
+        assert_eq!(merged.keys[1].value, "sk-live-backup");
+        assert_eq!(
+            merged
+                .extra_headers
+                .get("Authorization")
+                .map(String::as_str),
+            Some("Bearer new-header")
+        );
+
+        // Explicit clear deletes the legacy key; named keys are cleared by
+        // removing their row, not by a flag.
+        let mut incoming = current.sanitize_for_web();
+        incoming.providers[0].api_key = None;
+        incoming.providers[0].clear_api_key = true;
+        incoming.merge_redacted_secrets(&current);
+        assert_eq!(incoming.providers[0].api_key, None);
+        assert!(!incoming.providers[0].clear_api_key);
+    }
+
+    #[test]
+    fn merge_redacted_secrets_never_resurrects_deleted_secrets() {
+        let current = config_with_secret_provider();
+
+        // Deleting a named key row removes it; other rows keep their values.
+        let mut incoming = current.sanitize_for_web();
+        incoming.providers[0].keys.remove(1);
+        incoming.providers[0].keys[0].value.clear();
+        incoming.merge_redacted_secrets(&current);
+        assert_eq!(incoming.providers[0].keys.len(), 1);
+        assert_eq!(incoming.providers[0].keys[0].value, "sk-live-named");
+
+        // Deleting the provider itself leaves nothing behind.
+        let mut incoming = current.sanitize_for_web();
+        incoming.providers.clear();
+        incoming.merge_redacted_secrets(&current);
+        assert!(incoming.providers.is_empty());
+
+        // Renaming a key severs the stored-value link: the echoed sentinel is
+        // cleared (validation then rejects the empty key) and never persists.
+        let mut incoming = current.sanitize_for_web();
+        incoming.providers[0].keys[0].id = "renamed".to_string();
+        incoming.merge_redacted_secrets(&current);
+        assert_eq!(incoming.providers[0].keys[0].value, "");
+        assert!(
+            !serde_json::to_string(&incoming)
+                .expect("serialize merged config")
+                .contains(REDACTED_SECRET)
+        );
+
+        // A brand-new provider that (incorrectly) echoes sentinels must not
+        // persist them: there is no stored counterpart to resolve.
+        let mut fresh = GatewayConfig::default();
+        let mut provider = secret_provider();
+        provider.id = "brand-new".to_string();
+        provider.api_key = Some(REDACTED_SECRET.to_string());
+        provider.keys[0].value = REDACTED_SECRET.to_string();
+        provider
+            .extra_headers
+            .insert("X-Token".to_string(), REDACTED_SECRET.to_string());
+        fresh.providers.push(provider);
+        fresh.merge_redacted_secrets(&current);
+        assert_eq!(fresh.providers[0].api_key, None);
+        assert_eq!(fresh.providers[0].keys[0].value, "");
+        assert!(!fresh.providers[0].extra_headers.contains_key("X-Token"));
     }
 }

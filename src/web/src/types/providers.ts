@@ -1,4 +1,11 @@
 /**
+ * Sentinel the gateway substitutes for a stored credential in read responses.
+ * It is never a real secret; UI must treat it as "configured, value hidden"
+ * and must not send it as a replacement value.
+ */
+export const REDACTED_SECRET = '__CC_GW_REDACTED__'
+
+/**
  * One backend of an aggregated model. `target` is `"providerId:modelId"`
  * (or `"providerId:*"` = the member model reusing the aggregate model's own
  * id). Array order is the failover priority: index 0 is tried first.
@@ -44,12 +51,18 @@ export interface ProviderEndpointConfig {
  * One named API key of a provider. The effective key is the first entry with
  * `active: true` (else the first entry); when `keys` is empty the provider's
  * legacy `apiKey` applies.
+ *
+ * Read responses redact `value` to a sentinel and set `configured`; write
+ * requests may echo either back — blank/redacted values keep the stored key.
+ * Deleting a row is the explicit way to remove a key.
  */
 export interface ProviderKeyConfig {
   id: string
   label?: string
   value: string
   active?: boolean
+  /** Additive read-only hint: this key has a stored value upstream. */
+  configured?: boolean
 }
 
 /** Balance dashboard adapters; absent = balance not queryable. */
@@ -88,6 +101,13 @@ export interface ProviderConfig {
   /** Named keys; the active one overrides `apiKey` at request time. */
   keys?: ProviderKeyConfig[]
   balanceAdapter?: BalanceAdapterId
+  /**
+   * Additive read-only hint from `GET /api/config`: the stored provider has a
+   * non-empty `apiKey`. Read responses replace the real value with a sentinel.
+   */
+  apiKeyConfigured?: boolean
+  /** Write-only: delete the stored legacy `apiKey` (explicit clear action). */
+  clearApiKey?: boolean
 }
 
 /** One entry of the built-in preset catalog (`GET /api/provider-presets`). */

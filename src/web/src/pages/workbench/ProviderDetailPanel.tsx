@@ -138,6 +138,8 @@ export function ProviderDetailPanel({
     idInputRef: providerIdRef,
     onProviderIdChange: providerForm.handleProviderIdChange,
     onFieldChange: providerForm.handleFieldChange,
+    onClearApiKey: providerForm.handleClearApiKey,
+    onCancelClearApiKey: providerForm.handleCancelClearApiKey,
     onTypeChange: providerForm.handleTypeChange,
     onAuthModeChange: providerForm.handleAuthModeChange,
     onNonStreamViaStreamChange: providerForm.handleProviderNonStreamViaStreamChange,

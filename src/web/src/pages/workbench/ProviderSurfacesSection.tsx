@@ -82,6 +82,7 @@ export function ProviderSurfacesSection({
         <div className="divide-y divide-border border border-border">
           {form.keys.map((key, index) => {
             const error = errors.keys?.[key._key]
+            const storedKey = key.configured && key.storedId === key.id.trim()
             return (
               <div key={key._key} className="space-y-2 p-3" data-testid="provider-key-row">
                 <div className="grid gap-2 md:grid-cols-[auto_minmax(0,0.8fr)_minmax(0,0.8fr)_minmax(0,2fr)_auto_auto] md:items-center">
@@ -116,7 +117,11 @@ export function ProviderSurfacesSection({
                       type={revealedKeys.has(key._key) ? 'text' : 'password'}
                       value={key.value}
                       onChange={(event) => onKeyChange(index, { value: event.target.value })}
-                      placeholder={t('providers.keys.valuePlaceholder')}
+                      placeholder={
+                        storedKey
+                          ? t('providers.keys.valueConfiguredPlaceholder')
+                          : t('providers.keys.valuePlaceholder')
+                      }
                       aria-label={t('providers.keys.value')}
                       autoComplete="off"
                       className="h-8 font-mono text-xs"
@@ -153,6 +158,9 @@ export function ProviderSurfacesSection({
                   </span>
                 </div>
                 {error ? <p className="text-xs text-destructive">{error}</p> : null}
+                {storedKey && !key.value.trim() ? (
+                  <p className="text-xs text-muted-foreground">{t('providers.keys.configuredHint')}</p>
+                ) : null}
               </div>
             )
           })}

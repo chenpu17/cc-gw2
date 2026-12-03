@@ -93,3 +93,12 @@ fn effective_target(target: RouteTarget, request_protocol: ProviderProtocol) -> 
 ## 7. 非目标（v2 方向）
 
 key 自动轮换 / 按用量选 key、余额定时轮询与余额告警、端点级独立 RPM 限额、嵌套预设（预设引用预设）。
+
+## 8. 凭证脱敏与写时合并（issue #17）
+
+管理面把上游凭证视为 write-only：
+
+- `GatewayConfig::sanitize_for_web()` 在序列化前把基础 `apiKey`、所有命名密钥 `value`、敏感 `extraHeaders` 值替换为 `__CC_GW_REDACTED__`，并 additive 暴露 `apiKeyConfigured` / 每个 key 的 `configured`。哨兵与布尔只在读取投影中存在，永不落盘。
+- `replace_config()` 是所有全量配置写入的唯一漏斗；写前调用 `GatewayConfig::merge_redacted_secrets(current)`：省略 / 空串 / 哨兵保留已存值，真实新值覆盖，`clearApiKey: true` 显式删除基础 key，命名密钥按 `id` 匹配（删行即删 key）。新 Provider 或无存储对应项的哨兵不会写回。
+- 连通性测试与模型探测的草稿也走同一 `resolve_incoming_secrets`，因此浏览器只需回传脱敏草稿即可测试。
+- Web 表单：已配置的密钥输入框留空并显示「已配置，留空保留」；输入新值才覆盖；基础 key 提供显式「清除密钥」动作（保存后生效）。命名密钥行删除即删除。

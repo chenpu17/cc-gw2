@@ -21,6 +21,7 @@ import type {
   ProviderEndpointProtocol,
   ProviderModelConfig
 } from '@/types/providers'
+import { REDACTED_SECRET } from '@/types/providers'
 import { cn } from '@/lib/utils'
 import type { ProviderTestResult } from './shared'
 import type { TargetOption } from './TargetCombobox'
@@ -54,6 +55,10 @@ export interface FormKey {
   label: string
   value: string
   active: boolean
+  /** The stored provider already has a value under `storedId`; blank input keeps it. */
+  configured: boolean
+  /** Original stored id (absent on brand-new keys). Renaming drops the link. */
+  storedId?: string
 }
 
 export interface FormFailover {
@@ -67,6 +72,8 @@ export interface FormHeader {
   name: string
   value: string
   _key: string
+  /** Redacted stored value; blank input keeps it (auth-type headers). */
+  configured: boolean
 }
 
 /** Per-aggregate-model error messages keyed by the model's `_key`. */
@@ -88,6 +95,10 @@ export interface FormState {
   label: string
   baseUrl: string
   apiKey: string
+  /** Stored provider already has an API key; blank input keeps it. */
+  apiKeyConfigured: boolean
+  /** Explicit clear: remove the stored API key on save. */
+  clearApiKey: boolean
   type: ProviderConfig['type']
   defaultModel: string
   models: FormModel[]
@@ -130,6 +141,10 @@ export interface ProviderStepShared {
   idInputRef: RefObject<HTMLInputElement>
   onProviderIdChange: (value: string) => void
   onFieldChange: (field: keyof FormState) => (value: string) => void
+  /** Explicitly remove the stored API key (blank alone preserves it). */
+  onClearApiKey?: () => void
+  /** Undo a pending explicit clear. */
+  onCancelClearApiKey?: () => void
   onTypeChange: (value: ProviderConfig['type']) => void
   onAuthModeChange: (value: FormState['authMode']) => void
   onNonStreamViaStreamChange: (checked: boolean) => void
@@ -210,7 +225,8 @@ export function createEmptyHeader(): FormHeader {
   return {
     _key: createKey(),
     name: '',
-    value: ''
+    value: '',
+    configured: false
   }
 }
 
@@ -230,7 +246,8 @@ export function createEmptyKey(active = false): FormKey {
     id: '',
     label: '',
     value: '',
-    active
+    active,
+    configured: false
   }
 }
 
@@ -332,6 +349,8 @@ export function buildInitialState(provider?: ProviderConfig): FormState {
       label: '',
       baseUrl: '',
       apiKey: '',
+      apiKeyConfigured: false,
+      clearApiKey: false,
       type: 'custom',
       defaultModel: '',
       models: [],
@@ -349,11 +368,21 @@ export function buildInitialState(provider?: ProviderConfig): FormState {
     }
   }
 
+  // Read responses redact stored credentials. Keep a "configured" flag and
+  // clear the field so the form never shows/saves the sentinel; blank input
+  // means "keep the stored value". Older backends (no flag) fall back to
+  // presence of the raw value.
+  const apiKeyRedacted = provider.apiKey === REDACTED_SECRET
+  const apiKeyConfigured =
+    provider.apiKeyConfigured ?? Boolean(provider.apiKey && !apiKeyRedacted)
+
   return {
     id: provider.id,
     label: provider.label ?? provider.id,
     baseUrl: provider.baseUrl ?? '',
-    apiKey: provider.apiKey ?? '',
+    apiKey: apiKeyRedacted ? '' : provider.apiKey ?? '',
+    apiKeyConfigured,
+    clearApiKey: false,
     type: provider.type ?? 'custom',
     defaultModel: provider.defaultModel ?? '',
     models: (provider.models ?? []).map((model) => ({
@@ -380,7 +409,8 @@ export function buildInitialState(provider?: ProviderConfig): FormState {
       provider.rpmMaxWaitSeconds != null ? String(provider.rpmMaxWaitSeconds) : '',
     extraHeaders: Object.entries(provider.extraHeaders ?? {}).map(([name, value]) => ({
       name,
-      value,
+      value: value === REDACTED_SECRET ? '' : value,
+      configured: value === REDACTED_SECRET,
       _key: createKey()
     })),
     endpoints: (provider.endpoints ?? []).map((endpoint) => ({
@@ -390,13 +420,18 @@ export function buildInitialState(provider?: ProviderConfig): FormState {
       protocol: endpoint.protocol,
       baseUrl: endpoint.baseUrl
     })),
-    keys: (provider.keys ?? []).map((key) => ({
-      _key: createKey(),
-      id: key.id,
-      label: key.label ?? '',
-      value: key.value,
-      active: key.active === true
-    })),
+    keys: (provider.keys ?? []).map((key) => {
+      const redacted = key.value === REDACTED_SECRET
+      return {
+        _key: createKey(),
+        id: key.id,
+        label: key.label ?? '',
+        value: redacted ? '' : key.value,
+        active: key.active === true,
+        configured: key.configured === true || redacted,
+        storedId: key.id
+      }
+    }),
     balanceAdapter: provider.balanceAdapter ?? ''
   }
 }
@@ -421,6 +456,8 @@ export function BasicsStep({
   idInputRef,
   onProviderIdChange,
   onFieldChange,
+  onClearApiKey,
+  onCancelClearApiKey,
   onTypeChange,
   onAuthModeChange,
   onNonStreamViaStreamChange,
@@ -550,8 +587,15 @@ export function BasicsStep({
                 type={apiKeyRevealed ? 'text' : 'password'}
                 value={form.apiKey}
                 onChange={(event) => onFieldChange('apiKey')(event.target.value)}
-                placeholder={t('providers.drawer.fields.apiKeyPlaceholder')}
+                placeholder={
+                  form.clearApiKey
+                    ? t('providers.drawer.fields.apiKeyClearedPlaceholder')
+                    : form.apiKeyConfigured
+                      ? t('providers.drawer.fields.apiKeyConfiguredPlaceholder')
+                      : t('providers.drawer.fields.apiKeyPlaceholder')
+                }
                 autoComplete="off"
+                data-testid="provider-api-key-input"
               />
               <Button
                 type="button"
@@ -568,6 +612,38 @@ export function BasicsStep({
                 )}
               </Button>
             </div>
+            {form.clearApiKey ? (
+              <span className="flex items-center justify-between gap-2 text-xs text-warning">
+                {t('providers.drawer.fields.apiKeyWillClear')}
+                {onCancelClearApiKey ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-auto px-1 text-xs"
+                    onClick={onCancelClearApiKey}
+                  >
+                    {t('common.cancel')}
+                  </Button>
+                ) : null}
+              </span>
+            ) : form.apiKeyConfigured ? (
+              <span className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                {t('providers.drawer.fields.apiKeyConfiguredHint')}
+                {onClearApiKey ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-auto px-1 text-xs text-destructive"
+                    onClick={onClearApiKey}
+                    data-testid="provider-api-key-clear"
+                  >
+                    {t('providers.drawer.fields.apiKeyClear')}
+                  </Button>
+                ) : null}
+              </span>
+            ) : null}
           </Label>
           <div className="flex flex-col gap-2">
             <span className="text-xs text-muted-foreground">{t('providers.drawer.fields.authMode')}</span>
@@ -739,7 +815,11 @@ export function BasicsStep({
                         <Input
                           value={header.value}
                           onChange={(event) => onHeaderChange(index, { value: event.target.value })}
-                          placeholder={t('providers.drawer.fields.headerValuePlaceholder')}
+                          placeholder={
+                            header.configured
+                              ? t('providers.drawer.fields.headerValueConfiguredPlaceholder')
+                              : t('providers.drawer.fields.headerValuePlaceholder')
+                          }
                         />
                       </Label>
                     </div>

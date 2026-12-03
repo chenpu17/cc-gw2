@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { FailoverPolicyConfig, ProviderConfig } from '@/types/providers'
+import { REDACTED_SECRET } from '@/types/providers'
 import {
   buildInitialState,
   createEmptyEndpoint,
@@ -103,7 +104,27 @@ export function useProviderForm({ mode, provider, existingProviderIds, providers
   }, [provider])
 
   const handleFieldChange = (field: keyof FormState) => (value: string) => {
-    setForm((prev) => ({ ...prev, [field]: value }))
+    setForm((prev) => ({
+      ...prev,
+      [field]: value,
+      // Typing a replacement cancels a pending explicit clear.
+      ...(field === 'apiKey' ? { clearApiKey: false } : null)
+    }))
+  }
+
+  /** Explicit "remove the stored API key" action (blank alone preserves it). */
+  const handleClearApiKey = () => {
+    setForm((prev) => ({
+      ...prev,
+      apiKey: '',
+      clearApiKey: true,
+      apiKeyConfigured: false
+    }))
+  }
+
+  /** Undo a pending explicit clear (revert to "keep the stored key"). */
+  const handleCancelClearApiKey = () => {
+    setForm((prev) => ({ ...prev, clearApiKey: false, apiKeyConfigured: true }))
   }
 
   const handleProviderIdChange = (value: string) => {
@@ -599,7 +620,10 @@ export function useProviderForm({ mode, provider, existingProviderIds, providers
           continue
         }
         seenKeyIds.add(id)
-        if (!key.value.trim()) {
+        // A configured key may be left blank (blank = keep stored value);
+        // only brand-new keys — or keys whose id was renamed, which breaks the
+        // stored-value link — need a value now.
+        if (!key.value.trim() && !(key.configured && key.storedId === id)) {
           keyErrors[key._key] = t('providers.keys.errors.valueRequired')
         }
       }
@@ -636,7 +660,11 @@ export function useProviderForm({ mode, provider, existingProviderIds, providers
     for (const header of form.extraHeaders) {
       const name = header.name.trim()
       if (name.length > 0) {
-        extraHeaders[name] = header.value
+        // A configured (redacted) header left blank keeps its stored value:
+        // echo the sentinel so the server can resolve it even if the name was
+        // edited. The sentinel is never a real credential.
+        extraHeaders[name] =
+          header.configured && !header.value.trim() ? REDACTED_SECRET : header.value
       }
     }
     const hasExtraHeaders = Object.keys(extraHeaders).length > 0
@@ -651,12 +679,16 @@ export function useProviderForm({ mode, provider, existingProviderIds, providers
       // Aggregate providers forward through their member backends; they have
       // no base URL of their own and the field is omitted on the wire.
       baseUrl: isAggregate ? undefined : form.baseUrl.trim(),
-      apiKey: isAggregate ? undefined : form.apiKey.trim() || undefined,
+      // Blank = keep the stored key (write-only contract). A typed value
+      // replaces it; `clearApiKey` is the only way to delete it.
+      apiKey:
+        isAggregate || form.clearApiKey ? undefined : form.apiKey.trim() || undefined,
       type: form.type ?? 'custom',
       defaultModel: isAggregate ? undefined : form.defaultModel || undefined,
       models: trimmedModels.length > 0 ? trimmedModels : undefined,
       extraHeaders: isAggregate ? undefined : hasExtraHeaders ? extraHeaders : undefined,
-      authMode: isAggregate ? undefined : authMode
+      authMode: isAggregate ? undefined : authMode,
+      ...(form.clearApiKey && !isAggregate ? { clearApiKey: true } : null)
     }
     if (!isAggregate) {
       const endpoints = form.endpoints
@@ -674,7 +706,13 @@ export function useProviderForm({ mode, provider, existingProviderIds, providers
         .map((key) => ({
           id: key.id.trim(),
           label: key.label.trim() || undefined,
-          value: key.value,
+          // Blank on a stored key echoes the sentinel so the server keeps the
+          // stored value; a renamed id has no stored counterpart, so a blank
+          // new key stays blank (and fails validation as before).
+          value:
+            key.configured && key.storedId === key.id.trim() && !key.value.trim()
+              ? REDACTED_SECRET
+              : key.value,
           active: key.active ? true : undefined
         }))
         .filter((key) => key.id.length > 0)
@@ -728,6 +766,8 @@ export function useProviderForm({ mode, provider, existingProviderIds, providers
     validateErrors,
     serialize,
     handleFieldChange,
+    handleClearApiKey,
+    handleCancelClearApiKey,
     handleProviderIdChange,
     handleTypeChange,
     handleModelChange,

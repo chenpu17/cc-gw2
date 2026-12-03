@@ -247,6 +247,11 @@ export default {
       baseUrlPlaceholder: 'https://api.example.com/v1',
       apiKey: 'API Key（可选）',
       apiKeyPlaceholder: '可留空以从环境变量读取',
+      apiKeyConfiguredPlaceholder: '已配置，留空保留',
+      apiKeyConfiguredHint: '密钥已保存。留空则保持不变，输入新值才会覆盖。',
+      apiKeyClear: '清除密钥',
+      apiKeyWillClear: '保存后将清除已存储的密钥',
+      apiKeyClearedPlaceholder: '保存后清除密钥',
       authMode: '认证方式',
       authModeHint: '选择 API 认证方式，填写对应的密钥值。',
       authModeApiKey: 'X-API-Key',
@@ -289,6 +294,7 @@ export default {
       headerValue: '取值',
       headerNamePlaceholder: '如 X-App-Id',
       headerValuePlaceholder: '如 my-app',
+      headerValueConfiguredPlaceholder: '已配置，留空保留',
       removeHeader: '删除'
     },
     probe: {
@@ -358,6 +364,8 @@ export default {
     labelPlaceholder: '备注（可选）',
     value: '密钥值',
     valuePlaceholder: 'sk-...',
+    valueConfiguredPlaceholder: '已配置，留空保留',
+    configuredHint: '该密钥已保存；留空保持不变，输入新值才会覆盖。',
     reveal: '显示密钥',
     hide: '隐藏密钥',
     empty: '未配置命名密钥，使用上方基础 API Key。',

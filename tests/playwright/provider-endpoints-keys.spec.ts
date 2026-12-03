@@ -96,6 +96,74 @@ test('preset template create fills the detail panel and config', async ({ page, 
   ])
 })
 
+test('stored legacy key is write-only, kept on blank, and explicitly clearable', async ({ page, request }) => {
+  const baseUrl = harness.baseUrl()
+  const stubBase = `http://127.0.0.1:${harness.stubPort}`
+
+  await putProviders(request, baseUrl, [
+    {
+      id: 'stub',
+      label: 'Stub Provider',
+      type: 'openai',
+      baseUrl: stubBase,
+      apiKey: 'legacy-key',
+      defaultModel: 'stub-model',
+      models: [{ id: 'stub-model', label: 'Stub Model' }],
+    },
+  ])
+
+  // Read API never echoes the stored key, only the configured hint.
+  const initial = await getConfig(request, baseUrl)
+  const initialProvider = initial.providers.find((provider: any) => provider.id === 'stub')
+  expect(initialProvider.apiKeyConfigured).toBe(true)
+  expect(initialProvider.apiKey).not.toBe('legacy-key')
+  expect(JSON.stringify(initial)).not.toContain('legacy-key')
+
+  await page.goto(`${baseUrl}/ui/providers`)
+  await page.getByTestId('provider-rail-row').filter({ hasText: 'Stub Provider' }).click()
+  const panel = page.getByTestId('provider-detail-panel')
+  await expect(panel).toBeVisible()
+  await panel.getByTestId('provider-edit').click()
+
+  // Blank save keeps the stored key; the field shows an empty "configured" input.
+  const apiKeyInput = panel.getByTestId('provider-api-key-input')
+  await expect(apiKeyInput).toHaveValue('')
+  await expect(apiKeyInput).toHaveAttribute('placeholder', '已配置，留空保留')
+  // Saving requires a dirty draft; rename (not the key) to trigger it.
+  await panel.getByLabel('显示名称').fill('Stub Provider Renamed')
+  await panel.getByTestId('provider-save').click()
+  await expect(page.getByText('已更新提供商：Stub Provider Renamed')).toBeVisible()
+
+  // The preserved key still authenticates the upstream request.
+  const beforeKeep = (await stubRequests(request)).length
+  const proxied = await request.post(`${baseUrl}/openai/v1/chat/completions`, {
+    data: { model: 'stub-model', messages: [{ role: 'user', content: 'keep' }] },
+  })
+  expect(proxied.status()).toBe(200)
+  const keptHits = (await stubRequests(request)).slice(beforeKeep)
+  expect(keptHits.find((hit) => hit.model === 'stub-model')?.authorization).toBe('Bearer legacy-key')
+
+  // Explicit clear removes it on save.
+  await panel.getByTestId('provider-edit').click()
+  await panel.getByTestId('provider-api-key-clear').click()
+  await expect(apiKeyInput).toHaveAttribute('placeholder', '保存后清除密钥')
+  await panel.getByTestId('provider-save').click()
+  await expect(page.getByText('已更新提供商：Stub Provider Renamed')).toBeVisible()
+
+  const cleared = await getConfig(request, baseUrl)
+  const clearedProvider = cleared.providers.find((provider: any) => provider.id === 'stub')
+  expect(clearedProvider.apiKeyConfigured).not.toBe(true)
+  expect(clearedProvider.apiKey).toBeFalsy()
+
+  const beforeClear = (await stubRequests(request)).length
+  const unauthenticated = await request.post(`${baseUrl}/openai/v1/chat/completions`, {
+    data: { model: 'stub-model', messages: [{ role: 'user', content: 'clear' }] },
+  })
+  expect(unauthenticated.status()).toBe(200)
+  const clearedHits = (await stubRequests(request)).slice(beforeClear)
+  expect(clearedHits.find((hit) => hit.model === 'stub-model')?.authorization).toBeNull()
+})
+
 test('dual-endpoint provider routes native protocols and switches keys', async ({ page, request }) => {
   const baseUrl = harness.baseUrl()
   const stubBase = `http://127.0.0.1:${harness.stubPort}`
@@ -162,6 +230,11 @@ test('dual-endpoint provider routes native protocols and switches keys', async (
   // 面板默认只读档案，显式进入编辑
   await panel.getByTestId('provider-edit').click()
   await expect(panel.getByTestId('provider-key-row')).toHaveCount(2)
+  // Stored key values are write-only: the editor shows an empty, "configured"
+  // field instead of the redacted sentinel.
+  const keyValueA = panel.getByTestId('provider-key-row').nth(0).getByLabel('密钥值')
+  await expect(keyValueA).toHaveValue('')
+  await expect(keyValueA).toHaveAttribute('placeholder', '已配置，留空保留')
   const keyRowB = panel.getByTestId('provider-key-row').nth(1)
   await keyRowB.getByLabel('生效').check()
   await panel.getByTestId('provider-save').click()

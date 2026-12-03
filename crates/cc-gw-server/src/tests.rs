@@ -1187,12 +1187,14 @@ async fn provider_test_and_probe_apply_named_keys() {
                     label: None,
                     value: "sk-a".to_string(),
                     active: key_a_active,
+                    ..Default::default()
                 },
                 cc_gw_core::config::ProviderKeyConfig {
                     id: "b".to_string(),
                     label: None,
                     value: "sk-b".to_string(),
                     active: key_b_active,
+                    ..Default::default()
                 },
             ],
             ..cc_gw_core::config::ProviderConfig::default()
@@ -7874,12 +7876,14 @@ async fn multi_surface_provider_routes_native_protocol_and_active_key() {
                 label: Some("备用".to_string()),
                 value: "sk-a".to_string(),
                 active: Some(active_key_id == "a"),
+                ..Default::default()
             },
             ProviderKeyConfig {
                 id: "b".to_string(),
                 label: Some("主力".to_string()),
                 value: "sk-b".to_string(),
                 active: Some(active_key_id == "b"),
+                ..Default::default()
             },
         ],
         ..cc_gw_core::config::ProviderConfig::default()
@@ -12592,4 +12596,238 @@ async fn config_update_without_revision_still_overwrites() {
 
     gateway_handle.abort();
     let _ = stdfs::remove_dir_all(&paths.home_dir);
+}
+
+/// Provider secrets are write-only through the admin config API:
+/// `GET /api/config` redacts them (with `*Configured` hints), and PUT merges
+/// omitted/blank/redacted values against what is stored instead of treating
+/// them as deletions or real credentials.
+#[tokio::test]
+async fn config_redacts_provider_secrets_and_merges_write_only_updates() {
+    let mut config = GatewayConfig::default();
+    config.providers = vec![cc_gw_core::config::ProviderConfig {
+        id: "secret-provider".to_string(),
+        label: "Secret Provider".to_string(),
+        base_url: "http://127.0.0.1:9/v1".to_string(),
+        provider_type: Some("openai".to_string()),
+        default_model: Some("gpt-test".to_string()),
+        api_key: Some("sk-live-legacy".to_string()),
+        models: vec![cc_gw_core::config::ProviderModelConfig {
+            id: "gpt-test".to_string(),
+            label: None,
+            ..Default::default()
+        }],
+        keys: vec![
+            cc_gw_core::config::ProviderKeyConfig {
+                id: "main".to_string(),
+                label: None,
+                value: "sk-live-named".to_string(),
+                active: Some(true),
+                ..Default::default()
+            },
+            cc_gw_core::config::ProviderKeyConfig {
+                id: "backup".to_string(),
+                label: None,
+                value: "sk-live-backup".to_string(),
+                active: None,
+                ..Default::default()
+            },
+        ],
+        extra_headers: std::collections::HashMap::from([
+            ("Authorization".to_string(), "Bearer hdr-secret".to_string()),
+            ("X-Trace".to_string(), "trace-visible".to_string()),
+        ]),
+        ..Default::default()
+    }];
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "config-redaction").await;
+    let client = reqwest::Client::new();
+    let config_url = format!("http://{gateway_addr}/api/config");
+    let config_path = home_dir.join("config.json");
+    let disk_config = || -> Value {
+        serde_json::from_str(&stdfs::read_to_string(&config_path).expect("read persisted config"))
+            .expect("parse persisted config")
+    };
+
+    // GET never returns cleartext, advertises the hints, and is not cacheable.
+    let response = client
+        .get(&config_url)
+        .send()
+        .await
+        .expect("send config get");
+    assert_eq!(response.status(), StatusCode::OK);
+    let cache_control = response
+        .headers()
+        .get(reqwest::header::CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        cache_control.contains("no-store"),
+        "config GET must not be cacheable: {cache_control}"
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get(reqwest::header::PRAGMA)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-cache")
+    );
+    let body = response.text().await.expect("config body");
+    for secret in [
+        "sk-live-legacy",
+        "sk-live-named",
+        "sk-live-backup",
+        "hdr-secret",
+    ] {
+        assert!(!body.contains(secret), "GET leaked {secret}: {body}");
+    }
+    assert!(body.contains(cc_gw_core::config::REDACTED_SECRET));
+    assert!(!body.contains("clearApiKey"));
+    let mut web: Value = serde_json::from_str(&body).expect("parse config body");
+    assert_eq!(
+        web["providers"][0]["apiKeyConfigured"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        web["providers"][0]["keys"][0]["configured"].as_bool(),
+        Some(true)
+    );
+
+    // Echoing the redacted document back keeps every stored secret, including
+    // after the client cleared fields.
+    web["providers"][0]["apiKey"] = Value::Null;
+    web["providers"][0]["keys"][0]["value"] = json!("");
+    web["providers"][0]["keys"][1]["value"] = json!("");
+    let put = client
+        .put(&config_url)
+        .json(&web)
+        .send()
+        .await
+        .expect("send config put");
+    assert_eq!(put.status(), StatusCode::OK);
+    let disk = disk_config();
+    assert_eq!(
+        disk["providers"][0]["apiKey"].as_str(),
+        Some("sk-live-legacy")
+    );
+    assert_eq!(
+        disk["providers"][0]["keys"][0]["value"].as_str(),
+        Some("sk-live-named")
+    );
+    assert_eq!(
+        disk["providers"][0]["keys"][1]["value"].as_str(),
+        Some("sk-live-backup")
+    );
+    assert_eq!(
+        disk["providers"][0]["extraHeaders"]["Authorization"].as_str(),
+        Some("Bearer hdr-secret")
+    );
+    let disk_text = stdfs::read_to_string(&config_path).expect("read config text");
+    assert!(!disk_text.contains(cc_gw_core::config::REDACTED_SECRET));
+    assert!(!disk_text.contains("clearApiKey"));
+    assert!(!disk_text.contains("apiKeyConfigured"));
+
+    // A genuinely new value replaces; untouched/blank entries keep values;
+    // non-sensitive headers stay plain values.
+    web["providers"][0]["apiKey"] = json!("sk-browser-new");
+    web["providers"][0]["keys"][0]["value"] = json!("sk-named-new");
+    web["providers"][0]["keys"][1]["value"] = json!("");
+    web["providers"][0]["extraHeaders"]["X-Trace"] = json!("trace-updated");
+    let put = client
+        .put(&config_url)
+        .json(&web)
+        .send()
+        .await
+        .expect("send config put");
+    assert_eq!(put.status(), StatusCode::OK);
+    let disk = disk_config();
+    assert_eq!(
+        disk["providers"][0]["apiKey"].as_str(),
+        Some("sk-browser-new")
+    );
+    assert_eq!(
+        disk["providers"][0]["keys"][0]["value"].as_str(),
+        Some("sk-named-new")
+    );
+    assert_eq!(
+        disk["providers"][0]["keys"][1]["value"].as_str(),
+        Some("sk-live-backup")
+    );
+    assert_eq!(
+        disk["providers"][0]["extraHeaders"]["X-Trace"].as_str(),
+        Some("trace-updated")
+    );
+
+    // Explicit clear deletes the legacy key; deleting a named key row removes
+    // it; a blank remaining row keeps its stored value.
+    web["providers"][0]["apiKey"] = Value::Null;
+    web["providers"][0]["clearApiKey"] = json!(true);
+    web["providers"][0]["keys"][0]["value"] = json!("");
+    web["providers"][0]["keys"]
+        .as_array_mut()
+        .expect("keys array")
+        .pop();
+    let put = client
+        .put(&config_url)
+        .json(&web)
+        .send()
+        .await
+        .expect("send config put");
+    assert_eq!(put.status(), StatusCode::OK);
+    let disk = disk_config();
+    assert!(disk["providers"][0]["apiKey"].is_null());
+    assert_eq!(
+        disk["providers"][0]["keys"]
+            .as_array()
+            .expect("keys array")
+            .len(),
+        1
+    );
+    assert_eq!(disk["providers"][0]["keys"][0]["id"].as_str(), Some("main"));
+    assert_eq!(
+        disk["providers"][0]["keys"][0]["value"].as_str(),
+        Some("sk-named-new")
+    );
+    assert!(!disk.to_string().contains("sk-live-backup"));
+
+    // A fresh GET reflects the clear without exposing anything.
+    let mut web: Value = client
+        .get(&config_url)
+        .send()
+        .await
+        .expect("send config get")
+        .json()
+        .await
+        .expect("decode config get");
+    assert_ne!(
+        web["providers"][0]["apiKeyConfigured"].as_bool(),
+        Some(true)
+    );
+    assert!(web["providers"][0]["apiKey"].is_null());
+    assert_eq!(
+        web["providers"][0]["keys"][0]["configured"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        web["providers"][0]["keys"][0]["value"].as_str(),
+        Some(cc_gw_core::config::REDACTED_SECRET)
+    );
+
+    // Deleting the provider does not resurrect any of its credentials.
+    web["providers"] = json!([]);
+    let put = client
+        .put(&config_url)
+        .json(&web)
+        .send()
+        .await
+        .expect("send config put");
+    assert_eq!(put.status(), StatusCode::OK);
+    let disk_text = stdfs::read_to_string(&config_path).expect("read config text");
+    assert!(!disk_text.contains("sk-live-"));
+    assert!(!disk_text.contains("sk-named-new"));
+    assert!(!disk_text.contains("hdr-secret"));
+
+    gateway_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
 }

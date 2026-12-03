@@ -86,12 +86,13 @@ export function ProviderProfileView({ provider }: { provider: ProviderConfig }) 
     return provider.keys.find((key) => key.active) ?? provider.keys[0]
   }, [provider.keys])
 
+  const hasStoredApiKey = provider.apiKeyConfigured ?? Boolean(provider.apiKey)
   const keyState = activeKey
     ? t('providers.profile.namedKeys', {
         count: provider.keys?.length ?? 0,
         id: activeKey.label || activeKey.id
       })
-    : provider.apiKey
+    : hasStoredApiKey
       ? t('providers.profile.singleKey')
       : t('providers.profile.noKey')
 
@@ -162,7 +163,7 @@ export function ProviderProfileView({ provider }: { provider: ProviderConfig }) 
               <span className="flex flex-wrap items-center gap-2">
                 <span>{describeAuthMode(provider.type, provider.authMode ?? 'apiKey', t)}</span>
                 <span className="text-muted-foreground">·</span>
-                <span className={cn(activeKey || provider.apiKey ? 'text-foreground' : 'text-warning')}>
+                <span className={cn(activeKey || hasStoredApiKey ? 'text-foreground' : 'text-warning')}>
                   {keyState}
                 </span>
               </span>

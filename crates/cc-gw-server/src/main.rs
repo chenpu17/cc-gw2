@@ -903,7 +903,12 @@ where
         }
     }
 
-    let next = mutate(&current).map_err(ConfigWriteError::Other)?;
+    let mut next = mutate(&current).map_err(ConfigWriteError::Other)?;
+    // Every write path funnels through here: a browser round-trip can contain
+    // redacted secrets (GET /api/config returns sentinels), so merge omitted/
+    // blank/sentinel values with the stored config before validating/saving.
+    // Mutations derived from `current` are unaffected.
+    next.merge_redacted_secrets(&current);
     next.validate_for_save().map_err(ConfigWriteError::Other)?;
     save_config(&state.paths, &next).map_err(ConfigWriteError::Other)?;
 

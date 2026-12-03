@@ -859,6 +859,11 @@ pub(super) async fn api_config(State(state): State<AppState>) -> Response {
     if let Ok(etag) = HeaderValue::from_str(&format!("\"{revision}\"")) {
         response.headers_mut().insert(header::ETAG, etag);
     }
+    // Redacted view: provider credentials are sentinels + `*Configured`
+    // booleans. Never let a browser/proxy cache this response.
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     response
 }
 
@@ -1039,13 +1044,18 @@ pub(super) async fn api_backends_health(
     Json(BackendsHealthResponse { backends })
 }
 
-pub(super) async fn api_config_info(State(state): State<AppState>) -> Json<ConfigInfoResponse> {
+pub(super) async fn api_config_info(State(state): State<AppState>) -> Response {
     let (config, revision) = config_snapshot_with_revision(&state);
-    Json(ConfigInfoResponse {
+    let mut response = Json(ConfigInfoResponse {
         config: ConfigWebResponse::new(config, revision),
         path: state.paths.config_path.display().to_string(),
         revision,
     })
+    .into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    response
 }
 
 pub(super) async fn api_providers(State(state): State<AppState>) -> Response {
@@ -1068,7 +1078,14 @@ pub(super) async fn api_provider_test(
     let body = body.map(|Json(payload)| payload);
     // An inline draft (create-mode console form) wins over the saved lookup.
     let provider = match body.as_ref().and_then(|payload| payload.provider.clone()) {
-        Some(draft) => draft,
+        Some(mut draft) => {
+            // Drafts round-trip through the redacted GET response, so blank/
+            // sentinel credentials must be resolved against the stored provider.
+            let config = config_snapshot(&state);
+            let stored = config.providers.iter().find(|item| item.id == draft.id);
+            draft.resolve_incoming_secrets(stored);
+            draft
+        }
         None => {
             let config = config_snapshot(&state);
             let Some(provider) = config.providers.iter().find(|item| item.id == id).cloned() else {
@@ -1349,7 +1366,14 @@ pub(super) async fn api_provider_models_probe(
     let body = body.map(|Json(payload)| payload);
     // An inline draft (create-mode console form) wins over the saved lookup.
     let provider = match body.and_then(|payload| payload.provider) {
-        Some(draft) => draft,
+        Some(mut draft) => {
+            // Drafts round-trip through the redacted GET response, so blank/
+            // sentinel credentials must be resolved against the stored provider.
+            let config = config_snapshot(&state);
+            let stored = config.providers.iter().find(|item| item.id == draft.id);
+            draft.resolve_incoming_secrets(stored);
+            draft
+        }
         None => {
             let config = config_snapshot(&state);
             let Some(provider) = config.providers.iter().find(|item| item.id == id).cloned() else {

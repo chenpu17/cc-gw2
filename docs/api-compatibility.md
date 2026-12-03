@@ -37,9 +37,9 @@
 | 路径 | 方法 | 状态 | 说明 |
 | --- | --- | --- | --- |
 | `/api/status` | `GET` | 已兼容 | 返回端口、主机、runtime、PID、活跃请求数等；含 `activeByClientKind`（按 agent 客户端类型分组的在途请求数，map 形式，无在途时为 `{}`；与其他活跃指标一样遵循 `?endpoint=` 筛选） |
-| `/api/config` | `GET` | 已兼容 | 读取主配置。Provider 对象新增 additive 可选字段（v0.15，旧配置缺失即等价旧行为）：`endpoints: ProviderEndpointConfig[]`（多协议端点，`id/label?/protocol/baseUrl`）、`keys: ProviderKeyConfig[]`（命名密钥，`id/label?/value/active?`）、`balanceAdapter?: string`；未设置时序列化为空数组 / `null`。响应新增 additive 顶层 `revision`（进程内单调版本号）并附带 `ETag: "<revision>"` |
-| `/api/config` | `PUT` | 已兼容 | 更新主配置；上述新字段随 Provider 整体校验（端点 id 非空且 provider 内唯一、protocol 枚举合法、base_url 非空 http(s)、key id 唯一），不要求恰好一个 active key。可选乐观并发控制：`If-Match: "<revision>"`（也接受 `W/"<revision>"`、`*`）或 body `expectedRevision`；版本过期返回 `409` + `{ error, revision }` 且不落盘，未携带版本的旧客户端保持无条件覆盖。成功返回 `{ success, revision }` 并附带新 `ETag` |
-| `/api/config/info` | `GET` | 已兼容 | 返回配置、配置文件路径与 `revision`（`config` 内同样带 `revision`） |
+| `/api/config` | `GET` | 已兼容 | 读取主配置。Provider 对象新增 additive 可选字段（v0.15，旧配置缺失即等价旧行为）：`endpoints: ProviderEndpointConfig[]`（多协议端点，`id/label?/protocol/baseUrl`）、`keys: ProviderKeyConfig[]`（命名密钥，`id/label?/value/active?`）、`balanceAdapter?: string`；未设置时序列化为空数组 / `null`。响应新增 additive 顶层 `revision`（进程内单调版本号）并附带 `ETag: "<revision>"`。**上游凭证只读脱敏**：`apiKey`、命名密钥 `value`、敏感 `extraHeaders` 的值统一替换为 `__CC_GW_REDACTED__`；同时 additive 返回 `apiKeyConfigured: boolean` 与每个命名密钥的 `configured: boolean`，供 UI 显示「已配置」而不暴露明文。响应带 `Cache-Control: no-store` / `Pragma: no-cache` |
+| `/api/config` | `PUT` | 已兼容 | 更新主配置；上述新字段随 Provider 整体校验（端点 id 非空且 provider 内唯一、protocol 枚举合法、base_url 非空 http(s)、key id 唯一），不要求恰好一个 active key。可选乐观并发控制：`If-Match: "<revision>"`（也接受 `W/"<revision>"`、`*`）或 body `expectedRevision`；版本过期返回 `409` + `{ error, revision }` 且不落盘，未携带版本的旧客户端保持无条件覆盖。成功返回 `{ success, revision }` 并附带新 `ETag`。**凭证写时合并**：`apiKey` / 命名密钥 `value` 省略、空串或 `__CC_GW_REDACTED__` 视为「保留已存值」；非空新值覆盖；`clearApiKey: true` 显式删除基础 `apiKey`；删除命名密钥行即删除该密钥。被删除的 Provider/密钥不会被旧值复活，哨兵永不落盘。预置应用、自定义端点、Web Auth 等所有全量配置写入路径共用同一合并逻辑 |
+| `/api/config/info` | `GET` | 已兼容 | 返回配置、配置文件路径与 `revision`（`config` 内同样带 `revision`）；配置同样脱敏，响应带 `Cache-Control: no-store` / `Pragma: no-cache` |
 | `/api/providers` | `GET` | 已兼容 | 列出 Provider |
 | `/api/providers/{id}/test` | `POST` | 已兼容 | 测试 Provider 连通性 |
 | `/api/providers/{id}/models/probe` | `POST` | 已兼容 | 探测上游模型列表；多协议端点的 Provider 依次探测主端点与各端点后合并去重，单面失败容忍 |
@@ -80,6 +80,14 @@
 `/api/stats/model` 的每行（以及 Dashboard `modelStats` 中的同一个数组）additive 新增四个窗口观测计数字段：`okRequests`（2xx）、`rateLimitedRequests`（429）、`failedRequests`（除 429 外的 4xx/5xx，或无状态码但有 error）、`pendingRequests`（无状态码且无 error，视为仍在进行/未回写，由 `requests` 减去前三者推导）。这四个字段基于查询窗口内 `request_logs` 的 `status_code` / `error` 统计，属于真实流量的观测结果而非主动健康探测；429 单独计数，且不与失败重复计数。
 
 `/api/stats/overview` 三段（`totals` / `today` / `yesterday`，Dashboard `overview` 复用）additive 新增同口径的四个观测计数字段，以及两个派生比例：`successRate`（`okRequests / (okRequests + rateLimitedRequests + failedRequests)`，pending 不计入分母；无任何可判定终态请求时为 `null`）和 `cacheReadRatio`（`cacheReadTokens / inputTokens`，`inputTokens` 已是包含 cache read/write 的规范总输入，不再叠加 `cacheReadTokens`；总输入为 0 或缺失 usage 时为 `null`，异常 read > input 不做 clamp）。
+
+Provider 凭证的脱敏与合并契约：
+
+- 读取类响应（`GET /api/config`、`GET /api/config/info`、预置/端点的回显）绝不返回上游明文凭证。基础 `apiKey`、命名密钥 `value`、以及名称含 `authorization` / `token` / `secret` / `api-key` / `apikey` / `password` / `credential` 的 `extraHeaders` 值替换为哨兵 `__CC_GW_REDACTED__`。
+- 读取响应额外返回 `apiKeyConfigured`（Provider 级）与 `configured`（每个命名密钥），`true` 表示上游确有存储值；这两个字段只在读取投影中存在，不落盘。
+- 写入时按 Provider `id` 匹配已存配置：省略、空串、纯空白或哨兵都表示保留；非空实值覆盖。`clearApiKey: true` 是删除基础 `apiKey` 的唯一显式方式，且不会被回显。命名密钥按 `id` 匹配，删除行即删除密钥。
+- 新 Provider（存储中不存在同 `id`）不会获得旧值；从列表移除的 Provider 或密钥也不会复活。带哨兵但没有存储对应项的敏感头会被丢弃，不会写回磁盘。
+- 连通性测试与模型探测接受脱敏草稿，并在服务端用已存配置补全凭证后访问上游；浏览器不需要、也拿不到真实密钥。
 
 日志接口补充说明：
 

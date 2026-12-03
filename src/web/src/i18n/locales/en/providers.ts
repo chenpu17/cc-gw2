@@ -249,6 +249,11 @@ export default {
       baseUrlPlaceholder: 'https://api.example.com/v1',
       apiKey: 'API Key (optional)',
       apiKeyPlaceholder: 'Leave blank to read from environment',
+      apiKeyConfiguredPlaceholder: 'Configured — leave blank to keep',
+      apiKeyConfiguredHint: 'A key is stored. Leave blank to keep it, or type a new value to replace it.',
+      apiKeyClear: 'Clear key',
+      apiKeyWillClear: 'Saving will remove the stored key',
+      apiKeyClearedPlaceholder: 'The stored key will be removed on save',
       authMode: 'Authentication mode',
       authModeHint: 'Select the API authentication method and fill in the corresponding key.',
       authModeApiKey: 'X-API-Key',
@@ -291,6 +296,7 @@ export default {
       headerValue: 'Value',
       headerNamePlaceholder: 'e.g. X-App-Id',
       headerValuePlaceholder: 'e.g. my-app',
+      headerValueConfiguredPlaceholder: 'Configured — leave blank to keep',
       removeHeader: 'Remove header'
     },
     probe: {
@@ -364,6 +370,8 @@ export default {
     labelPlaceholder: 'Note (optional)',
     value: 'Key value',
     valuePlaceholder: 'sk-...',
+    valueConfiguredPlaceholder: 'Configured — leave blank to keep',
+    configuredHint: 'This key is stored. Leave blank to keep it, or type a new value to replace it.',
     reveal: 'Show key',
     hide: 'Hide key',
     empty: 'No named keys — the basic API key above is used.',

@@ -9,7 +9,9 @@ import { DetailRow } from './ModelDetailRow'
 function keySummary(provider: ProviderConfig, t: ReturnType<typeof useTranslation>['t']) {
   const namedKeys = provider.keys?.length ?? 0
   if (namedKeys > 0) return t('models.detail.connection.keyCount', { count: namedKeys })
-  if (provider.apiKey) return t('models.detail.connection.legacyKey')
+  if (provider.apiKeyConfigured ?? Boolean(provider.apiKey)) {
+    return t('models.detail.connection.legacyKey')
+  }
   return t('models.detail.connection.noKey')
 }
 
