@@ -4147,6 +4147,80 @@ async fn anthropic_count_tokens_does_not_count_reasoning_envelopes_as_text() {
 }
 
 #[tokio::test]
+async fn custom_count_tokens_does_not_count_reasoning_envelopes_as_text() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let mut config = GatewayConfig::default();
+    config.custom_endpoints = vec![cc_gw_core::config::CustomEndpointConfig {
+        id: "team".to_string(),
+        label: "Team".to_string(),
+        paths: vec![cc_gw_core::config::EndpointPathConfig {
+            path: "/team".to_string(),
+            protocol: "anthropic".to_string(),
+        }],
+        enabled: Some(true),
+        ..cc_gw_core::config::CustomEndpointConfig::default()
+    }];
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "custom-count-tokens-reasoning-envelope").await;
+    let client = reqwest::Client::new();
+
+    let envelope = |encrypted_len: usize| {
+        let payload = json!({
+            "v": 1,
+            "item": {
+                "type": "reasoning",
+                "encrypted_content": "A".repeat(encrypted_len),
+                "summary": []
+            }
+        });
+        format!(
+            "ccgw-r1.{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap())
+        )
+    };
+    let messages: Vec<Value> = (0..30)
+        .map(|_| {
+            json!({
+                "role": "assistant",
+                "content": [{
+                    "type": "thinking",
+                    "thinking": "",
+                    "signature": envelope(7_000)
+                }]
+            })
+        })
+        .collect();
+
+    let response: Value = client
+        .post(format!(
+            "http://{gateway_addr}/team/v1/messages/count_tokens"
+        ))
+        .json(&json!({ "model": "claude-client", "messages": messages }))
+        .send()
+        .await
+        .expect("send custom reasoning-envelope count_tokens request")
+        .json()
+        .await
+        .expect("decode custom reasoning-envelope count_tokens response");
+    let tokens = response["input_tokens"]
+        .as_u64()
+        .expect("custom reasoning-envelope token estimate");
+
+    assert!(
+        tokens < 60_000,
+        "custom count_tokens must not charge opaque envelopes as text: {tokens}"
+    );
+    assert!(
+        tokens > 1_000,
+        "opaque reasoning still carries a bounded cost: {tokens}"
+    );
+
+    gateway_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
+#[tokio::test]
 async fn api_version_check_reports_update_state_from_registry() {
     let current_version = env!("CARGO_PKG_VERSION");
     let latest_version = "999.0.0";

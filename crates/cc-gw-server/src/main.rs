@@ -1133,21 +1133,18 @@ async fn dynamic_fallback(
                     Err(response) => return response,
                 };
             record_network_ingress(&state, &endpoint_id, body_len);
-            fn walk(value: &Value) -> usize {
-                match value {
-                    Value::Null => 0,
-                    Value::Bool(_) => 1,
-                    Value::Number(_) => 2,
-                    Value::String(text) => text.len() / 4 + 1,
-                    Value::Array(values) => values.iter().map(walk).sum(),
-                    Value::Object(map) => map.values().map(walk).sum(),
-                }
-            }
+            // Mirror the built-in Anthropic count_tokens endpoint: shared
+            // traversal that charges media and opaque reasoning envelopes by
+            // their real context cost rather than raw Base64/HMAC bytes.
+            let input_tokens = cc_gw_core::tokens::estimate_request_tokens(
+                &payload,
+                cc_gw_core::tokens::TokenEstimateOptions::count_tokens(),
+            );
             json_response_with_network(
                 &state,
                 &endpoint_id,
                 StatusCode::OK,
-                &json!({ "input_tokens": walk(&payload) }),
+                &json!({ "input_tokens": input_tokens }),
             )
         }
         (Method::POST, CustomRouteMatch::AnthropicMessages(endpoint_id))

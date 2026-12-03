@@ -307,6 +307,27 @@ mod tests {
         )
     }
 
+    /// Authenticated shape (`ccgw-r2.<payload>.<hmac>`). The estimator only
+    /// checks structure and MAC length; HMAC verification belongs to replay.
+    fn v2_envelope(encrypted_len: usize, summary: &str) -> String {
+        let payload = json!({
+            "v": 2,
+            "scope": "provider\u{1f}model",
+            "item": {
+                "type": "reasoning",
+                "id": "rs_test",
+                "encrypted_content": "A".repeat(encrypted_len),
+                "summary": [{ "type": "summary_text", "text": summary }]
+            }
+        });
+        format!(
+            "{}{}.{}",
+            REASONING_SIGNATURE_PREFIX_V2,
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap()),
+            URL_SAFE_NO_PAD.encode([0u8; 32])
+        )
+    }
+
     fn thinking_body(signature: String) -> Value {
         json!({
             "messages": [{
@@ -432,6 +453,109 @@ mod tests {
         assert!(
             estimate < 3_000,
             "opaque native reasoning item must not be charged as Base64 text: {estimate}"
+        );
+    }
+
+    #[test]
+    fn authenticated_v2_envelope_uses_the_bounded_estimate() {
+        let signature = v2_envelope(8_000, "short summary");
+        let body = thinking_body(signature.clone());
+        let raw_text = signature.len().div_ceil(3);
+
+        let count = estimate_request_tokens(&body, TokenEstimateOptions::count_tokens());
+        let routing = estimate_request_tokens(&body, TokenEstimateOptions::routing());
+
+        assert!(
+            count < raw_text * 2 / 3,
+            "authenticated envelope must not be charged as Base64 text: {count} vs {raw_text}"
+        );
+        assert!(
+            routing < (signature.len() / 4 + 1) * 2 / 3,
+            "routing estimate must also recognize authenticated envelopes"
+        );
+    }
+
+    #[test]
+    fn redacted_thinking_envelopes_use_the_bounded_estimate() {
+        let body = json!({
+            "messages": [{
+                "role": "assistant",
+                "content": [{
+                    "type": "redacted_thinking",
+                    "data": envelope(8_000, "")
+                }]
+            }]
+        });
+        let estimate = estimate_request_tokens(&body, TokenEstimateOptions::count_tokens());
+        assert!(
+            estimate < 3_000,
+            "redacted_thinking envelope must not be charged as Base64 text: {estimate}"
+        );
+        assert!(estimate > 100, "opaque reasoning still costs something");
+    }
+
+    #[test]
+    fn envelope_turns_scale_with_context_not_wire_bytes() {
+        // 1 / 10 / 30 turns with the same opaque payload size. Wire bytes grow
+        // linearly with the envelope, but the estimate must stay bounded by
+        // the visible text plus the per-item ciphertext allowance.
+        let estimate = |turns: usize| {
+            let messages: Vec<Value> = (0..turns)
+                .map(|_| {
+                    json!({
+                        "role": "assistant",
+                        "content": [{
+                            "type": "thinking",
+                            "thinking": "visible reasoning",
+                            "signature": envelope(7_000, "brief")
+                        }, {
+                            "type": "text",
+                            "text": "visible answer"
+                        }]
+                    })
+                })
+                .collect();
+            estimate_request_tokens(
+                &json!({ "messages": messages }),
+                TokenEstimateOptions::routing(),
+            )
+        };
+
+        let one = estimate(1);
+        let ten = estimate(10);
+        let thirty = estimate(30);
+
+        assert!(one > 0, "estimate must not collapse to zero");
+        assert!(
+            ten >= one && ten <= one * 12,
+            "10-turn growth must stay proportional: {one} -> {ten}"
+        );
+        assert!(
+            thirty < 60_000,
+            "30 opaque turns must not alone clear the default threshold: {thirty}"
+        );
+        assert!(
+            thirty <= one * 35,
+            "growth must follow turn count, not decoded wire bytes: {one} -> {thirty}"
+        );
+    }
+
+    #[test]
+    fn plain_long_text_estimate_is_not_affected_by_envelope_handling() {
+        let text = "x".repeat(40_000);
+        let body = json!({ "messages": [{ "role": "user", "content": text }] });
+
+        let routing = estimate_request_tokens(&body, TokenEstimateOptions::routing());
+        let count = estimate_request_tokens(&body, TokenEstimateOptions::count_tokens());
+
+        // 40,000 bytes at the documented divisors, plus small structure cost.
+        assert!(
+            (10_000..=10_100).contains(&routing),
+            "routing estimate changed for plain text: {routing}"
+        );
+        assert!(
+            (13_300..=13_400).contains(&count),
+            "count_tokens estimate changed for plain text: {count}"
         );
     }
 }
