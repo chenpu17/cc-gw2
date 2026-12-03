@@ -34,9 +34,9 @@
 | 路径 | 方法 | 状态 | 说明 |
 | --- | --- | --- | --- |
 | `/api/status` | `GET` | 已兼容 | 返回端口、主机、runtime、PID、活跃请求数等；含 `activeByClientKind`（按 agent 客户端类型分组的在途请求数，map 形式，无在途时为 `{}`；与其他活跃指标一样遵循 `?endpoint=` 筛选） |
-| `/api/config` | `GET` | 已兼容 | 读取主配置。Provider 对象新增 additive 可选字段（v0.15，旧配置缺失即等价旧行为）：`endpoints: ProviderEndpointConfig[]`（多协议端点，`id/label?/protocol/baseUrl`）、`keys: ProviderKeyConfig[]`（命名密钥，`id/label?/value/active?`）、`balanceAdapter?: string`；未设置时序列化为空数组 / `null` |
-| `/api/config` | `PUT` | 已兼容 | 更新主配置；上述新字段随 Provider 整体校验（端点 id 非空且 provider 内唯一、protocol 枚举合法、base_url 非空 http(s)、key id 唯一），不要求恰好一个 active key |
-| `/api/config/info` | `GET` | 已兼容 | 返回配置和配置文件路径 |
+| `/api/config` | `GET` | 已兼容 | 读取主配置。Provider 对象新增 additive 可选字段（v0.15，旧配置缺失即等价旧行为）：`endpoints: ProviderEndpointConfig[]`（多协议端点，`id/label?/protocol/baseUrl`）、`keys: ProviderKeyConfig[]`（命名密钥，`id/label?/value/active?`）、`balanceAdapter?: string`；未设置时序列化为空数组 / `null`。响应新增 additive 顶层 `revision`（进程内单调版本号）并附带 `ETag: "<revision>"` |
+| `/api/config` | `PUT` | 已兼容 | 更新主配置；上述新字段随 Provider 整体校验（端点 id 非空且 provider 内唯一、protocol 枚举合法、base_url 非空 http(s)、key id 唯一），不要求恰好一个 active key。可选乐观并发控制：`If-Match: "<revision>"`（也接受 `W/"<revision>"`、`*`）或 body `expectedRevision`；版本过期返回 `409` + `{ error, revision }` 且不落盘，未携带版本的旧客户端保持无条件覆盖。成功返回 `{ success, revision }` 并附带新 `ETag` |
+| `/api/config/info` | `GET` | 已兼容 | 返回配置、配置文件路径与 `revision`（`config` 内同样带 `revision`） |
 | `/api/providers` | `GET` | 已兼容 | 列出 Provider |
 | `/api/providers/{id}/test` | `POST` | 已兼容 | 测试 Provider 连通性 |
 | `/api/providers/{id}/models/probe` | `POST` | 已兼容 | 探测上游模型列表；多协议端点的 Provider 依次探测主端点与各端点后合并去重，单面失败容忍 |
