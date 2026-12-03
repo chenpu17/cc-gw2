@@ -5,7 +5,8 @@
 // OPENAI_API_KEY (and optionally OPENAI_BASE_URL / CC_GW_REAL_MODEL) to send a
 // tiny streaming tool turn plus one non-streaming replay turn through an
 // isolated gateway. `--self-test` runs the same flow against a local fake
-// Responses upstream, and `--dry-run` only prints the plan.
+// Responses upstream, `--dry-run` only prints the plan, and `--cache-probe` /
+// `--reasoning-probe` / `--claude-code` exercise the corresponding paths.
 //
 // Safety: never prints the upstream key or request payloads, writes only to a
 // temp CC_GW_HOME, caps request count and estimated spend, and aborts on the
@@ -33,6 +34,11 @@ const TOOL = {
 
 const CLAUDE_CODE_PROMPT =
   'Fix the bug in calc.py so that test_calc.py passes. Use the Read tool, then Edit, then run exactly `python3 test_calc.py` with the Bash tool. Reply DONE after the test prints PASS.'
+
+// Hard enough that the upstream actually spends reasoning tokens; a trivial
+// prompt can legitimately report 0 even with reasoning enabled.
+const REASONING_PROMPT =
+  'Solve carefully: find all ordered triples of positive integers (a,b,c) with a+b+c=30 and a^2+b^2+c^2=350. Explain the derivation and list the triples.'
 
 // Standard short-context USD per token, used only as a local spend guard.
 // Published fixtures; long-context/service-tier prices are not modeled here.
@@ -837,17 +843,85 @@ async function runCacheProbe({
   }
 }
 
+async function runReasoningProbe({ baseUrl, apiKey, model, timeoutMs, budgetUsd }) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-gw-reasoning-probe-'))
+  const port = await getFreePort()
+  const { child, tail } = startGateway({ home, port, baseUrl, apiKey, model })
+  const secrets = [apiKey]
+  let spent = 0
+  try {
+    await waitForHealth(port)
+    // budget_tokens 12000 maps to the `high` reasoning effort; max_tokens must
+    // stay above the thinking budget.
+    const response = await messagesRequest({
+      port,
+      timeoutMs,
+      secrets,
+      body: {
+        model,
+        max_tokens: 16_000,
+        stream: false,
+        thinking: { type: 'enabled', budget_tokens: 12_000 },
+        system: [{ type: 'text', text: SYSTEM_PROMPT }],
+        messages: [{ role: 'user', content: [{ type: 'text', text: REASONING_PROMPT }] }],
+      },
+    })
+    spent = assertBudget(model, response.usage, spent, budgetUsd)
+    const text = response.content
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text)
+      .join('')
+      .trim()
+    if (!text) {
+      fail('推理探针响应没有文本内容')
+    }
+    const logs = await fetchGatewayUsage(port)
+    if (!logs) {
+      fail('无法读取网关日志，不能确认 reasoning tokens')
+    }
+    const reasoningTokens = logs.reduce(
+      (max, item) => Math.max(max, Number(item.reasoning ?? 0)),
+      0
+    )
+    if (reasoningTokens <= 0) {
+      fail(`网关日志未记录非零 reasoning tokens: ${JSON.stringify(logs)}`)
+    }
+    return {
+      requests: logs,
+      reasoningTokens,
+      contentPreview: text.slice(0, 160),
+      estimatedCostUsd: spent,
+    }
+  } catch (error) {
+    if (tail.length) {
+      console.error('--- gateway log tail ---')
+      for (const line of tail.slice(-12)) {
+        console.error(redact(line, secrets))
+      }
+    }
+    throw error
+  } finally {
+    await stopGateway(child)
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+}
+
 async function main() {
   const selfTest = process.argv.includes('--self-test')
   const dryRun = process.argv.includes('--dry-run')
   const claudeCode = process.argv.includes('--claude-code')
   const cacheProbe = process.argv.includes('--cache-probe')
+  const reasoningProbe = process.argv.includes('--reasoning-probe')
   const json = process.argv.includes('--json')
   const timeoutMs = numberFromEnv('CC_GW_REAL_TIMEOUT_MS', DEFAULT_TIMEOUT_MS, { min: 5_000, max: 600_000 })
   const claudeTimeoutMs = numberFromEnv('CC_GW_REAL_CC_TIMEOUT_MS', 600_000, { min: 30_000, max: 1_800_000 })
   const limit = numberFromEnv('CC_GW_REAL_MAX_COST_USD', 0.05, { min: 0, max: 1 })
   const claudeBudget = numberFromEnv('CC_GW_REAL_CC_BUDGET_USD', 0.25, { min: 0.01, max: 2 })
   const cacheBudget = numberFromEnv('CC_GW_REAL_CACHE_BUDGET_USD', 0.2, { min: 0.01, max: 2 })
+  const reasoningBudget = numberFromEnv('CC_GW_REAL_REASONING_BUDGET_USD', 0.15, {
+    min: 0.01,
+    max: 2,
+  })
   const fillerRepeats = numberFromEnv('CC_GW_REAL_CACHE_FILLER_REPEATS', 500, {
     min: 50,
     max: 20_000,
@@ -858,7 +932,13 @@ async function main() {
   const model = process.env.CC_GW_REAL_MODEL?.trim() || 'gpt-6.2-sol'
   const baseUrl = process.env.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1'
   const apiKey = process.env.OPENAI_API_KEY?.trim() || ''
-  const requestCount = claudeCode ? 'claude-code' : cacheProbe ? 'cache-probe' : MAX_REQUESTS
+  const requestCount = claudeCode
+    ? 'claude-code'
+    : cacheProbe
+      ? 'cache-probe'
+      : reasoningProbe
+        ? 'reasoning-probe'
+        : MAX_REQUESTS
 
   if (selfTest) {
     const result = await runSelfTest({ timeoutMs })
@@ -882,10 +962,28 @@ async function main() {
     console.log(
       JSON.stringify(
         {
-          ...plan({ model, baseUrl, requests: requestCount, limit }),
-          mode: claudeCode ? 'claude-code' : cacheProbe ? 'cache-probe' : 'l1-smoke',
+          ...plan({
+            model,
+            baseUrl,
+            requests: requestCount,
+            limit: claudeCode
+              ? claudeBudget
+              : cacheProbe
+                ? cacheBudget
+                : reasoningProbe
+                  ? reasoningBudget
+                  : limit,
+          }),
+          mode: claudeCode
+            ? 'claude-code'
+            : cacheProbe
+              ? 'cache-probe'
+              : reasoningProbe
+                ? 'reasoning-probe'
+                : 'l1-smoke',
           claudeBudgetUsd: claudeCode ? claudeBudget : undefined,
           cacheBudgetUsd: cacheProbe ? cacheBudget : undefined,
+          reasoningBudgetUsd: reasoningProbe ? reasoningBudget : undefined,
           cacheFillerRepeats: cacheProbe ? fillerRepeats : undefined,
           promptCacheKeyEnabled: cacheProbe ? promptCacheKeyEnabled : undefined,
         },
@@ -914,6 +1012,26 @@ async function main() {
         : [
             `缓存探针通过：${model}（上游 ${upstream}）`,
             `缓存写入: ${result.cacheWriteObserved}，缓存命中: ${result.cacheReadObserved}，TTL 分项: ${result.ttlSplitObserved}`,
+            `请求日志: ${JSON.stringify(result.requests)}`,
+          ].join('\n')
+    )
+    return
+  }
+  if (reasoningProbe) {
+    const result = await runReasoningProbe({
+      baseUrl,
+      apiKey,
+      model,
+      timeoutMs,
+      budgetUsd: reasoningBudget,
+    })
+    const output = { status: 'pass', mode: 'reasoning-probe', model, upstream, ...result }
+    console.log(
+      json
+        ? JSON.stringify(output, null, 2)
+        : [
+            `推理探针通过：${model}（上游 ${upstream}）`,
+            `reasoning tokens: ${result.reasoningTokens}`,
             `请求日志: ${JSON.stringify(result.requests)}`,
           ].join('\n')
     )

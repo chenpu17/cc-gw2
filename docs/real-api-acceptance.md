@@ -70,6 +70,15 @@ pnpm smoke:real-api --claude-code --json
 
 在临时仓库中创建 `calc.py` 缺陷与测试，使用 `--bare` + 隔离 `CLAUDE_CONFIG_DIR` 启动 Claude Code，要求它 Read → Edit → Bash 修复并运行测试。输出包含轮次、客户端报告费用、网关日志 usage（含 cache write / reasoning 字段）。客户端只拿到网关 wildcard key，真实上游凭证不会进入 Claude Code 进程。
 
+### 2.3 推理 token 探针
+
+```bash
+CC_GW_REAL_API_OPT_IN=1 OPENAI_API_KEY='...' OPENAI_BASE_URL='...' \
+CC_GW_REAL_REASONING_BUDGET_USD=0.15 pnpm smoke:real-api --reasoning-probe --json
+```
+
+发送一次 `thinking.budget_tokens=12000`（映射为 `high` effort）的困难推理请求，断言网关日志出现非零 `reasoning` tokens，且响应文本非空。简单任务即使开启推理也可能返回 0，因此必须用真正需要推理的 prompt。默认预算 `CC_GW_REAL_REASONING_BUDGET_USD=0.15`。
+
 ## 3. L2：真实 Claude Code 会话
 
 1. 用隔离目录启动网关，避免污染日常数据：

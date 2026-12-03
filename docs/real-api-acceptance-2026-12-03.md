@@ -12,7 +12,7 @@
 - Provider：cc-gw2 OpenAI 原生透传中转（转发官方 GPT-6.2，请求接近原样；host 不入库）
 - effective reasoning effort：上游默认（响应显示 `medium`）
 - streaming：L1 首轮 stream，次轮 non-stream；Claude Code 全部 stream
-- 预算上限：L1 $0.05、缓存探针 $0.2、Claude Code $0.15
+- 预算上限：L1 $0.05、缓存探针 $0.2、Claude Code $0.15、推理探针 $0.15
 
 ## 执行层级
 
@@ -21,6 +21,7 @@
 - [x] L2 真实 Claude Code 多轮工具（程序化 `claude -p`，Read/Edit/Bash）
 - [x] L3 长上下文 32K
 - [x] L3 长上下文 128K
+- [x] 非零 reasoning tokens 路径
 - [ ] L3 长上下文 256K
 - [ ] `/compact`、Subagent、失败重试专项
 
@@ -122,15 +123,25 @@
 
 短前缀未达到缓存条件，因此本轮 cache 为 0；工具链路、stream、usage 与费用字段均正常。reasoning 为 0 是上游实际返回，未伪造。
 
+## 推理 token 探针结果
+
+单次困难推理请求（`thinking.budget_tokens=12000` → `high`）：
+
+| input | output | reasoning | 延迟 | 估算费用 |
+| ---: | ---: | ---: | ---: | ---: |
+| 70 | 825 | 435 | 13146 ms | $0.00839 |
+
+- 网关正确提取并记录非零 `reasoning_tokens`；thinking budget → effort 的映射与响应文本均正常。
+- 直接对同一中转发 `reasoning.effort=high` 也返回非零（445/813），两条路径一致。
+
 ## 未验证 / 风险
 
 - 未直连官方 `api.openai.com`；中转为 cc-gw2 OpenAI 透传，请求接近原样，但仍多一跳，官方端点复测仍需执行。
 - 128K 已通过探针，256K、`/compact`、Subagent、失败重试专项未执行。
-- reasoning tokens 本轮为 0；未构造长推理任务验证非零路径。
 - 费用为估算；未与官方账单/额度对账。
 - 第三方中转的 `developer` 支持需按 provider 确认，默认仍保持顶层 instructions。
 - `prompt_cache_key` 的网关实现已验证，但只在当前中转 + `gpt-6.2-sol` 上复测；其他上游是否接受仍由 provider 开关控制。
 
 ## 结论
 
-L1、L2（程序化 Claude Code）与 L3 的 32K/128K 长上下文缓存通过；缓存写/读与 TTL 分项在真实 usage 下被网关正确记录；Phase A 的缓存收益在中转 A/B 上可见；Phase B 已实现 opt-in、按作用域派生且跨重启稳定的 `prompt_cache_key`，并在真实中转上完成冷/热复验。256K、`/compact`、Subagent、失败重试与官方账单对账仍待执行，#8 保持开启。
+L1、L2（程序化 Claude Code）与 L3 的 32K/128K 长上下文缓存通过；缓存写/读与 TTL 分项在真实 usage 下被网关正确记录；Phase A 的缓存收益在中转 A/B 上可见；Phase B 已实现 opt-in、按作用域派生且跨重启稳定的 `prompt_cache_key`，并在真实中转上完成冷/热复验；非零 reasoning tokens 路径已验证。256K、`/compact`、Subagent、失败重试与官方账单对账仍待执行，#8 保持开启。
