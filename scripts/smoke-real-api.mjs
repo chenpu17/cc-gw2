@@ -6,7 +6,9 @@
 // tiny streaming tool turn plus one non-streaming replay turn through an
 // isolated gateway. `--self-test` runs the same flow against a local fake
 // Responses upstream, `--dry-run` only prints the plan, and `--cache-probe` /
-// `--reasoning-probe` / `--claude-code` exercise the corresponding paths.
+// `--reasoning-probe` / `--claude-code` / `--claude-code-subagent` /
+// `--claude-code-compact` / `--claude-code-retry` exercise the corresponding
+// paths.
 //
 // Safety: never prints the upstream key or request payloads, writes only to a
 // temp CC_GW_HOME, caps request count and estimated spend, and aborts on the
@@ -18,6 +20,7 @@ import path from 'node:path'
 import http from 'node:http'
 import net from 'node:net'
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import process from 'node:process'
 
 const SYSTEM_PROMPT =
@@ -39,6 +42,24 @@ const CLAUDE_CODE_PROMPT =
 // prompt can legitimately report 0 even with reasoning enabled.
 const REASONING_PROMPT =
   'Solve carefully: find all ordered triples of positive integers (a,b,c) with a+b+c=30 and a^2+b^2+c^2=350. Explain the derivation and list the triples.'
+
+const SUBAGENT_PROMPT =
+  'You must use the Agent tool exactly once to launch a foreground subagent (subagent_type: "general-purpose", run_in_background: false). Ask that subagent to compute 17*23 and return only the numeric answer. After the subagent returns, reply with exactly that number and no other text.'
+
+const RETRY_PROMPT =
+  'Run `python3 flaky.py` with the Bash tool. If it exits with a transient failure, run it again. After it prints FLAKY-OK, reply with exactly FLAKY-OK and no other text.'
+
+const COMPACT_AUTOCOMPACT_TOKENS = 100_000
+// Auto-compact only runs at a user-turn boundary, so a single large turn never
+// triggers it. The probe seeds a persisted session past the window, asks the
+// resumed session to /compact explicitly, then asks a normal question: the
+// last request must carry the compacted (small) context and keep the marker.
+const COMPACT_SEED_PROMPT =
+  'The code is ORANGE-42. Reply with exactly OK and do not use any tools. ' +
+  `Background text: ${'这是用于触发自动压缩的填充文本。'.repeat(10_000)}`
+const COMPACT_COMMAND = '/compact'
+const COMPACT_PROMPT =
+  'What code did I ask you to remember? Reply with it and nothing else.'
 
 // Standard short-context USD per token, used only as a local spend guard.
 // Published fixtures; long-context/service-tier prices are not modeled here.
@@ -625,45 +646,99 @@ async function fetchGatewayUsage(port) {
   }
 }
 
-async function runClaudeCode({ baseUrl, apiKey, model, timeoutMs, budgetUsd }) {
+// Runs one `claude -p` invocation and returns its parsed JSON result. The
+// caller owns gateway lifetime; secrets are redacted on every failure path.
+async function spawnClaude(args, { cwd, env, timeoutMs, secrets }) {
+  const outcome = await new Promise((resolve, reject) => {
+    const proc = spawn('claude', args, {
+      cwd,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let stdout = ''
+    let stderr = ''
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      proc.kill('SIGKILL')
+    }, timeoutMs)
+    proc.stdout.on('data', (chunk) => {
+      stdout += chunk
+      if (stdout.length > 2_000_000) stdout = stdout.slice(-2_000_000)
+    })
+    proc.stderr.on('data', (chunk) => {
+      stderr += chunk
+      if (stderr.length > 2_000_000) stderr = stderr.slice(-2_000_000)
+    })
+    proc.on('error', (error) => {
+      clearTimeout(timer)
+      reject(error)
+    })
+    proc.on('exit', (code) => {
+      clearTimeout(timer)
+      resolve({ code: timedOut ? null : code, stdout, stderr, timedOut })
+    })
+  })
+
+  if (outcome.timedOut) {
+    fail(`Claude Code 在 ${timeoutMs}ms 后超时`)
+  }
+  if (outcome.code !== 0) {
+    throw new Error(
+      `Claude Code 退出码 ${outcome.code}: ${redact(outcome.stderr || outcome.stdout, secrets).slice(-1_200)}`
+    )
+  }
+  let result
+  try {
+    result = JSON.parse(outcome.stdout.trim())
+  } catch {
+    fail(`Claude Code 输出不是 JSON: ${redact(outcome.stdout, secrets).slice(0, 800)}`)
+  }
+  if (result.is_error === true || result.subtype === 'error') {
+    fail(`Claude Code 返回错误: ${redact(JSON.stringify(result).slice(0, 1_200), secrets)}`)
+  }
+  return result
+}
+
+async function runClaudeCode({ baseUrl, apiKey, model, timeoutMs, budgetUsd, scenario = 'fix' }) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-gw-claude-e2e-'))
   const project = path.join(home, 'project')
   fs.mkdirSync(project, { recursive: true })
-  fs.writeFileSync(path.join(project, 'calc.py'), 'def add(a, b):\n    return a - b\n', 'utf8')
-  fs.writeFileSync(
-    path.join(project, 'test_calc.py'),
-    'from calc import add\n\nassert add(2, 3) == 5\nprint("PASS")\n',
-    'utf8'
-  )
+  if (scenario === 'fix') {
+    fs.writeFileSync(path.join(project, 'calc.py'), 'def add(a, b):\n    return a - b\n', 'utf8')
+    fs.writeFileSync(
+      path.join(project, 'test_calc.py'),
+      'from calc import add\n\nassert add(2, 3) == 5\nprint("PASS")\n',
+      'utf8'
+    )
+  } else if (scenario === 'compact') {
+    // The compact scenario carries its bulk in the prompt, not a file: Read
+    // tool output caps would keep the context below the 100K threshold.
+  } else if (scenario === 'retry') {
+    // First invocation exits non-zero (writing the flag first), the second
+    // succeeds: forces the model to see a failed tool result and retry it.
+    fs.writeFileSync(
+      path.join(project, 'flaky.py'),
+      [
+        'import pathlib',
+        'flag = pathlib.Path("flag.txt")',
+        'if not flag.exists():',
+        '    flag.write_text("seen")',
+        '    raise SystemExit("ERROR: transient failure")',
+        'print("FLAKY-OK")',
+        '',
+      ].join('\n'),
+      'utf8'
+    )
+  }
 
   const port = await getFreePort()
   const { child, tail } = startGateway({ home, port, baseUrl, apiKey, model })
   const secrets = [apiKey]
   try {
     await waitForHealth(port)
-    const args = [
-      '-p',
-      CLAUDE_CODE_PROMPT,
-      '--bare',
-      '--model',
-      model,
-      '--output-format',
-      'json',
-      '--permission-mode',
-      'acceptEdits',
-      '--allowedTools',
-      'Read,Edit,Bash(python3 *)',
-      '--permission-prompts',
-      'none',
-      '--no-session-persistence',
-      '--max-turns',
-      '12',
-      '--max-budget-usd',
-      String(budgetUsd),
-      '--strict-mcp-config',
-      '--mcp-config',
-      '{"mcpServers":{}}',
-    ]
+    const isFix = scenario === 'fix'
+    const isCompact = scenario === 'compact'
     const env = {
       ...process.env,
       HOME: home,
@@ -676,78 +751,154 @@ async function runClaudeCode({ baseUrl, apiKey, model, timeoutMs, budgetUsd }) {
       ANTHROPIC_MODEL: model,
     }
     delete env.CC_GW_HOME
+    // A developer-machine global window would override --autocompact; keep
+    // client-side compaction deterministic inside the isolated home.
+    delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW
 
-    const outcome = await new Promise((resolve, reject) => {
-      const proc = spawn('claude', args, {
-        cwd: project,
-        env,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      })
-      let stdout = ''
-      let stderr = ''
-      let timedOut = false
-      const timer = setTimeout(() => {
-        timedOut = true
-        proc.kill('SIGKILL')
-      }, timeoutMs)
-      proc.stdout.on('data', (chunk) => {
-        stdout += chunk
-        if (stdout.length > 2_000_000) stdout = stdout.slice(-2_000_000)
-      })
-      proc.stderr.on('data', (chunk) => {
-        stderr += chunk
-        if (stderr.length > 2_000_000) stderr = stderr.slice(-2_000_000)
-      })
-      proc.on('error', (error) => {
-        clearTimeout(timer)
-        reject(error)
-      })
-      proc.on('exit', (code) => {
-        clearTimeout(timer)
-        resolve({ code: timedOut ? null : code, stdout, stderr, timedOut })
-      })
-    })
+    const commonArgs = [
+      // --bare limits the built-in tool pool to Bash/Edit/Read, which removes
+      // Agent entirely; the subagent scenario needs the full built-in pool, so
+      // it runs under --safe-mode (customizations off, built-ins intact).
+      ...(scenario === 'subagent' ? ['--safe-mode'] : ['--bare']),
+      '--model',
+      model,
+      '--output-format',
+      'json',
+      '--permission-mode',
+      'acceptEdits',
+      '--permission-prompts',
+      'none',
+      '--max-budget-usd',
+      String(budgetUsd),
+      '--strict-mcp-config',
+      '--mcp-config',
+      '{"mcpServers":{}}',
+    ]
 
-    if (outcome.timedOut) {
-      fail(`Claude Code 在 ${timeoutMs}ms 后超时`)
-    }
-    if (outcome.code !== 0) {
-      throw new Error(
-        `Claude Code 退出码 ${outcome.code}: ${redact(outcome.stderr || outcome.stdout, secrets).slice(-1_200)}`
-      )
-    }
     let result
-    try {
-      result = JSON.parse(outcome.stdout.trim())
-    } catch {
-      fail(`Claude Code 输出不是 JSON: ${redact(outcome.stdout, secrets).slice(0, 800)}`)
-    }
-    if (result.is_error === true || result.subtype === 'error') {
-      fail(`Claude Code 返回错误: ${redact(JSON.stringify(result).slice(0, 1_200), secrets)}`)
+    let sessionSeed = null
+    if (isCompact) {
+      // Auto-compact only runs at a user-turn boundary, so one large turn
+      // cannot trigger it mid tool loop. Seed a persisted session past the
+      // 100K window, run /compact on it, then resume again: the last request
+      // must carry the compacted (small) context and still answer the marker.
+      const sessionId = randomUUID()
+      const resumeArgs = (prompt) => [
+        '-p',
+        prompt,
+        ...commonArgs,
+        '--tools',
+        '',
+        '--max-turns',
+        '4',
+        '--autocompact',
+        String(COMPACT_AUTOCOMPACT_TOKENS),
+        '--resume',
+        sessionId,
+      ]
+      sessionSeed = await spawnClaude(
+        [
+          '-p',
+          COMPACT_SEED_PROMPT,
+          ...commonArgs,
+          '--tools',
+          '',
+          '--max-turns',
+          '2',
+          '--session-id',
+          sessionId,
+        ],
+        { cwd: project, env, timeoutMs, secrets }
+      )
+      await spawnClaude(resumeArgs(COMPACT_COMMAND), { cwd: project, env, timeoutMs, secrets })
+      result = await spawnClaude(resumeArgs(COMPACT_PROMPT), { cwd: project, env, timeoutMs, secrets })
+    } else {
+      const args = [
+        '-p',
+        isFix ? CLAUDE_CODE_PROMPT : scenario === 'retry' ? RETRY_PROMPT : SUBAGENT_PROMPT,
+        ...commonArgs,
+        '--allowedTools',
+        isFix ? 'Read,Edit,Bash(python3 *)' : scenario === 'retry' ? 'Bash(python3 *)' : 'Agent',
+        '--no-session-persistence',
+        '--max-turns',
+        '12',
+      ]
+      result = await spawnClaude(args, { cwd: project, env, timeoutMs, secrets })
     }
 
-    const fixed = fs.readFileSync(path.join(project, 'calc.py'), 'utf8')
-    if (!/return\s+a\s*\+\s*b/.test(fixed)) {
-      fail(`calc.py 未被正确修复: ${redact(fixed.slice(0, 300), secrets)}`)
-    }
-    const verify = await new Promise((resolve) => {
-      const check = spawn('python3', ['test_calc.py'], { cwd: project, stdio: ['ignore', 'pipe', 'pipe'] })
-      let output = ''
-      check.stdout.on('data', (chunk) => (output += chunk))
-      check.stderr.on('data', (chunk) => (output += chunk))
-      check.on('exit', (code) => resolve({ code, output }))
-    })
-    if (verify.code !== 0 || !verify.output.includes('PASS')) {
-      fail(`本地测试未通过: ${redact(verify.output.slice(0, 500), secrets)}`)
+    const gatewayUsage = await fetchGatewayUsage(port)
+    if (isFix) {
+      const fixed = fs.readFileSync(path.join(project, 'calc.py'), 'utf8')
+      if (!/return\s+a\s*\+\s*b/.test(fixed)) {
+        fail(`calc.py 未被正确修复: ${redact(fixed.slice(0, 300), secrets)}`)
+      }
+      const verify = await new Promise((resolve) => {
+        const check = spawn('python3', ['test_calc.py'], { cwd: project, stdio: ['ignore', 'pipe', 'pipe'] })
+        let output = ''
+        check.stdout.on('data', (chunk) => (output += chunk))
+        check.stderr.on('data', (chunk) => (output += chunk))
+        check.on('exit', (code) => resolve({ code, output }))
+      })
+      if (verify.code !== 0 || !verify.output.includes('PASS')) {
+        fail(`本地测试未通过: ${redact(verify.output.slice(0, 500), secrets)}`)
+      }
+    } else if (isCompact) {
+      const stdout = typeof result.result === 'string' ? result.result.trim() : ''
+      if (!stdout.includes('ORANGE-42')) {
+        fail(`压缩后未保留目标信息: ${redact(JSON.stringify(result).slice(0, 1_200), secrets)}`)
+      }
+      // Without compaction the resumed turn would simply replay the whole
+      // >100K transcript. A real compaction produces a large summarization
+      // request followed by a small continuation carrying the summary.
+      const inputs = gatewayUsage?.map((item) => Number(item.input ?? 0)) ?? []
+      if (!gatewayUsage || gatewayUsage.length < 2) {
+        fail(`未观察到压缩往返，请求数 ${gatewayUsage?.length ?? 0}，inputs=${JSON.stringify(inputs)}`)
+      }
+      if (Math.max(...inputs) < COMPACT_AUTOCOMPACT_TOKENS) {
+        fail(`上下文未超过 autocompact 阈值: inputs ${JSON.stringify(inputs)}`)
+      }
+      if (!inputs.some((input) => input < 10_000)) {
+        fail(`压缩后未出现小上下文续写: ${JSON.stringify(inputs)}`)
+      }
+    } else if (scenario === 'retry') {
+      const text = typeof result.result === 'string' ? result.result.trim() : ''
+      if (!text.includes('FLAKY-OK')) {
+        fail(`重试后未拿到成功输出: ${redact(JSON.stringify(result).slice(0, 1_200), secrets)}`)
+      }
+      // The script fails on its first run; only a second tool call succeeds.
+      if (!fs.existsSync(path.join(project, 'flag.txt'))) {
+        fail('flaky.py 未被实际执行（缺少 flag.txt）')
+      }
+      if (!gatewayUsage || gatewayUsage.length < 3) {
+        fail(`失败重试请求数不足：${gatewayUsage?.length ?? 0}`)
+      }
+    } else {
+      const text = typeof result.result === 'string' ? result.result.trim() : ''
+      if (!text.includes('391')) {
+        fail(`子代理结果未返回 391: ${redact(JSON.stringify(result).slice(0, 1_200), secrets)}`)
+      }
+      // A direct answer costs one request; a real subagent round trip costs at
+      // least the parent + child turn(s).
+      if (!gatewayUsage || gatewayUsage.length < 2) {
+        fail(
+          `子代理场景请求数不足，Agent 可能未触发。result=${redact(
+            JSON.stringify(result).slice(0, 1_200),
+            secrets
+          )}`
+        )
+      }
     }
 
+    const clientCostUsd =
+      (Number(result.total_cost_usd) || 0) + (Number(sessionSeed?.total_cost_usd) || 0)
     return {
       result: typeof result.result === 'string' ? result.result.slice(0, 500) : null,
-      turns: result.num_turns ?? null,
+      turns: (result.num_turns ?? 0) + (sessionSeed?.num_turns ?? 0),
       usage: result.usage ?? null,
-      clientCostUsd: result.total_cost_usd ?? null,
-      localTest: 'PASS',
-      gatewayUsage: await fetchGatewayUsage(port),
+      clientCostUsd: clientCostUsd || null,
+      seedResult: sessionSeed && typeof sessionSeed.result === 'string' ? sessionSeed.result.slice(0, 200) : null,
+      localTest: isFix ? 'PASS' : isCompact ? 'COMPACT' : scenario === 'retry' ? 'RETRY' : 'SUBAGENT',
+      gatewayUsage,
       gatewayLogTail: tail.slice(-5).map((line) => redact(line, secrets)),
     }
   } catch (error) {
@@ -788,7 +939,7 @@ async function runCacheProbe({
   try {
     await waitForHealth(port)
     // Long enough to clear the provider's prompt-cache minimum (~1K tokens).
-    // Each repeat is ~10 tokens; 500 ≈ 5K, 3000 ≈ 30K, 12000 ≈ 120K.
+    // Each repeat is ~10 tokens; 500 ≈ 5K, 3000 ≈ 30K, 12000 ≈ 120K, 24000 ≈ 240K.
     const filler = 'The quick brown fox jumps over the lazy dog. '.repeat(fillerRepeats)
     const system = [{ type: 'text', text: `Stable instructions for cache test. ${filler}` }]
     const body = {
@@ -909,7 +1060,20 @@ async function runReasoningProbe({ baseUrl, apiKey, model, timeoutMs, budgetUsd 
 async function main() {
   const selfTest = process.argv.includes('--self-test')
   const dryRun = process.argv.includes('--dry-run')
-  const claudeCode = process.argv.includes('--claude-code')
+  const claudeSubagent = process.argv.includes('--claude-code-subagent')
+  const claudeCompact = process.argv.includes('--claude-code-compact')
+  const claudeRetry = process.argv.includes('--claude-code-retry')
+  const claudeCode =
+    process.argv.includes('--claude-code') || claudeSubagent || claudeCompact || claudeRetry
+  const claudeMode = claudeCompact
+    ? 'claude-code-compact'
+    : claudeSubagent
+      ? 'claude-code-subagent'
+      : claudeRetry
+        ? 'claude-code-retry'
+        : claudeCode
+          ? 'claude-code'
+          : null
   const cacheProbe = process.argv.includes('--cache-probe')
   const reasoningProbe = process.argv.includes('--reasoning-probe')
   const json = process.argv.includes('--json')
@@ -924,7 +1088,7 @@ async function main() {
   })
   const fillerRepeats = numberFromEnv('CC_GW_REAL_CACHE_FILLER_REPEATS', 500, {
     min: 50,
-    max: 20_000,
+    max: 30_000,
   })
   // Opt-in provider flag: exercise the gateway-derived prompt_cache_key. The
   // field must already be confirmed on the upstream (see acceptance docs).
@@ -932,8 +1096,8 @@ async function main() {
   const model = process.env.CC_GW_REAL_MODEL?.trim() || 'gpt-6.2-sol'
   const baseUrl = process.env.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1'
   const apiKey = process.env.OPENAI_API_KEY?.trim() || ''
-  const requestCount = claudeCode
-    ? 'claude-code'
+  const requestCount = claudeMode
+    ? claudeMode
     : cacheProbe
       ? 'cache-probe'
       : reasoningProbe
@@ -974,8 +1138,8 @@ async function main() {
                   ? reasoningBudget
                   : limit,
           }),
-          mode: claudeCode
-            ? 'claude-code'
+          mode: claudeMode
+            ? claudeMode
             : cacheProbe
               ? 'cache-probe'
               : reasoningProbe
@@ -1038,14 +1202,22 @@ async function main() {
     return
   }
   if (claudeCode) {
+    const scenario = claudeCompact ? 'compact' : claudeSubagent ? 'subagent' : claudeRetry ? 'retry' : 'fix'
     const result = await runClaudeCode({
       baseUrl,
       apiKey,
       model,
       timeoutMs: claudeTimeoutMs,
       budgetUsd: claudeBudget,
+      scenario,
     })
-    const output = { status: 'pass', mode: 'claude-code', model, upstream, ...result }
+    const output = {
+      status: 'pass',
+      mode: `claude-code${scenario === 'fix' ? '' : `-${scenario}`}`,
+      model,
+      upstream,
+      ...result,
+    }
     console.log(
       json
         ? JSON.stringify(output, null, 2)
