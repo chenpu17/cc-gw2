@@ -23,10 +23,35 @@ fn openai_cache_usage(usage: &Value) -> (Option<i64>, Option<i64>, i64) {
                 .and_then(|details| details.get("cached_tokens"))
         })
         .and_then(Value::as_i64);
+    // New OpenAI usage reports the write total under the input/prompt token
+    // details, optionally split by TTL. Mirror `stream.rs`: the reported total
+    // is canonical and the TTL split is only a fallback, never added on top of
+    // it, so the same raw usage yields the same cache-write count on the
+    // streaming and non-streaming paths.
+    let input_details = usage
+        .get("input_tokens_details")
+        .or_else(|| usage.get("prompt_tokens_details"));
+    let cache_write_details =
+        input_details.and_then(|details| details.get("cache_write_tokens_details"));
+    let cache_write_30m_tokens = cache_write_details
+        .and_then(|details| details.get("ttl_30m_tokens"))
+        .and_then(Value::as_i64);
+    let cache_write_12h_tokens = cache_write_details
+        .and_then(|details| details.get("ttl_12h_tokens"))
+        .and_then(Value::as_i64);
+    let cache_write_total = input_details
+        .and_then(|details| details.get("cache_write_tokens"))
+        .or_else(|| usage.get("cache_write_tokens"))
+        .and_then(Value::as_i64)
+        .or_else(|| match (cache_write_30m_tokens, cache_write_12h_tokens) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+        });
     let cache_creation_tokens = usage
         .get("cache_creation_input_tokens")
         .or_else(|| usage.get("cache_creation_tokens"))
-        .and_then(Value::as_i64);
+        .and_then(Value::as_i64)
+        .or(cache_write_total);
     let cached_tokens = cache_read_tokens.unwrap_or(0);
     (cache_read_tokens, cache_creation_tokens, cached_tokens)
 }
@@ -5586,6 +5611,134 @@ mod tests {
     }
 
     #[test]
+    fn openai_chat_response_to_anthropic_preserves_nested_cache_write_usage() {
+        let converted = openai_chat_response_to_anthropic(
+            &json!({
+                "id": "chatcmpl_cache_write",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": { "role": "assistant", "content": "hello" }
+                }],
+                "usage": {
+                    "prompt_tokens": 5021,
+                    "completion_tokens": 5,
+                    "prompt_tokens_details": {
+                        "cached_tokens": 0,
+                        "cache_write_tokens": 5018,
+                        "cache_write_tokens_details": {
+                            "ttl_30m_tokens": 5018,
+                            "ttl_12h_tokens": 0
+                        }
+                    }
+                }
+            }),
+            "test-model",
+        );
+
+        assert_eq!(converted["usage"]["input_tokens"], json!(3));
+        assert_eq!(
+            converted["usage"]["cache_creation_input_tokens"],
+            json!(5018)
+        );
+        assert_eq!(converted["usage"]["output_tokens"], json!(5));
+    }
+
+    #[test]
+    fn openai_chat_response_to_anthropic_falls_back_to_cache_write_ttl_split() {
+        let converted = openai_chat_response_to_anthropic(
+            &json!({
+                "id": "chatcmpl_ttl_only",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": { "role": "assistant", "content": "hello" }
+                }],
+                "usage": {
+                    "prompt_tokens": 5010,
+                    "completion_tokens": 5,
+                    "prompt_tokens_details": {
+                        "cached_tokens": 5,
+                        "cache_write_tokens_details": {
+                            "ttl_30m_tokens": 4000,
+                            "ttl_12h_tokens": 1000
+                        }
+                    }
+                }
+            }),
+            "test-model",
+        );
+
+        assert_eq!(converted["usage"]["input_tokens"], json!(5));
+        assert_eq!(converted["usage"]["cache_read_input_tokens"], json!(5));
+        assert_eq!(
+            converted["usage"]["cache_creation_input_tokens"],
+            json!(5000)
+        );
+    }
+
+    #[test]
+    fn openai_chat_response_to_anthropic_does_not_double_count_cache_write_ttl() {
+        let converted = openai_chat_response_to_anthropic(
+            &json!({
+                "id": "chatcmpl_write_total",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": { "role": "assistant", "content": "hello" }
+                }],
+                "usage": {
+                    "prompt_tokens": 10000,
+                    "completion_tokens": 5,
+                    "prompt_tokens_details": {
+                        "cache_write_tokens": 6000,
+                        "cache_write_tokens_details": {
+                            "ttl_30m_tokens": 4000,
+                            "ttl_12h_tokens": 2000
+                        }
+                    }
+                }
+            }),
+            "test-model",
+        );
+
+        assert_eq!(converted["usage"]["input_tokens"], json!(4000));
+        assert_eq!(
+            converted["usage"]["cache_creation_input_tokens"],
+            json!(6000)
+        );
+    }
+
+    #[test]
+    fn openai_chat_response_to_anthropic_keeps_zero_cache_write_usage() {
+        let converted = openai_chat_response_to_anthropic(
+            &json!({
+                "id": "chatcmpl_zero_write",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": { "role": "assistant", "content": "hello" }
+                }],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 2,
+                    "prompt_tokens_details": {
+                        "cache_write_tokens": 0,
+                        "cache_write_tokens_details": {
+                            "ttl_30m_tokens": 0,
+                            "ttl_12h_tokens": 0
+                        }
+                    }
+                }
+            }),
+            "test-model",
+        );
+
+        assert_eq!(converted["usage"]["input_tokens"], json!(100));
+        assert_eq!(converted["usage"]["cache_creation_input_tokens"], json!(0));
+    }
+
+    #[test]
     fn openai_chat_response_to_anthropic_omits_empty_text_before_tool_use() {
         let converted = openai_chat_response_to_anthropic(
             &json!({
@@ -6416,6 +6569,45 @@ mod tests {
         assert_eq!(converted["usage"]["input_tokens"], json!(5));
         assert_eq!(converted["usage"]["cache_read_input_tokens"], json!(4));
         assert_eq!(converted["usage"]["cache_creation_input_tokens"], json!(3));
+    }
+
+    #[test]
+    fn openai_responses_response_to_anthropic_preserves_nested_cache_write_usage() {
+        let converted = openai_responses_response_to_anthropic(
+            &json!({
+                "id": "resp_cache_write",
+                "status": "completed",
+                "output": [{
+                    "id": "out_1",
+                    "type": "output_message",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": "hello"
+                    }]
+                }],
+                "usage": {
+                    "input_tokens": 5021,
+                    "output_tokens": 5,
+                    "input_tokens_details": {
+                        "cached_tokens": 0,
+                        "cache_write_tokens": 5018,
+                        "cache_write_tokens_details": {
+                            "ttl_30m_tokens": 5018,
+                            "ttl_12h_tokens": 0
+                        }
+                    }
+                }
+            }),
+            "test-model",
+        );
+
+        assert_eq!(converted["usage"]["input_tokens"], json!(3));
+        assert_eq!(
+            converted["usage"]["cache_creation_input_tokens"],
+            json!(5018)
+        );
+        assert_eq!(converted["usage"]["output_tokens"], json!(5));
     }
 
     #[test]
