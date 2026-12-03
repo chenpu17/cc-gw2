@@ -1,6 +1,32 @@
+//! API key storage and the local encryption key that protects stored secrets.
+//!
+//! `~/.cc-gw/encryption.key` is the AES-256-GCM key for `api_keys.key_ciphertext`
+//! and the `api_key_value` column in request logs. Its lifecycle is deliberately
+//! conservative:
+//!
+//! - An existing file is never overwritten, even when it is empty, truncated,
+//!   malformed, or unreadable. Regenerating it would make every historical
+//!   ciphertext permanently undecryptable.
+//! - First-time creation uses `create_new` (plus `fsync`) so concurrent starts
+//!   converge on one key; the loser of the race reads the winner's file.
+//! - Decryption never creates a key. A missing key store is reported explicitly
+//!   rather than silently treated as "no secret configured".
+//! - On Unix the key file is `0600` and a newly created home directory is
+//!   `0700`.
+//!
+//! Backup/restore: copy `encryption.key` together with `data/gateway.db` (for
+//! example `tar` the whole `~/.cc-gw` directory while the gateway is stopped).
+//! Restoring the database without this file leaves API key hashes usable for
+//! authentication but makes stored ciphertext unrecoverable. There is no
+//! automatic rotation; replacing the file invalidates old ciphertext, so rotate
+//! only through an explicit re-encryption migration. The key itself is never
+//! logged, exported, or included in error messages.
+
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use aes_gcm::{
     Aes256Gcm, Nonce,
@@ -223,26 +249,33 @@ pub fn normalize_allowed_endpoints(value: Option<Vec<String>>) -> Result<Option<
     })
 }
 
+const ENCRYPTION_KEY_LEN: usize = 32;
+/// A concurrent first start can create the file and still be writing it when
+/// this process reads it. Empty reads are retried briefly instead of being
+/// mistaken for a corrupt file (or, worse, replaced with a fresh key).
+const EMPTY_READ_RETRIES: usize = 50;
+const EMPTY_READ_RETRY_DELAY: Duration = Duration::from_millis(10);
+
 fn encryption_key_path(home_dir: &Path) -> PathBuf {
     home_dir.join("encryption.key")
 }
 
-fn decode_key_content(content: &str) -> Option<[u8; 32]> {
+fn decode_key_content(content: &str) -> Option<[u8; ENCRYPTION_KEY_LEN]> {
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return None;
     }
 
     if let Ok(decoded) = STANDARD.decode(trimmed) {
-        if decoded.len() == 32 {
-            let mut key = [0u8; 32];
+        if decoded.len() == ENCRYPTION_KEY_LEN {
+            let mut key = [0u8; ENCRYPTION_KEY_LEN];
             key.copy_from_slice(&decoded);
             return Some(key);
         }
     }
 
     if trimmed.len() == 64 && trimmed.chars().all(|ch| ch.is_ascii_hexdigit()) {
-        let mut key = [0u8; 32];
+        let mut key = [0u8; ENCRYPTION_KEY_LEN];
         for (index, slot) in key.iter_mut().enumerate() {
             let start = index * 2;
             let end = start + 2;
@@ -251,9 +284,9 @@ fn decode_key_content(content: &str) -> Option<[u8; 32]> {
         return Some(key);
     }
 
-    if trimmed.len() == 32 {
+    if trimmed.len() == ENCRYPTION_KEY_LEN {
         let bytes = trimmed.as_bytes();
-        let mut key = [0u8; 32];
+        let mut key = [0u8; ENCRYPTION_KEY_LEN];
         key.copy_from_slice(bytes);
         return Some(key);
     }
@@ -261,22 +294,174 @@ fn decode_key_content(content: &str) -> Option<[u8; 32]> {
     None
 }
 
-fn load_or_init_encryption_key(home_dir: &Path) -> Result<[u8; 32]> {
-    let path = encryption_key_path(home_dir);
-    fs::create_dir_all(home_dir)
-        .with_context(|| format!("failed to create {}", home_dir.display()))?;
+/// Accept the formats `encryption.key` has used historically: base64 text,
+/// 64-character hex, or 32 raw bytes (which need not be valid UTF-8).
+fn decode_key_bytes(bytes: &[u8]) -> Option<[u8; ENCRYPTION_KEY_LEN]> {
+    if bytes.len() == ENCRYPTION_KEY_LEN {
+        let mut key = [0u8; ENCRYPTION_KEY_LEN];
+        key.copy_from_slice(bytes);
+        return Some(key);
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    decode_key_content(text)
+}
 
-    if let Ok(content) = fs::read_to_string(&path) {
-        if let Some(key) = decode_key_content(&content) {
+/// Load the encryption key, creating one only when the file is clearly absent.
+///
+/// Read, permission, and parse failures are returned as errors and leave the
+/// existing file untouched. This is what keeps historical ciphertext readable
+/// after an accidental `chmod 000`, disk hiccup, or truncated write.
+fn load_or_init_encryption_key(home_dir: &Path) -> Result<[u8; ENCRYPTION_KEY_LEN]> {
+    let path = encryption_key_path(home_dir);
+    match fs::read(&path) {
+        Ok(_) => read_existing_encryption_key(&path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let candidate = generate_encryption_key();
+            match write_encryption_key(&path, &candidate) {
+                Ok(()) => Ok(candidate),
+                // Another process created the file between read and write:
+                // reuse the winner instead of overwriting it.
+                Err(write_error) if write_error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    read_existing_encryption_key(&path)
+                }
+                Err(write_error) => Err(write_error).with_context(|| {
+                    format!(
+                        "failed to write encryption key file {}; existing ciphertext was not touched",
+                        path.display()
+                    )
+                }),
+            }
+        }
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "failed to read encryption key file {}; refusing to regenerate it because \
+                 stored API key ciphertext depends on this key; restore the file from backup",
+                path.display()
+            )
+        }),
+    }
+}
+
+/// Read-only variant used by decryption. A missing key store is an explicit
+/// error: it must never trigger generation, because the ciphertext being
+/// decrypted was produced by the old key.
+fn load_encryption_key(home_dir: &Path) -> Result<[u8; ENCRYPTION_KEY_LEN]> {
+    let path = encryption_key_path(home_dir);
+    match fs::read(&path) {
+        Ok(_) => read_existing_encryption_key(&path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => bail!(
+            "encryption key file {} is missing; stored secrets cannot be decrypted without it; \
+             restore the file from backup",
+            path.display()
+        ),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "failed to read encryption key file {}; stored secrets cannot be decrypted without it",
+                path.display()
+            )
+        }),
+    }
+}
+
+fn read_existing_encryption_key(path: &Path) -> Result<[u8; ENCRYPTION_KEY_LEN]> {
+    for attempt in 0..=EMPTY_READ_RETRIES {
+        let bytes = fs::read(path).with_context(|| {
+            format!(
+                "failed to read encryption key file {}; refusing to regenerate it because \
+                 stored API key ciphertext depends on this key; restore the file from backup",
+                path.display()
+            )
+        })?;
+        if !bytes.is_empty() {
+            let key = decode_key_bytes(&bytes).ok_or_else(|| {
+                anyhow!(
+                    "invalid encryption key file {}; expected base64, 64-character hex, or 32 \
+                     raw bytes; refusing to overwrite the existing file because stored API key \
+                     ciphertext depends on this key; restore the file from backup",
+                    path.display()
+                )
+            })?;
+            restrict_key_file_permissions(path)?;
             return Ok(key);
         }
+        if attempt < EMPTY_READ_RETRIES {
+            std::thread::sleep(EMPTY_READ_RETRY_DELAY);
+        }
     }
+    bail!(
+        "encryption key file {} is empty; refusing to overwrite the existing file because \
+         stored API key ciphertext depends on this key; restore the file from backup",
+        path.display()
+    )
+}
 
-    let mut key = [0u8; 32];
+/// `create_new` is the cross-platform concurrency primitive: it fails with
+/// `AlreadyExists` instead of truncating a key another process just wrote.
+/// The file is synced before returning so a concurrent reader never observes
+/// an empty file once the writer is done.
+fn write_encryption_key(path: &Path, key: &[u8; ENCRYPTION_KEY_LEN]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_private_home_dir(parent)?;
+    }
+    let encoded = STANDARD.encode(key);
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(encoded.as_bytes())?;
+    file.sync_all()
+}
+
+/// Create the gateway home directory with owner-only permissions when this
+/// process is the one creating it. Existing directories keep their mode; the
+/// key file itself is tightened separately.
+fn ensure_private_home_dir(home_dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(home_dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(home_dir)
+    }
+}
+
+#[cfg(unix)]
+fn restrict_key_file_permissions(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path)
+        .with_context(|| format!("failed to inspect encryption key file {}", path.display()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    if mode & 0o077 != 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).with_context(|| {
+            format!(
+                "failed to restrict encryption key file {} to owner-only permissions",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict_key_file_permissions(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+fn generate_encryption_key() -> [u8; ENCRYPTION_KEY_LEN] {
+    let mut key = [0u8; ENCRYPTION_KEY_LEN];
     rand::rng().fill_bytes(&mut key);
-    fs::write(&path, STANDARD.encode(key))
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(key)
+    key
 }
 
 pub fn encrypt_secret(home_dir: &Path, value: &str) -> Result<String> {
@@ -292,13 +477,29 @@ pub fn encrypt_secret(home_dir: &Path, value: &str) -> Result<String> {
     Ok(STANDARD.encode([iv.to_vec(), tag.to_vec(), buffer].concat()))
 }
 
+/// Decrypt a stored secret while keeping "key store unavailable" distinct from
+/// "this payload cannot be decrypted with the current key".
+///
+/// `Ok(None)` means the ciphertext is malformed or authentication failed.
+/// `Err` means the key file is missing, unreadable, or corrupt; callers that
+/// surface this to users must not present it as "no secret configured".
+pub fn try_decrypt_secret(home_dir: &Path, payload: &str) -> Result<Option<String>> {
+    let key = load_encryption_key(home_dir)?;
+    Ok(decrypt_secret_with_key(&key, payload))
+}
+
+/// Best-effort variant for log previews and other non-critical call sites. It
+/// never creates the key file.
 pub fn decrypt_secret(home_dir: &Path, payload: &str) -> Option<String> {
+    try_decrypt_secret(home_dir, payload).ok().flatten()
+}
+
+fn decrypt_secret_with_key(key: &[u8; ENCRYPTION_KEY_LEN], payload: &str) -> Option<String> {
     let buffer = STANDARD.decode(payload).ok()?;
     if buffer.len() <= 28 {
         return None;
     }
-    let key = load_or_init_encryption_key(home_dir).ok()?;
-    let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
+    let cipher = Aes256Gcm::new_from_slice(key).ok()?;
     let (iv, tail) = buffer.split_at(12);
     let (tag, ciphertext) = tail.split_at(16);
     let mut data = ciphertext.to_vec();
@@ -701,9 +902,20 @@ pub fn reveal_api_key(db_path: &Path, home_dir: &Path, id: i64) -> Result<Option
     if is_wildcard {
         return Ok(None);
     }
-    Ok(ciphertext
-        .as_deref()
-        .and_then(|value| decrypt_secret(home_dir, value)))
+    let Some(ciphertext) = ciphertext else {
+        return Ok(None);
+    };
+
+    match try_decrypt_secret(home_dir, &ciphertext) {
+        Ok(Some(value)) => Ok(Some(value)),
+        Ok(None) => Err(anyhow!(
+            "stored ciphertext for API key {id} could not be decrypted with the current \
+             encryption key; restore the matching encryption.key from backup"
+        )),
+        Err(error) => Err(error.context(format!(
+            "cannot reveal API key {id} because the encryption key store is unavailable"
+        ))),
+    }
 }
 
 pub fn resolve_api_key(
@@ -1180,6 +1392,289 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_dir_all(db_path.parent().expect("temp root"));
+    }
+
+    fn temp_home(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cc-gw2-api-keys-{label}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp home");
+        dir
+    }
+
+    #[test]
+    fn corrupt_encryption_key_is_preserved() {
+        let home = temp_home("corrupt-key");
+        let path = encryption_key_path(&home);
+        let corrupt = b"not-a-valid-encryption-key";
+        std::fs::write(&path, corrupt).expect("write corrupt key");
+
+        assert!(load_or_init_encryption_key(&home).is_err());
+        assert!(encrypt_secret(&home, "secret").is_err());
+        assert_eq!(std::fs::read(&path).expect("read key"), corrupt);
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn empty_encryption_key_is_preserved() {
+        let home = temp_home("empty-key");
+        let path = encryption_key_path(&home);
+        std::fs::write(&path, b"").expect("write empty key");
+
+        assert!(load_or_init_encryption_key(&home).is_err());
+        assert_eq!(std::fs::read(&path).expect("read key"), Vec::<u8>::new());
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn unreadable_encryption_key_entry_is_preserved() {
+        let home = temp_home("unreadable-key");
+        let path = encryption_key_path(&home);
+        // A directory in place of the file makes `fs::read` fail with an IO
+        // error other than NotFound; the entry must not be replaced.
+        std::fs::create_dir(&path).expect("create directory entry");
+
+        assert!(load_or_init_encryption_key(&home).is_err());
+        assert!(std::fs::metadata(&path).expect("metadata").is_dir());
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn concurrent_first_initialization_yields_a_single_key() {
+        use std::sync::{Arc, Barrier};
+
+        let home = Arc::new(temp_home("concurrent-key"));
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let home = home.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                load_or_init_encryption_key(&home).expect("load or init key")
+            }));
+        }
+        let keys: Vec<[u8; ENCRYPTION_KEY_LEN]> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("join loader"))
+            .collect();
+
+        assert!(keys.iter().all(|key| *key == keys[0]));
+        let raw = std::fs::read(encryption_key_path(&home)).expect("read key file");
+        assert_eq!(decode_key_bytes(&raw).expect("decode key file"), keys[0]);
+
+        let _ = std::fs::remove_dir_all(home.as_ref());
+    }
+
+    #[test]
+    fn decryption_never_creates_a_missing_key() {
+        let home = temp_home("decrypt-no-key");
+        let encrypted = encrypt_secret(&home, "sk-ccgw-secret").expect("encrypt");
+        let path = encryption_key_path(&home);
+        let saved_key = std::fs::read(&path).expect("read key");
+        std::fs::remove_file(&path).expect("remove key");
+
+        assert!(try_decrypt_secret(&home, &encrypted).is_err());
+        assert!(!path.exists(), "decryption must not create a key file");
+
+        // Restoring the original key makes the historical ciphertext readable.
+        std::fs::write(&path, saved_key).expect("restore key");
+        assert_eq!(
+            try_decrypt_secret(&home, &encrypted).expect("decrypt"),
+            Some("sk-ccgw-secret".to_string())
+        );
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn decryption_with_a_different_key_reports_not_decryptable() {
+        let home = temp_home("wrong-key");
+        let encrypted = encrypt_secret(&home, "sk-ccgw-secret").expect("encrypt");
+
+        // Replace with a valid key produced elsewhere; the file must not be
+        // regenerated, and the ciphertext is simply not decryptable.
+        let other_home = temp_home("wrong-key-other");
+        encrypt_secret(&other_home, "unrelated").expect("encrypt with other key");
+        let other_key = std::fs::read(encryption_key_path(&other_home)).expect("read other key");
+        let path = encryption_key_path(&home);
+        std::fs::write(&path, &other_key).expect("replace key");
+
+        assert_eq!(
+            try_decrypt_secret(&home, &encrypted).expect("key store is readable"),
+            None
+        );
+        assert_eq!(std::fs::read(&path).expect("read key"), other_key);
+
+        let _ = std::fs::remove_dir_all(home);
+        let _ = std::fs::remove_dir_all(other_home);
+    }
+
+    #[test]
+    fn reads_legacy_encryption_key_formats() {
+        let base64_key = [1_u8; ENCRYPTION_KEY_LEN];
+        let hex_key = [2_u8; ENCRYPTION_KEY_LEN];
+        let raw_text = b"0123456789abcdef0123456789abcdef".to_vec();
+        let raw_bytes = [0xff_u8; ENCRYPTION_KEY_LEN];
+        let hex_text = hex_key
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+
+        let cases: Vec<(&str, Vec<u8>, [u8; ENCRYPTION_KEY_LEN])> = vec![
+            (
+                "base64",
+                STANDARD.encode(base64_key).into_bytes(),
+                base64_key,
+            ),
+            ("hex", hex_text.into_bytes(), hex_key),
+            (
+                "raw-text",
+                raw_text.clone(),
+                raw_text.try_into().expect("32 bytes"),
+            ),
+            ("raw-bytes", raw_bytes.to_vec(), raw_bytes),
+        ];
+
+        for (label, content, expected) in cases {
+            let home = temp_home(&format!("legacy-{label}"));
+            std::fs::write(encryption_key_path(&home), &content).expect("write key");
+            assert_eq!(
+                load_or_init_encryption_key(&home).expect("load legacy key"),
+                expected,
+                "legacy format {label}"
+            );
+            assert_eq!(
+                std::fs::read(encryption_key_path(&home)).expect("read key"),
+                content,
+                "legacy format {label} must not be rewritten"
+            );
+            let _ = std::fs::remove_dir_all(home);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_encryption_key_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = temp_home("key-perms");
+        encrypt_secret(&home, "secret").expect("encrypt");
+        let mode = std::fs::metadata(encryption_key_path(&home))
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_permissive_key_file_is_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = temp_home("key-perms-existing");
+        let path = encryption_key_path(&home);
+        std::fs::write(&path, STANDARD.encode([7_u8; ENCRYPTION_KEY_LEN])).expect("write key");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("make permissive");
+
+        load_or_init_encryption_key(&home).expect("load key");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn newly_created_home_dir_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_home("private-root");
+        let home = root.join("nested/home");
+        encrypt_secret(&home, "secret").expect("encrypt");
+        let mode = std::fs::metadata(&home)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reveal_api_key_distinguishes_missing_key_store_from_missing_ciphertext() {
+        let home = temp_home("reveal-key-store");
+        let db_path = temp_db_path("reveal-key-store");
+        let encrypted = encrypt_secret(&home, "sk-ccgw-secret").expect("encrypt");
+        let key_path = encryption_key_path(&home);
+        let saved_key = std::fs::read(&key_path).expect("read key");
+
+        let conn = Connection::open(&db_path).expect("open db");
+        conn.execute_batch(
+            "
+            CREATE TABLE api_keys (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              key_ciphertext TEXT,
+              is_wildcard INTEGER NOT NULL DEFAULT 0
+            );
+            ",
+        )
+        .expect("create table");
+        conn.execute(
+            "INSERT INTO api_keys (id, key_ciphertext, is_wildcard) VALUES (1, ?1, 0)",
+            params![encrypted],
+        )
+        .expect("insert encrypted key");
+        conn.execute(
+            "INSERT INTO api_keys (id, key_ciphertext, is_wildcard) VALUES (2, NULL, 0)",
+            [],
+        )
+        .expect("insert key without ciphertext");
+        drop(conn);
+
+        assert_eq!(
+            reveal_api_key(&db_path, &home, 1).expect("reveal"),
+            Some("sk-ccgw-secret".to_string())
+        );
+        assert_eq!(
+            reveal_api_key(&db_path, &home, 2).expect("no ciphertext"),
+            None
+        );
+
+        // Corrupt key store: error, not "not found", and the file is preserved.
+        std::fs::write(&key_path, b"broken").expect("corrupt key");
+        let corrupt = std::fs::read(&key_path).expect("read corrupt key");
+        assert!(reveal_api_key(&db_path, &home, 1).is_err());
+        assert_eq!(std::fs::read(&key_path).expect("read key"), corrupt);
+
+        // Missing key store: still an error, and decryption does not create one.
+        std::fs::remove_file(&key_path).expect("remove key");
+        assert!(reveal_api_key(&db_path, &home, 1).is_err());
+        assert!(!key_path.exists());
+
+        // Restoring the backup key reveals the original secret again.
+        std::fs::write(&key_path, saved_key).expect("restore key");
+        assert_eq!(
+            reveal_api_key(&db_path, &home, 1).expect("reveal after restore"),
+            Some("sk-ccgw-secret".to_string())
+        );
+
+        let _ = std::fs::remove_dir_all(home);
         let _ = std::fs::remove_dir_all(db_path.parent().expect("temp root"));
     }
 }

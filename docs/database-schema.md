@@ -15,7 +15,17 @@
 - `cc-gw.pid`
   - 守护进程 PID 文件
 - `encryption.key`
-  - 本地密钥加密所需材料
+  - 本地密钥加密所需材料（AES-256-GCM，保护 `api_keys.key_ciphertext` 与日志中的 `api_key_value`）
+- `reasoning.key`
+  - reasoning 信封签名密钥；丢失只会让旧信封验签失败，不影响 API Key
+
+密钥文件生命周期：
+
+- 首次使用自动创建；Unix 下文件权限为 `0600`，新建的 `~/.cc-gw` 目录为 `0700`。
+- 已有 `encryption.key` 为空、截断、格式错误、不可读或权限不足时，网关**不会**重新生成并覆盖，而是显式报错并保留原文件。这样历史密文仍可在修复文件后解密。
+- 解密路径不会创建密钥；缺少 `encryption.key` 时会明确区分“密钥存储不可用”和“密文缺失/无法解密”。
+- 备份时把 `encryption.key` 与 `data/gateway.db` 一起复制（建议在网关停止时整体备份 `~/.cc-gw`）。只恢复数据库而不恢复 `encryption.key`，历史 `key_ciphertext` 将永久无法解密，但 API Key 的 SHA-256 哈希仍可用于鉴权。
+- 不支持自动轮换；替换密钥文件会使旧密文失效，必须通过显式重加密迁移完成。
 
 设计目标：
 
