@@ -883,6 +883,22 @@ fn responses_developer_instructions_enabled() -> bool {
     }
 }
 
+/// Opt-in override for compatible third-party Responses endpoints (for example
+/// a relay that forwards official GPT-6.2). Official OpenAI hosts enable the
+/// developer-message placement automatically; this switch exists so an
+/// operator can test/verify the cache path against a known-compatible proxy
+/// without pretending its base URL is `api.openai.com`. Default off.
+fn responses_developer_instructions_forced() -> bool {
+    matches!(
+        std::env::var("CC_GW_RESPONSES_DEVELOPER_INSTRUCTIONS_FORCE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "on" | "yes"
+    )
+}
+
 /// Classify an OpenAI-protocol target for capability normalization. The
 /// gateway learns nothing about third-party upstreams that receive a native
 /// same-protocol request, so those pass through untouched; converted bodies
@@ -1168,7 +1184,8 @@ fn build_request_body_for_target(
                     // GPT-6.2+ bills top-level `instructions` as uncached
                     // input; keep reusable system prompts in the cacheable
                     // prefix. Limited to confirmed official targets.
-                    system_as_developer_message: target_policy == OpenAiTargetPolicy::Official
+                    system_as_developer_message: (target_policy == OpenAiTargetPolicy::Official
+                        || responses_developer_instructions_forced())
                         && cc_gw_core::convert::openai_model_uses_cached_developer_instructions(
                             target_model,
                         )

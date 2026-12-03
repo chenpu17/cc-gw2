@@ -174,7 +174,9 @@ Dashboard 与事件流接口补充说明：
   可缓存前缀中。指令内容、顺序与角色语义保持不变，不会同时写入
   `instructions`；空 system 不生成消息。旧模型、第三方兼容端点与原生
   Responses 请求保持原行为。可用
-  `CC_GW_RESPONSES_DEVELOPER_INSTRUCTIONS=0` 回滚到顶层 instructions。
+  `CC_GW_RESPONSES_DEVELOPER_INSTRUCTIONS=0` 回滚到顶层 instructions；
+  已知兼容的第三方 Responses 中转（例如转发官方 GPT-6.2 的代理）可显式设置
+  `CC_GW_RESPONSES_DEVELOPER_INSTRUCTIONS_FORCE=1` 启用同一策略，默认关闭。
 - OpenAI Chat Completions 目标的推理参数是扁平 `reasoning_effort`：Anthropic
   请求的 `thinking.budget_tokens`（≤1024 → `low`，≤8192 → `medium`，其余
   `high`）或 `output_config.effort` 会映射为该字段，再按目标模型阶梯收敛；
