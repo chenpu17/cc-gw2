@@ -70,6 +70,13 @@ pnpm smoke:real-api --claude-code --json
 
 在临时仓库中创建 `calc.py` 缺陷与测试，使用 `--bare` + 隔离 `CLAUDE_CONFIG_DIR` 启动 Claude Code，要求它 Read → Edit → Bash 修复并运行测试。输出包含轮次、客户端报告费用、网关日志 usage（含 cache write / reasoning 字段）。客户端只拿到网关 wildcard key，真实上游凭证不会进入 Claude Code 进程。
 
+同类专项探针（共用 `CC_GW_REAL_CC_BUDGET_USD`）：
+
+- `--claude-code-subagent`：要求模型用 `Agent` 工具启动一个前台子代理计算 `17*23`。注意 `--bare`（`CLAUDE_CODE_SIMPLE=1`）会把内置工具池压到 Bash/Edit/Read，`Agent` 根本不在工具列表里，因此该场景改用 `--safe-mode`（关闭自定义配置、保留内置工具）。通过标准：回答 `391` 且网关出现父→子→父至少 3 次请求。
+- `--claude-code-compact`：一次性 `-p` 不会在工具循环中触发自动压缩，`--autocompact` 在打印模式也只设阈值不立即压缩。探针改为三段：先用 >100K 的种子轮建立持久会话，再 `--resume` 执行 `/compact`（产生一次大摘要请求），最后 `--resume` 提问。通过标准：压缩后仍能回答种子标记，且最后一段请求 input 明显变小（<10K）。客户端环境中的 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 会被删除，避免覆盖探针参数。
+- `--claude-code-retry`：`flaky.py` 首次执行失败、第二次成功，要求模型看到失败的工具结果后重试。通过标准：最终回答 `FLAKY-OK`、本地留下执行标记、网关至少 3 次请求。
+
+
 ### 2.3 推理 token 探针
 
 ```bash

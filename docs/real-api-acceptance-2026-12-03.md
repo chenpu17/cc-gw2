@@ -12,7 +12,7 @@
 - Provider：cc-gw2 OpenAI 原生透传中转（转发官方 GPT-6.2，请求接近原样；host 不入库）
 - effective reasoning effort：上游默认（响应显示 `medium`）
 - streaming：L1 首轮 stream，次轮 non-stream；Claude Code 全部 stream
-- 预算上限：L1 $0.05、缓存探针 $0.2、Claude Code $0.15、推理探针 $0.15
+- 预算上限：L1 $0.05、缓存探针 $0.2、Claude Code $0.15、推理探针 $0.15、`/compact` $0.8、Subagent $0.4、失败重试 $0.3
 
 ## 执行层级
 
@@ -21,9 +21,9 @@
 - [x] L2 真实 Claude Code 多轮工具（程序化 `claude -p`，Read/Edit/Bash）
 - [x] L3 长上下文 32K
 - [x] L3 长上下文 128K
+- [x] L3 长上下文 240K（256K 档）
 - [x] 非零 reasoning tokens 路径
-- [ ] L3 长上下文 256K
-- [ ] `/compact`、Subagent、失败重试专项
+- [x] `/compact`、Subagent、失败重试专项
 
 ## L1 结果
 
@@ -53,8 +53,11 @@
 | ~5K | 500 | 5021 | 5018（30m） | 0 | 5018 | $0.0106498 |
 | ~32K | 3000 | 30021 | 30018（30m） | 0 | 30018 | $0.0631498 |
 | ~128K | 12000 | 120021 | 120018（30m） | 0 | 120018 | $0.2521498 |
+| ~240K | 24000 | 240021 | 240018（30m） | 0 | 240018 | $0.5041498 |
 
-32K 与 128K 均一次写入、二次全量命中，30m TTL 分项与 total 一致，说明长前缀的缓存路径在同一中转上稳定；未观察到分片退化或部分命中。256K 未执行（成本与预算上限）。
+32K、128K 与 240K 均一次写入、二次全量命中，30m TTL 分项与 total 一致，说明长前缀的缓存路径在同一中转上稳定；未观察到分片退化或部分命中。240K 已覆盖“128K/256K”档位；再往上未执行（成本与模型上下文边界）。
+
+注意：Claude Code 2.1.321 对 `gpt-6.2-sol` 的本地模型元数据仍是 `contextWindow: 200000`，客户端会按 200K 触发自动压缩；而上游经网关实际接受 240K 输入。该差异属于客户端估算/元数据，不影响网关透传。
 
 对照（同一中转、直连 Responses，不经网关）：
 
@@ -123,6 +126,51 @@
 
 短前缀未达到缓存条件，因此本轮 cache 为 0；工具链路、stream、usage 与费用字段均正常。reasoning 为 0 是上游实际返回，未伪造。
 
+### `/compact`、Subagent、失败重试专项
+
+三个探针均使用同一中转、同一模型与隔离临时仓库；客户端只拿到本地 wildcard key。
+
+**`/compact`（三段：种子 → `/compact` → 追问）**
+
+一次性 `-p` 的工具循环内不会触发自动压缩，`--autocompact` 在打印模式下也只设置阈值。探针先建立 >100K 的持久会话，再 `--resume` 执行 `/compact`，最后 `--resume` 追问：
+
+| 阶段 | input | output | cache read | cache write | reasoning | 延迟 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 种子轮（写入 ORANGE-42） | 120133 | 5 | 120026 | 0 | 0 | 1820 ms |
+| `/compact` 摘要 | 121430 | 876 | 120026 | 1297（30m） | 245 | 13776 ms |
+| 压缩后追问 | 1051 | 8 | 0 | 0 | 0 | 989 ms |
+
+- 压缩后仍正确回答 `ORANGE-42`，最后一段上下文从 ~120K 降到 1051，说明摘要替换了原始历史。
+- 种子轮已 cache read 120026：相同填充前缀在前几轮探针中已被上游自动缓存（本轮未开 `promptCacheKeyEnabled`），不是网关伪造。
+- 客户端报告费用 $0.1019；网关 3 次请求全部 HTTP 200。
+
+**Subagent（Agent 工具）**
+
+`--bare`（`CLAUDE_CODE_SIMPLE=1`）会把内置工具池限制为 Bash/Edit/Read，`Agent` 不在模型工具列表中，因此模型无法发起子代理（表现为 `subagent_stats.spawned=0` 且 `permission_denials=[]`）。改用 `--safe-mode` 保留内置工具后通过：
+
+| 请求顺序 | input | output | cache write | reasoning |
+| --- | ---: | ---: | ---: | ---: |
+| 父代理首轮 | 7072 | 47 | 6279 | 0 |
+| 子代理 | 4626 | 36 | 4041 | 29 |
+| 父代理汇总 | 7310 | 5 | 238 | 0 |
+
+- 最终回答 `391`（17×23），客户端报告费用 $0.0645。
+- 说明：Claude Code 2.1.321 模型侧工具名为 `Agent`（`Task` 为兼容别名），客户端 `permission_denials` 仍可能显示旧名。
+
+**失败重试**
+
+`flaky.py` 首次执行返回非零并写标记，第二次成功；模型看到失败的工具结果后重试：
+
+| 请求顺序 | input | output |
+| --- | ---: | ---: |
+| 首轮（调用工具） | 856 | 9 |
+| 失败后重试 | 812 | 28 |
+| 汇总 | 764 | 28 |
+
+- 最终回答 `FLAKY-OK`，本地 `flag.txt` 存在，客户端报告费用 $0.0110。
+- 该场景覆盖客户端对失败工具结果的重试闭环，不是网关上游故障切换。
+
+
 ## 推理 token 探针结果
 
 单次困难推理请求（`thinking.budget_tokens=12000` → `high`）：
@@ -137,11 +185,11 @@
 ## 未验证 / 风险
 
 - 未直连官方 `api.openai.com`；中转为 cc-gw2 OpenAI 透传，请求接近原样，但仍多一跳，官方端点复测仍需执行。
-- 128K 已通过探针，256K、`/compact`、Subagent、失败重试专项未执行。
+- 240K、`/compact`、Subagent 与失败重试已通过；网关侧上游故障切换（cooldown/重试链）未在真实上游演练，仍由 Rust/Playwright 覆盖。
 - 费用为估算；未与官方账单/额度对账。
 - 第三方中转的 `developer` 支持需按 provider 确认，默认仍保持顶层 instructions。
 - `prompt_cache_key` 的网关实现已验证，但只在当前中转 + `gpt-6.2-sol` 上复测；其他上游是否接受仍由 provider 开关控制。
 
 ## 结论
 
-L1、L2（程序化 Claude Code）与 L3 的 32K/128K 长上下文缓存通过；缓存写/读与 TTL 分项在真实 usage 下被网关正确记录；Phase A 的缓存收益在中转 A/B 上可见；Phase B 已实现 opt-in、按作用域派生且跨重启稳定的 `prompt_cache_key`，并在真实中转上完成冷/热复验；非零 reasoning tokens 路径已验证。256K、`/compact`、Subagent、失败重试与官方账单对账仍待执行，#8 保持开启。
+L1、L2（程序化 Claude Code）与 L3 的 32K/128K/240K 长上下文缓存通过；缓存写/读与 TTL 分项在真实 usage 下被网关正确记录；Phase A 的缓存收益在中转 A/B 上可见；Phase B 已实现 opt-in、按作用域派生且跨重启稳定的 `prompt_cache_key`，并在真实中转上完成冷/热复验；非零 reasoning tokens、`/compact`（压缩后保留关键信息并显著缩小上下文）、Subagent（父→子→父、`Agent` 工具）与失败工具结果重试均已通过。仍待执行：直连官方端点复测、官方账单/额度对账；#8 在这些项完成前保持开启。
