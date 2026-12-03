@@ -1,7 +1,6 @@
 import type { AxiosRequestConfig } from 'axios'
-import axios from 'axios'
 import i18n from '@/i18n'
-import { apiClient, requestJson, unwrapResponse } from '@/services/api'
+import { apiClient, requestJson, toApiError, unwrapResponse } from '@/services/api'
 import type { ConfigInfoResponse, GatewayConfig } from '@/types/providers'
 
 export interface ProviderSummary {
@@ -47,7 +46,8 @@ export const gatewayApi = {
     } catch (error) {
       // A 409 means another window/tab saved first; surface a localized
       // message instead of the raw server text so both locales stay in sync.
-      if (axios.isAxiosError(error) && error.response?.status === 409) {
+      const apiError = toApiError(error)
+      if (apiError.status === 409) {
         throw new Error(i18n.t('common.configConflict'))
       }
       throw error
