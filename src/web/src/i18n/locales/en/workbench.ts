@@ -42,7 +42,14 @@ export default {
     globalFallbackNote: 'Enabled; at request time the backend picks a configured provider (protocol-native first). Use the simulator result for the exact target.',
     emptyTitle: 'No route rules',
     emptyDescription: 'This endpoint has no model routes: requests use the endpoint default forwarding or match a provider directly by model name.',
-    emptyAction: 'Add route rules'
+    emptyAction: 'Add route rules',
+    toggle: 'Expand or collapse routing topology'
+  },
+  breadcrumb: {
+    rules_one: '{{count}} rule',
+    rules_other: '{{count}} rules',
+    defaultTarget: 'Default {{target}}',
+    defaultEmpty: 'No default forwarding'
   },
   endpointConfig: {
     title: 'Endpoint config'

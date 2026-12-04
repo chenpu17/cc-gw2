@@ -1,4 +1,5 @@
 import { useTranslation } from 'react-i18next'
+import { ChevronRight } from 'lucide-react'
 import type { CustomEndpoint } from '@/types/endpoints'
 import type { GatewayConfig } from '@/types/providers'
 import { EndpointConfigCard } from './EndpointConfigCard'
@@ -41,6 +42,9 @@ export function RoutingWorkspace({
   const isGeminiSurface = tabInfo?.protocols?.includes('gemini') ?? false
   const hasUnsavedChanges =
     Boolean(routing.isDirtyByEndpoint[endpoint]) || Boolean(routing.isDefaultsDirtyByEndpoint[endpoint])
+  const endpointRuleCount = routing.routesByEndpoint[endpoint]?.length ?? 0
+  const endpointDefaultTarget = routing.defaultsByEndpoint[endpoint]?.completion?.trim()
+  const endpointLabel = tabInfo?.label ?? endpoint
 
   const endpointPath = (() => {
     if (endpoint === 'anthropic') return '/anthropic'
@@ -63,6 +67,28 @@ export function RoutingWorkspace({
           {t('workbench.routing.geminiNotice')}
         </p>
       ) : null}
+      {/* Compact context strip: client → endpoint → saved rules → default.
+          Breadcrumb, not a second topology: targets still resolve only through
+          the backend resolver shown by the simulator below. */}
+      <div
+        data-testid="routing-breadcrumb"
+        className="flex min-w-0 items-center gap-1 overflow-hidden text-[11px] text-muted-foreground"
+      >
+        <span className="shrink-0">{t('workbench.topology.flowClient')}</span>
+        <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+        <span className="truncate font-medium text-foreground">{endpointLabel}</span>
+        <code className="hidden truncate font-mono text-[10.5px] sm:inline">{endpointPath}</code>
+        <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+        <span className="shrink-0">
+          {t('workbench.breadcrumb.rules', { count: endpointRuleCount })}
+        </span>
+        <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+        <span className="truncate">
+          {endpointDefaultTarget
+            ? t('workbench.breadcrumb.defaultTarget', { target: endpointDefaultTarget })
+            : t('workbench.breadcrumb.defaultEmpty')}
+        </span>
+      </div>
       <div className="grid items-start gap-3.5 lg:grid-cols-[210px_minmax(0,2fr)_minmax(0,1fr)]">
         <RoutingEndpointRail
           tabs={routing.endpointTabs}

@@ -250,6 +250,15 @@ test('narrow routing puts editable rules before the read-only topology', async (
   expect(rulesBox).not.toBeNull()
   expect(topologyBox).not.toBeNull()
   expect(rulesBox!.y).toBeLessThan(topologyBox!.y)
+
+  // The read-only projection stays folded until asked for, so it cannot push
+  // the editor below the first screen.
+  const topologyBody = page.getByTestId('routing-topology-body')
+  await expect(topologyBody).toBeHidden()
+  await expect(page.getByTestId('routing-breadcrumb')).toContainText('Anthropic')
+  await page.getByTestId('routing-topology-toggle').click()
+  await expect(topologyBody).toBeVisible()
+  await expect(topologyBody).toContainText('Stub Provider:stub-model')
 })
 
 test('routing topology projects saved targets and links into the models workbench', async ({

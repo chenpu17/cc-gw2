@@ -40,7 +40,13 @@ export default {
     globalFallbackNote: '已启用；请求时由后端按协议优先选择已配置的 Provider，具体目标以模拟器结果为准。',
     emptyTitle: '暂无路由规则',
     emptyDescription: '该端点没有配置模型路由：请求将走端点默认转发，或按模型名直接匹配 Provider。',
-    emptyAction: '去添加路由规则'
+    emptyAction: '去添加路由规则',
+    toggle: '展开或收起路由拓扑'
+  },
+  breadcrumb: {
+    rules_other: '{{count}} 条规则',
+    defaultTarget: '默认 {{target}}',
+    defaultEmpty: '无默认转发'
   },
   endpointConfig: {
     title: '端点配置'

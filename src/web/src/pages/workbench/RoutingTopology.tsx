@@ -1,6 +1,7 @@
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router-dom'
-import { ArrowRight } from 'lucide-react'
+import { ArrowRight, ChevronDown, ChevronRight } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent } from '@/components/ui/card'
 import type { GatewayConfig } from '@/types/providers'
@@ -36,6 +37,11 @@ export function RoutingTopology({
   config: GatewayConfig | null
 }) {
   const { t } = useTranslation()
+  // Below lg the projection is read-only context, so it starts compact and the
+  // editable rules keep the first screen. Desktop opens it as before.
+  const [expanded, setExpanded] = useState(() =>
+    typeof window === 'undefined' ? true : window.matchMedia('(min-width: 1024px)').matches
+  )
   const rules = routing.routesByEndpoint[endpoint] ?? []
   const defaults = routing.defaultsByEndpoint[endpoint]
   const visibleRules = rules.slice(0, MAX_VISIBLE_RULES)
@@ -75,7 +81,15 @@ export function RoutingTopology({
   return (
     <Card data-testid="routing-topology" className="shadow-[var(--surface-shadow)]">
       <CardContent className="space-y-3 p-4">
-        <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
+        <button
+          type="button"
+          onClick={() => setExpanded((open) => !open)}
+          aria-expanded={expanded}
+          aria-controls="routing-topology-body"
+          aria-label={t('workbench.topology.toggle')}
+          data-testid="routing-topology-toggle"
+          className="flex w-full items-start justify-between gap-3 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+        >
           <div className="min-w-0">
             <h2 className="text-[13px] font-semibold text-foreground">
               {t('workbench.topology.title')}
@@ -84,10 +98,24 @@ export function RoutingTopology({
               {t('workbench.topology.subtitle')}
             </p>
           </div>
-          <Badge variant="outline" className="shrink-0 text-[10px] font-normal">
-            {t('workbench.topology.readOnlyBadge')}
-          </Badge>
-        </div>
+          <span className="flex shrink-0 items-center gap-2">
+            <Badge variant="outline" className="text-[10px] font-normal">
+              {t('workbench.topology.readOnlyBadge')}
+            </Badge>
+            {expanded ? (
+              <ChevronDown className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
+            )}
+          </span>
+        </button>
+
+        <div
+          id="routing-topology-body"
+          data-testid="routing-topology-body"
+          hidden={!expanded}
+          className="space-y-3"
+        >
 
         <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
           <span className="border border-border bg-secondary px-2 py-0.5 text-muted-foreground">
@@ -218,6 +246,7 @@ export function RoutingTopology({
               ) : null}
             </ul>
           )}
+        </div>
         </div>
       </CardContent>
     </Card>
