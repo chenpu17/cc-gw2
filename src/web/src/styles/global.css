@@ -59,6 +59,17 @@
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
 .animate-fade-in  { animation: fadeIn 0.2s ease-out; }
 
+/* 尊重系统的 reduced-motion：静态状态与历史数据不应持续动画。实时指示器
+   本身仍会渲染，只是不再脉冲/滑动。 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 .motion-surface {
   transition-property: transform, box-shadow, border-color, background-color, color;
   transition-duration: 160ms;

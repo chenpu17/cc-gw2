@@ -159,6 +159,31 @@ for (const family of FAMILIES) {
   })
 }
 
+test('reduced-motion disables decorative animation', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.goto(`${harness.baseUrl()}/ui/`)
+  await expect(page.getByRole('heading', { level: 1 })).toBeVisible()
+
+  const durations = await page.evaluate(() => {
+    const probe = document.createElement('div')
+    probe.className = 'motion-surface animate-pulse'
+    document.body.appendChild(probe)
+    const style = getComputedStyle(probe)
+    const values = [style.transitionDuration, style.animationDuration].join(',')
+    probe.remove()
+    return values
+  })
+
+  // Every parsed duration (s or ms) must collapse to effectively zero.
+  const seconds = durations
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean)
+    .map((value) => (value.endsWith('ms') ? parseFloat(value) / 1000 : parseFloat(value)))
+  expect(seconds.length).toBeGreaterThan(0)
+  for (const value of seconds) expect(value).toBeLessThanOrEqual(0.001)
+})
+
 test('存储里的未知 skin 值被清洗回默认族', async ({ page }) => {
   await seedAndReload(page, { 'cc-gw-theme': 'light', 'cc-gw-skin': 'neon-2000' })
   await expect(page.locator('html')).toHaveAttribute('data-skin', 'minimal')
