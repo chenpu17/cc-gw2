@@ -19,7 +19,20 @@ export default {
     },
     compactFailure: '数据库整理失败：{{message}}',
     missingConfig: '未能加载配置，请刷新或稍后再试。',
-    authLoadFailure: '安全配置加载失败：{{message}}'
+    authLoadFailure: '安全配置加载失败：{{message}}',
+    partialSave: '{{failed}}保存失败，{{saved}}已保存。',
+    saveAllFailure: '有分段保存失败，请检查标红的导航项后重试。'
+  },
+  saveTasks: {
+    config: '服务配置',
+    auth: '访问安全'
+  },
+  saveBar: {
+    partialFailure: '有分段保存失败，请检查标红的导航项后重试。'
+  },
+  sectionGroups: {
+    service: '服务配置',
+    maintenance: '维护与文件'
   },
   unsaved: {
     title: '放弃未保存的设置？',
@@ -34,7 +47,9 @@ export default {
     security: '访问安全',
     billing: '计费',
     protocol: '协议配置',
-    jump: '跳转到'
+    jump: '跳转到',
+    unsavedBadge: '有未保存修改',
+    saveFailedBadge: '保存失败'
   },
   overview: {
     title: '当前运行概览',

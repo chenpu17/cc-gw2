@@ -25,6 +25,50 @@ test.afterAll(async () => {
   await harness.stop()
 })
 
+test('save-all reports per-section outcomes instead of one global result', async ({ page, request }) => {
+  const baseUrl = harness.baseUrl()
+  const configInfoResponse = await request.get(`${baseUrl}/api/config/info`)
+  expect(configInfoResponse.status()).toBe(200)
+  const originalRetention = Number((await configInfoResponse.json()).config.logRetentionDays ?? 30)
+  const nextRetention = originalRetention >= 365 ? 180 : originalRetention + 1
+
+  await page.goto(`${baseUrl}/ui/settings`)
+  const basicsSection = page.locator('#section-basics')
+  await basicsSection.locator('input[type="number"]').nth(1).fill(String(nextRetention))
+  // An invalid FX rate rejects the shared config/billing save task.
+  await page.locator('#section-billing input[type="number"]').first().fill('0')
+
+  // Section nav shows which drafts are pending; untouched sections stay clean.
+  await expect(page.getByTestId('settings-nav-dirty-section-basics').first()).toBeVisible()
+  await expect(page.getByTestId('settings-nav-dirty-section-billing').first()).toBeVisible()
+  await expect(page.getByTestId('settings-nav-dirty-section-protocol')).toHaveCount(0)
+
+  await page.getByRole('button', { name: '保存设置' }).click()
+  // The config task is rejected, and the failed sections are marked so a lone
+  // security/auth toast (when present) cannot imply that everything saved.
+  await expect(page.getByTestId('settings-nav-failed-section-basics').first()).toBeVisible()
+  await expect(page.getByTestId('settings-nav-failed-section-billing').first()).toBeVisible()
+  await expect(page.getByTestId('settings-nav-failed-section-protocol')).toHaveCount(0)
+  await expect(page.getByTestId('settings-save-bar')).toContainText('有分段保存失败')
+
+  const unchanged = await request.get(`${baseUrl}/api/config/info`)
+  expect(Number((await unchanged.json()).config.logRetentionDays ?? 30)).toBe(originalRetention)
+
+  // Editing the rejected draft turns the failure marker back into a plain
+  // unsaved marker (or clears it once the draft matches the saved config); a
+  // valid save clears it.
+  await page.locator('#section-billing input[type="number"]').first().fill('7.2')
+  await expect(page.getByTestId('settings-nav-failed-section-billing')).toHaveCount(0)
+  await expect(page.getByTestId('settings-nav-dirty-section-basics').first()).toBeVisible()
+
+  await page.getByRole('button', { name: '保存设置' }).click()
+  await expect(page.getByText(/系统配置已更新|配置已保存/)).toBeVisible()
+  await expect(page.getByTestId('settings-save-bar')).toHaveCount(0)
+
+  const updated = await request.get(`${baseUrl}/api/config/info`)
+  expect(Number((await updated.json()).config.logRetentionDays ?? 30)).toBe(nextRetention)
+})
+
 test('settings web ui preserves manual save flow and supports config, maintenance, and auth flows', async ({ page, request }) => {
   const baseUrl = harness.baseUrl()
   const configInfoResponse = await request.get(`${baseUrl}/api/config/info`)

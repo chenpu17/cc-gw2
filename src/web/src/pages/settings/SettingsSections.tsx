@@ -22,16 +22,28 @@ import { queryKeys } from '@/services/queryKeys'
 import { PageLoadingState } from '@/components/PageState'
 import { cn } from '@/lib/utils'
 import type { ApiError } from '@/services/api'
-import { LOG_LEVEL_OPTIONS, SETTINGS_SECTIONS, isLoopbackHost, type AuthFormErrors, type AuthFormState, type BillingFormErrors, type BillingFormState, type FormErrors, type FormState, type LogLevel } from './shared'
+import { LOG_LEVEL_OPTIONS, SETTINGS_SECTIONS, isLoopbackHost, type AuthFormErrors, type AuthFormState, type BillingFormErrors, type BillingFormState, type FormErrors, type FormState, type LogLevel, type SettingsSaveFailures, type SettingsSectionDirty } from './shared'
 
 export function SettingsSectionNav({
   activeSection,
+  dirtySections,
+  saveFailures,
   onSelectSection
 }: {
   activeSection: string
+  dirtySections: SettingsSectionDirty
+  saveFailures: SettingsSaveFailures
   onSelectSection: (id: string) => void
 }) {
   const { t } = useTranslation()
+
+  const sectionState = (section: (typeof SETTINGS_SECTIONS)[number]) => {
+    const dirty = Boolean(dirtySections[section.id])
+    // A failed marker only makes sense on a section that still has an unsaved
+    // edit; untouched sections sharing the same save request stay neutral.
+    const failed = Boolean(section.saveTask && saveFailures[section.saveTask] && dirty)
+    return { dirty, failed }
+  }
 
   return (
     <>
@@ -41,30 +53,60 @@ export function SettingsSectionNav({
             {t('settings.sections.jump')}
           </p>
           <div className="space-y-1.5">
-            {SETTINGS_SECTIONS.map((section, index) => (
-              <button
-                key={section.id}
-                type="button"
-                onClick={() => onSelectSection(section.id)}
-                className={cn(
-                  'flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm font-semibold transition-all duration-200',
-                  activeSection === section.id
-                    ? 'bg-secondary text-foreground'
-                    : 'text-muted-foreground hover:text-foreground'
-                )}
-              >
-                <span className={cn(
-                  'flex h-7 w-7 items-center justify-center rounded-lg text-[11px] font-semibold',
-                  activeSection === section.id
-                    ? 'bg-foreground text-background'
-                    : 'bg-secondary text-muted-foreground'
-                )}
-                >
-                  {index + 1}
-                </span>
-                <span>{t(section.labelKey)}</span>
-              </button>
-            ))}
+            {SETTINGS_SECTIONS.map((section, index) => {
+              const previous = SETTINGS_SECTIONS[index - 1]
+              const startsGroup = !previous || previous.groupKey !== section.groupKey
+              const { dirty, failed } = sectionState(section)
+              return (
+                <div key={section.id} className="space-y-1.5">
+                  {startsGroup ? (
+                    <p
+                      className={cn(
+                        'px-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/80',
+                        index === 0 ? 'mb-1' : 'mb-1 mt-3'
+                      )}
+                    >
+                      {t(`settings.sectionGroups.${section.groupKey}`)}
+                    </p>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => onSelectSection(section.id)}
+                    className={cn(
+                      'flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm font-semibold transition-all duration-200',
+                      activeSection === section.id
+                        ? 'bg-secondary text-foreground'
+                        : 'text-muted-foreground hover:text-foreground'
+                    )}
+                  >
+                    <span className={cn(
+                      'flex h-7 w-7 items-center justify-center rounded-lg text-[11px] font-semibold',
+                      activeSection === section.id
+                        ? 'bg-foreground text-background'
+                        : 'bg-secondary text-muted-foreground'
+                    )}
+                    >
+                      {index + 1}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate">{t(section.labelKey)}</span>
+                    {failed ? (
+                      <AlertCircle
+                        data-testid={`settings-nav-failed-${section.id}`}
+                        aria-label={t('settings.sections.saveFailedBadge')}
+                        className="h-3.5 w-3.5 shrink-0 text-destructive"
+                      />
+                    ) : dirty ? (
+                      <span
+                        data-testid={`settings-nav-dirty-${section.id}`}
+                        role="img"
+                        aria-label={t('settings.sections.unsavedBadge')}
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning"
+                      />
+                    ) : null}
+                  </button>
+                </div>
+              )
+            })}
           </div>
         </Card>
       </nav>
@@ -72,21 +114,42 @@ export function SettingsSectionNav({
       <div className="min-w-0 xl:hidden">
         <div className="overflow-x-auto pb-1">
           <div className="flex w-max gap-2 px-1">
-          {SETTINGS_SECTIONS.map((section) => (
-            <button
-              key={section.id}
-              type="button"
-              onClick={() => onSelectSection(section.id)}
-              className={cn(
-                'rounded-lg px-4 py-2 text-xs font-semibold transition-all duration-150',
-                activeSection === section.id
-                  ? 'bg-secondary text-foreground font-medium'
-                  : 'text-muted-foreground hover:text-foreground hover:bg-secondary/50'
-              )}
-            >
-              {t(section.labelKey)}
-            </button>
-          ))}
+          {SETTINGS_SECTIONS.map((section, index) => {
+            const { dirty, failed } = sectionState(section)
+            return (
+              <div key={section.id} className="flex items-center gap-2">
+                {index > 0 && SETTINGS_SECTIONS[index - 1].groupKey !== section.groupKey ? (
+                  <span aria-hidden className="h-6 w-px bg-border" />
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => onSelectSection(section.id)}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition-all duration-150',
+                    activeSection === section.id
+                      ? 'bg-secondary text-foreground font-medium'
+                      : 'text-muted-foreground hover:text-foreground hover:bg-secondary/50'
+                  )}
+                >
+                  {t(section.labelKey)}
+                  {failed ? (
+                    <AlertCircle
+                      data-testid={`settings-nav-failed-${section.id}`}
+                      aria-label={t('settings.sections.saveFailedBadge')}
+                      className="h-3 w-3 text-destructive"
+                    />
+                  ) : dirty ? (
+                    <span
+                      data-testid={`settings-nav-dirty-${section.id}`}
+                      role="img"
+                      aria-label={t('settings.sections.unsavedBadge')}
+                      className="h-1.5 w-1.5 rounded-full bg-warning"
+                    />
+                  ) : null}
+                </button>
+              </div>
+            )
+          })}
           </div>
         </div>
       </div>
@@ -907,12 +970,14 @@ export function CleanupSection({
 
 export function StickySettingsSaveBar({
   dirtyCount,
+  hasSaveFailure,
   protocolChangesPending,
   onReset,
   onSave,
   saving
 }: {
   dirtyCount: number
+  hasSaveFailure: boolean
   protocolChangesPending: boolean
   onReset: () => void
   onSave: () => void
@@ -925,11 +990,18 @@ export function StickySettingsSaveBar({
   }
 
   return (
-    <div className="sticky bottom-4 z-20 flex flex-col gap-3 rounded-xl bg-card border border-border px-6 py-5 shadow-[var(--surface-shadow-lg)] md:flex-row md:items-center md:justify-between">
+    <div
+      data-testid="settings-save-bar"
+      className="sticky bottom-4 z-20 flex flex-col gap-3 rounded-xl bg-card border border-border px-6 py-5 shadow-[var(--surface-shadow-lg)] md:flex-row md:items-center md:justify-between"
+    >
       <div className="space-y-1">
         <Badge variant="secondary">{t('settings.overview.unsavedCount', { count: dirtyCount })}</Badge>
-        <p className="text-sm text-muted-foreground">
-          {protocolChangesPending ? t('settings.toast.protocolRestartRequired') : t('modelManagement.actions.footerDirtyHint')}
+        <p className={cn('text-sm', hasSaveFailure ? 'text-destructive' : 'text-muted-foreground')}>
+          {hasSaveFailure
+            ? t('settings.saveBar.partialFailure')
+            : protocolChangesPending
+              ? t('settings.toast.protocolRestartRequired')
+              : t('modelManagement.actions.footerDirtyHint')}
         </p>
       </div>
       <div className="grid gap-2 sm:grid-cols-2 lg:flex lg:flex-wrap lg:items-center">

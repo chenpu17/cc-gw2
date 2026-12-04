@@ -68,6 +68,8 @@ export default function SettingsPage() {
           <div className="grid gap-6 xl:grid-cols-[200px_minmax(0,1fr)]">
             <SettingsSectionNav
               activeSection={state.activeSection}
+              dirtySections={state.sectionDirty}
+              saveFailures={state.saveFailures}
               onSelectSection={state.handleSectionClick}
             />
 
@@ -128,6 +130,7 @@ export default function SettingsPage() {
 
           <StickySettingsSaveBar
             dirtyCount={dirtyCount}
+            hasSaveFailure={state.saveFailures.config || state.saveFailures.auth}
             protocolChangesPending={state.protocolChangesPending}
             onReset={state.handleResetAll}
             onSave={() => void state.handleSaveAll()}

@@ -175,14 +175,23 @@ export function isLoopbackHost(host: string): boolean {
   return /^127\./.test(value)
 }
 
+/** The sections are grouped by what the user is trying to do, not by where the
+ *  card happens to sit: service settings are edited and saved together, while
+ *  file/cleanup tools are one-off maintenance actions with their own buttons. */
 export const SETTINGS_SECTIONS = [
-  { id: 'section-basics', labelKey: 'settings.sections.basics' },
-  { id: 'section-protocol', labelKey: 'settings.sections.protocol' },
-  { id: 'section-security', labelKey: 'settings.sections.security' },
-  { id: 'section-billing', labelKey: 'settings.sections.billing' },
-  { id: 'section-config-file', labelKey: 'settings.sections.configFile' },
-  { id: 'section-cleanup', labelKey: 'settings.sections.cleanup' }
+  { id: 'section-basics', labelKey: 'settings.sections.basics', groupKey: 'service', saveTask: 'config' },
+  { id: 'section-protocol', labelKey: 'settings.sections.protocol', groupKey: 'service', saveTask: 'config' },
+  { id: 'section-security', labelKey: 'settings.sections.security', groupKey: 'service', saveTask: 'auth' },
+  { id: 'section-billing', labelKey: 'settings.sections.billing', groupKey: 'service', saveTask: 'config' },
+  { id: 'section-config-file', labelKey: 'settings.sections.configFile', groupKey: 'maintenance', saveTask: null },
+  { id: 'section-cleanup', labelKey: 'settings.sections.cleanup', groupKey: 'maintenance', saveTask: null }
 ] as const
+
+export type SettingsSectionId = (typeof SETTINGS_SECTIONS)[number]['id']
+export type SettingsSaveTask = 'config' | 'auth'
+export type SettingsSaveResult = 'saved' | 'invalid' | 'failed' | 'skipped'
+export type SettingsSectionDirty = Partial<Record<SettingsSectionId, boolean>>
+export type SettingsSaveFailures = Record<SettingsSaveTask, boolean>
 
 export function deriveFormState(config: GatewayConfig): FormState {
   const legacyStore = config.storePayloads

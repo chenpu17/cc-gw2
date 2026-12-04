@@ -19,7 +19,20 @@ export default {
     },
     compactFailure: 'Database compact failed: {{message}}',
     missingConfig: 'Configuration not available. Refresh and try again.',
-    authLoadFailure: 'Failed to load security settings: {{message}}'
+    authLoadFailure: 'Failed to load security settings: {{message}}',
+    partialSave: '{{failed}} failed to save; {{saved}} was saved.',
+    saveAllFailure: 'Some sections failed to save. Check the flagged navigation items and retry.'
+  },
+  saveTasks: {
+    config: 'Service settings',
+    auth: 'Access security'
+  },
+  saveBar: {
+    partialFailure: 'Some sections failed to save. Check the flagged navigation items and retry.'
+  },
+  sectionGroups: {
+    service: 'Service settings',
+    maintenance: 'Maintenance & files'
   },
   unsaved: {
     title: 'Discard unsaved settings?',
@@ -34,7 +47,9 @@ export default {
     security: 'Access security',
     billing: 'Billing',
     protocol: 'Protocol Configuration',
-    jump: 'Jump to'
+    jump: 'Jump to',
+    unsavedBadge: 'Unsaved changes',
+    saveFailedBadge: 'Save failed'
   },
   overview: {
     title: 'Current snapshot',

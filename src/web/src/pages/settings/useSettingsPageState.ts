@@ -24,7 +24,10 @@ import {
   type BillingFormState,
   type FormErrors,
   type FormState,
-  type LogLevel
+  type LogLevel,
+  type SettingsSaveFailures,
+  type SettingsSaveResult,
+  type SettingsSectionDirty
 } from './shared'
 
 export function useSettingsPageState() {
@@ -156,6 +159,12 @@ export function useSettingsPageState() {
   })
   const [authErrors, setAuthErrors] = useState<AuthFormErrors>({})
   const [savingAuth, setSavingAuth] = useState(false)
+  // Per-save-task failures. A single config request saves basics, protocol and
+  // billing together, so a failure marks every section that depends on it.
+  const [saveFailures, setSaveFailures] = useState<SettingsSaveFailures>({
+    config: false,
+    auth: false
+  })
   const [billingForm, setBillingForm] = useState<BillingFormState>({
     displayCurrency: 'CNY',
     usdCnyRate: '7.2',
@@ -190,6 +199,19 @@ export function useSettingsPageState() {
     () => (initialForm ? JSON.stringify(form) !== JSON.stringify(initialForm) : false),
     [form, initialForm]
   )
+  const isBasicsDirty = useMemo(() => {
+    if (!initialForm) return false
+    const basicsFields: Array<keyof FormState> = [
+      'logRetentionDays',
+      'logExportTimeoutSeconds',
+      'storeRequestPayloads',
+      'storeResponsePayloads',
+      'logLevel',
+      'bodyLimitMb',
+      'enableRoutingFallback'
+    ]
+    return basicsFields.some((field) => form[field] !== initialForm[field])
+  }, [form, initialForm])
   const initialAuthForm = useMemo(
     () => (authSettings ? deriveAuthFormState(authSettings) : null),
     [authSettings]
@@ -226,6 +248,29 @@ export function useSettingsPageState() {
 
     return protocolFields.some((field) => form[field] !== initialForm[field])
   }, [form, initialForm])
+
+  const sectionDirty = useMemo<SettingsSectionDirty>(
+    () => ({
+      'section-basics': isBasicsDirty,
+      'section-protocol': protocolChangesPending,
+      'section-security': isAuthDirty,
+      'section-billing': isBillingDirty
+    }),
+    [isAuthDirty, isBasicsDirty, isBillingDirty, protocolChangesPending]
+  )
+
+  // A failed marker describes the draft that failed; editing it again turns it
+  // back into an ordinary unsaved change.
+  useEffect(() => {
+    setSaveFailures((previous) =>
+      previous.config ? { ...previous, config: false } : previous
+    )
+  }, [form, billingForm])
+  useEffect(() => {
+    setSaveFailures((previous) =>
+      previous.auth ? { ...previous, auth: false } : previous
+    )
+  }, [authForm])
 
   useEffect(() => {
     if (!configQuery.data) return
@@ -367,13 +412,20 @@ export function useSettingsPageState() {
     return !nextErrors.usdCnyRate && !hasRowErrors
   }, [billingForm, t])
 
-  const handleSave = useCallback(async () => {
+  const handleSave = useCallback(async (): Promise<SettingsSaveResult> => {
     if (!config) {
       pushToast({ title: t('settings.toast.loadFailure', { message: t('settings.toast.missingConfig') }), variant: 'error' })
-      return
+      setSaveFailures((previous) => ({ ...previous, config: true }))
+      return 'failed'
     }
-    if (!validate()) return
-    if (!validateBilling()) return
+    if (!validate()) {
+      setSaveFailures((previous) => ({ ...previous, config: true }))
+      return 'invalid'
+    }
+    if (!validateBilling()) {
+      setSaveFailures((previous) => ({ ...previous, config: true }))
+      return 'invalid'
+    }
 
     setSaving(true)
     try {
@@ -457,11 +509,15 @@ export function useSettingsPageState() {
         void queryClient.invalidateQueries({ queryKey: ['api-keys'] })
       }
       void configQuery.refetch()
+      setSaveFailures((previous) => ({ ...previous, config: false }))
+      return 'saved'
     } catch (error) {
       pushToast({
         title: t('settings.toast.saveFailure', { message: toApiError(error).message }),
         variant: 'error'
       })
+      setSaveFailures((previous) => ({ ...previous, config: true }))
+      return 'failed'
     } finally {
       setSaving(false)
     }
@@ -473,10 +529,14 @@ export function useSettingsPageState() {
     setBillingForm(deriveBillingFormState(config))
     setErrors({})
     setBillingErrors({})
+    setSaveFailures((previous) => ({ ...previous, config: false }))
   }, [config])
 
-  const handleAuthSave = useCallback(async () => {
-    if (!validateAuth()) return
+  const handleAuthSave = useCallback(async (): Promise<SettingsSaveResult> => {
+    if (!validateAuth()) {
+      setSaveFailures((previous) => ({ ...previous, auth: true }))
+      return 'invalid'
+    }
 
     setSavingAuth(true)
     try {
@@ -499,7 +559,11 @@ export function useSettingsPageState() {
         setAuthErrors({})
       }
       void authQuery.refetch()
+      setSaveFailures((previous) => ({ ...previous, auth: false }))
+      return 'saved'
     } catch {
+      setSaveFailures((previous) => ({ ...previous, auth: true }))
+      return 'failed'
     } finally {
       setSavingAuth(false)
     }
@@ -509,16 +573,37 @@ export function useSettingsPageState() {
     if (!authSettings) return
     setAuthForm(deriveAuthFormState(authSettings))
     setAuthErrors({})
+    setSaveFailures((previous) => ({ ...previous, auth: false }))
   }, [authSettings])
 
   const handleSaveAll = useCallback(async () => {
-    if (isConfigDirty || isBillingDirty) {
-      await handleSave()
+    const configNeeded = isConfigDirty || isBillingDirty
+    const authNeeded = isAuthDirty
+    if (!configNeeded && !authNeeded) return
+
+    const configResult = configNeeded ? await handleSave() : 'skipped'
+    const authResult = authNeeded ? await handleAuthSave() : 'skipped'
+    const configFailed = configResult === 'failed' || configResult === 'invalid'
+    const authFailed = authResult === 'failed' || authResult === 'invalid'
+
+    // Saving is intentionally per task: a rejected billing draft must not stop
+    // access-security changes from being applied. Say so instead of letting a
+    // lone success toast imply that everything was saved.
+    const partialSave = configNeeded && authNeeded && configFailed !== authFailed
+    if (partialSave) {
+      pushToast({
+        title: t('settings.toast.partialSave', {
+          failed: t(configFailed ? 'settings.saveTasks.config' : 'settings.saveTasks.auth'),
+          saved: t(configFailed ? 'settings.saveTasks.auth' : 'settings.saveTasks.config')
+        }),
+        variant: 'error'
+      })
+      return
     }
-    if (isAuthDirty) {
-      await handleAuthSave()
+    if (!partialSave && (configResult === 'invalid' || authResult === 'invalid')) {
+      pushToast({ title: t('settings.toast.saveAllFailure'), variant: 'error' })
     }
-  }, [handleAuthSave, handleSave, isAuthDirty, isBillingDirty, isConfigDirty])
+  }, [handleAuthSave, handleSave, isAuthDirty, isBillingDirty, isConfigDirty, pushToast, t])
 
   const handleResetAll = useCallback(() => {
     handleReset()
@@ -632,8 +717,10 @@ export function useSettingsPageState() {
     needsPassword,
     protocolSummaryLabel,
     protocolChangesPending,
+    saveFailures,
     saving,
     savingAuth,
+    sectionDirty,
     sectionRefs,
     setAuthForm,
     setConfirmCleanupOpen,
