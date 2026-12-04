@@ -76,7 +76,17 @@ export async function waitForVisualReady(page: Page, anchor: Locator): Promise<v
 export interface SnapshotOptions {
   /** Capture the whole page, below the fold included (injects the unroll below). */
   fullPage?: boolean
-  /** Per-pixel diff tolerance override; defaults to 0.015 (1.5%). */
+  /**
+   * Per-pixel diff tolerance override; defaults to 0.002 (0.2%).
+   *
+   * 0.2% is deliberately much tighter than the old 1.5%: Playwright counts a
+   * pixel only when its perceptual (YIQ) distance crosses a threshold, so a
+   * wholesale layout swap can hide under 1.5% — the log detail modal → right
+   * inspector move changed ~68% of raw RGB pixels but passed at 1.5%. Two full
+   * visual-matrix runs (80 snaps, all projects/families) were stable at 0.2%,
+   * so keep the net tight; use an explicit override for genuinely volatile
+   * surfaces instead of loosening this default.
+   */
   maxDiffPixelRatio?: number
 }
 
@@ -151,7 +161,7 @@ export async function expectPageSnapshot(page: Page, name: string, options: Snap
     fullPage: options.fullPage ?? false,
     // The env override exists only for drift probing (`VISUAL_MAX_DIFF_PIXEL_RATIO=0.000001`);
     // the default is unchanged.
-    maxDiffPixelRatio: options.maxDiffPixelRatio ?? Number(process.env.VISUAL_MAX_DIFF_PIXEL_RATIO ?? 0.015),
+    maxDiffPixelRatio: options.maxDiffPixelRatio ?? Number(process.env.VISUAL_MAX_DIFF_PIXEL_RATIO ?? 0.002),
   })
 }
 

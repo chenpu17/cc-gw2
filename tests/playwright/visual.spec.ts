@@ -75,8 +75,8 @@ test('landing visual shell stays aligned with product-site baseline', async ({ p
   // bumps don't churn this baseline (layout/colors stay fully compared).
   await hideVolatileVisualValues(page)
   // landing 基线是主题钉住机制的绊线（docs/webui-theme-system.md）：skin 渗透或
-  // 字体栈漂移都会立刻体现在像素上，零容差才拦得住 —— 1.5% 的全局默认恰好容得下
-  // 一整个 hero 字形漂移（实测 1.33%），会让中毒基线永远"通过"而不被重写。
+  // 字体栈漂移都会立刻体现在像素上，零容差才拦得住 —— 即使全局默认已收紧到
+  // 0.2%，整块 hero 字形漂移仍可能藏在局部空白里，这里保持零容差。
   await expectPageSnapshot(page, 'landing-page.png', { maxDiffPixelRatio: 0 })
 })
 
@@ -130,7 +130,7 @@ test('api keys visual shell stays aligned with redesign baseline', async ({ page
     await hideVolatileVisualValues(page)
 
     // The snapshot alone cannot guard this: one button is ~1324 px = 0.077% of
-    // the image, well under the 1.5% tolerance, so reverting the variant to
+    // the image, still under the 0.2% tolerance, so reverting the variant to
     // `enabled ? 'outline' : 'default'` would still pass. Assert the computed
     // fill instead — the off-state toggle must not carry the primary accent.
     const toggle = page.locator('[data-testid="api-key-toggle"]:visible').first()

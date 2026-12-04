@@ -144,7 +144,6 @@ test.describe.serial('@overlay-only overlay open states', () => {
     await expect(advanced).toHaveScreenshot('overlay-provider-advanced.png', {
       animations: 'disabled',
       caret: 'hide',
-      maxDiffPixelRatio: 0.015,
     })
   })
 
