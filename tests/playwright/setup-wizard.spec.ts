@@ -80,6 +80,36 @@ test('setup wizard takes a new provider through routing and a copyable Claude Co
   expect(copiedConfig).toMatch(/export ANTHROPIC_API_KEY=\S+/)
   expect(copiedConfig).not.toContain('<your-api-key>')
 
+  // 复制的配置必须真的可用：用它向网关发一条 Anthropic Messages 请求，
+  // 验证「Keys 放行 + 路由命中 + 上游转发」整条链路，而不是只检查文本。
+  const snippetBase = copiedConfig.match(/export ANTHROPIC_BASE_URL=(\S+)/)?.[1]
+  const snippetKey = copiedConfig.match(/export ANTHROPIC_API_KEY=(\S+)/)?.[1]
+  expect(snippetBase).toBeTruthy()
+  expect(snippetKey).toBeTruthy()
+  const firstRequest = await request.post(`${snippetBase}/v1/messages`, {
+    headers: {
+      'content-type': 'application/json',
+      'anthropic-version': '2023-06-01',
+      'x-api-key': snippetKey!
+    },
+    data: {
+      model: 'claude-sonnet-4-5-20250929',
+      max_tokens: 32,
+      messages: [{ role: 'user', content: 'verify the copied config works' }]
+    }
+  })
+  expect(firstRequest.status()).toBe(200)
+  const firstResponse = await firstRequest.json()
+  expect(firstResponse.content?.[0]?.type).toBe('text')
+  expect(firstResponse.content?.[0]?.text).toEqual(expect.any(String))
+  expect(firstResponse.content[0].text.length).toBeGreaterThan(0)
+  // 上游确实收到了转换后的请求，且模型来自刚保存的路由目标。
+  expect(
+    harness.stubRequests().some(
+      (record) => record.path === '/v1/chat/completions' && record.model === 'stub-model'
+    )
+  ).toBeTruthy()
+
   // 完成回到总览，冷启动表单不再阻塞首屏。
   await page.getByRole('button', { name: '完成', exact: true }).click()
   await expect(page.getByRole('heading', { name: '仪表盘', level: 1 })).toBeVisible()
