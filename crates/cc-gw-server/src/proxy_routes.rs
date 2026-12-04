@@ -13,6 +13,33 @@ const ERROR_SOURCE_UPSTREAM: &str = "upstream";
 /// passthrough requests must not use it — it would kill legitimate long streams.
 const UPSTREAM_NON_STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// Response-header (time-to-first-byte) budget for streaming upstream attempts.
+/// It bounds connect/TLS plus the wait for response headers, so one backend that
+/// accepts the connection but never answers cannot stall the serial aggregate
+/// failover chain. It intentionally does not bound the SSE body lifetime; that
+/// is covered by the per-chunk idle timeout below. 120s leaves room for long
+/// prompts to begin generating while failing fast enough to matter for failover.
+/// Override with `CC_GW_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS`; `0` disables the
+/// header budget entirely.
+const DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECONDS: u64 = 120;
+const UPSTREAM_RESPONSE_HEADER_TIMEOUT_ENV: &str = "CC_GW_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS";
+
+/// Parse the response-header budget. Unset/invalid values fall back to the
+/// default; `0` (or any value that yields a zero duration) disables it.
+fn upstream_response_header_timeout_from_value(raw: Option<&str>) -> Option<std::time::Duration> {
+    let seconds = raw
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECONDS);
+    (seconds > 0).then(|| std::time::Duration::from_secs(seconds))
+}
+
+fn upstream_response_header_timeout() -> Option<std::time::Duration> {
+    let raw = std::env::var(UPSTREAM_RESPONSE_HEADER_TIMEOUT_ENV).ok();
+    upstream_response_header_timeout_from_value(raw.as_deref())
+}
+
 /// Default for the per-chunk idle timeout on streaming forwards: an upstream
 /// that stops sending bytes mid-stream for this long is treated as hung and
 /// the stream is terminated (override via `upstreamStreamIdleTimeoutSeconds`).
@@ -280,10 +307,102 @@ struct SelectedCandidate {
     upstream_stream: bool,
     backend_key: String,
     policy: FailoverPolicy,
+    /// When the forwarded attempt behind this response began. Success is only
+    /// allowed to clear failures that predate it, so a late-completing stream
+    /// cannot wipe a cooldown another request just tripped.
+    attempt_started_at_ms: i64,
     /// Signed identity of the backend this response came from, reused for
     /// request-side signature decoding and response-side signature encoding so
     /// a round-trip validates even after failover.
     reasoning_context: ReasoningSignatureContext,
+}
+
+/// Backend-health side effects for one streaming attempt. Kept separate from
+/// logging so the health state tracks the request's real terminal state:
+/// a dropped (client-cancelled) stream records neither success nor failure,
+/// and a completed stream records exactly one terminal outcome.
+#[derive(Clone)]
+struct StreamBackendHealth {
+    registry: Arc<BackendHealthRegistry>,
+    backend_key: String,
+    policy: FailoverPolicy,
+    attempt_started_at_ms: i64,
+    /// The handshake status that let this attempt through. If the policy counts
+    /// it as a failure the loop already recorded one, so the completion path
+    /// must not clear it. This only matters for configured 2xx/3xx triggers.
+    handshake_status: u16,
+}
+
+impl StreamBackendHealth {
+    fn new(state: &AppState, candidate: &SelectedCandidate, handshake_status: u16) -> Self {
+        Self {
+            registry: state.backend_health.clone(),
+            backend_key: candidate.backend_key.clone(),
+            policy: candidate.policy,
+            attempt_started_at_ms: candidate.attempt_started_at_ms,
+            handshake_status,
+        }
+    }
+
+    fn record_success(&self) {
+        if handshake_status_suppresses_success(&self.policy, self.handshake_status) {
+            return;
+        }
+        self.registry.record_success_for_attempt(
+            &self.backend_key,
+            self.attempt_started_at_ms,
+            now_millis(),
+        );
+    }
+
+    fn record_failure(&self) {
+        self.registry
+            .record_failure(&self.backend_key, &self.policy, now_millis());
+    }
+}
+
+/// Whether the failover loop already recorded a failure for this attempt's
+/// handshake status. A configured trigger on a 2xx/3xx makes the "success"
+/// completion path a double record that would immediately undo the failure.
+fn handshake_status_suppresses_success(policy: &FailoverPolicy, handshake_status: u16) -> bool {
+    policy.triggers.contains(handshake_status)
+}
+
+/// Decide the backend-health consequence of a completed non-stream attempt.
+///
+/// The handshake status was already judged by the failover loop, which records
+/// a failure for trigger statuses and never selects them otherwise. So only a
+/// failure that shows up after the body was consumed is new information — and
+/// only for statuses the policy counts. A non-trigger 4xx stays neutral: it
+/// says nothing about backend health and must not clear an existing failure
+/// count. Only a fully successful body counts as a success, and a
+/// gateway-sourced failure (e.g. the non-stream materialization cap) must never
+/// blame the backend.
+fn record_non_stream_backend_health(
+    registry: &BackendHealthRegistry,
+    candidate: &SelectedCandidate,
+    upstream_status: u16,
+    final_status: u16,
+    detected_error_source: Option<&str>,
+    now_ms: i64,
+) {
+    if upstream_status >= 400 {
+        return;
+    }
+    if final_status < 400 {
+        if !handshake_status_suppresses_success(&candidate.policy, upstream_status) {
+            registry.record_success_for_attempt(
+                &candidate.backend_key,
+                candidate.attempt_started_at_ms,
+                now_ms,
+            );
+        }
+    } else if detected_error_source == Some(ERROR_SOURCE_GATEWAY) {
+        // The gateway failed while buffering/converting, so the backend's
+        // health is unknown — do not trip its cooldown.
+    } else if candidate.policy.triggers.contains(final_status) {
+        registry.record_failure(&candidate.backend_key, &candidate.policy, now_ms);
+    }
 }
 
 /// Emit the `provider_failover` gateway event documenting a degraded chain:
@@ -1551,12 +1670,24 @@ fn retry_body_without_metadata_or_tool_choice(body: &Value) -> Option<Value> {
     if before == after { None } else { Some(retry) }
 }
 
+/// Only structural request errors can be repaired by rewriting the request
+/// body. Auth/billing/not-found/rate-limit responses and 5xx outages are
+/// unrelated to the body shape, so a downgraded retry would add upstream cost
+/// and latency; worse, a transient failure that recovers on the retry would
+/// permanently cache the lossy mode. Those statuses fall through to the
+/// existing aggregate trigger/failover handling untouched.
+fn is_openai_compatibility_retryable_status(status: u16) -> bool {
+    matches!(status, 400 | 422)
+}
+
 fn openai_compatibility_cache_key(
     provider_id: &str,
+    base_url: &str,
     target_protocol: ProviderProtocol,
     model_id: &str,
     declares_tools: bool,
     uses_reasoning_tokens: bool,
+    config_revision: u64,
 ) -> String {
     let protocol = provider_protocol_name(target_protocol);
     let tools = if declares_tools { "tools" } else { "no-tools" };
@@ -1565,7 +1696,12 @@ fn openai_compatibility_cache_key(
     } else {
         "no-reasoning"
     };
-    format!("{provider_id}:{protocol}:{model_id}:{tools}:{reasoning}")
+    // The base URL and config revision are part of the identity: a learned
+    // mode must not leak across providers that happen to share an id, and a
+    // provider edit (new URL/credentials/model) must invalidate it immediately.
+    format!(
+        "{provider_id}:{base_url}:{protocol}:{model_id}:{tools}:{reasoning}:rev{config_revision}"
+    )
 }
 
 /// Build the signed reasoning-signature context for one resolved candidate.
@@ -1601,17 +1737,21 @@ fn provider_protocol_name(protocol: ProviderProtocol) -> &'static str {
 fn cached_openai_compatibility_mode(
     state: &AppState,
     provider_id: &str,
+    base_url: &str,
     target_protocol: ProviderProtocol,
     model_id: &str,
     declares_tools: bool,
     uses_reasoning_tokens: bool,
+    config_revision: u64,
 ) -> OpenAiCompatibilityMode {
     let key = openai_compatibility_cache_key(
         provider_id,
+        base_url,
         target_protocol,
         model_id,
         declares_tools,
         uses_reasoning_tokens,
+        config_revision,
     );
     state
         .openai_compatibility_modes
@@ -1624,10 +1764,12 @@ fn cached_openai_compatibility_mode(
 fn remember_openai_compatibility_mode(
     state: &AppState,
     provider_id: &str,
+    base_url: &str,
     target_protocol: ProviderProtocol,
     model_id: &str,
     declares_tools: bool,
     uses_reasoning_tokens: bool,
+    config_revision: u64,
     mode: OpenAiCompatibilityMode,
 ) {
     if mode == OpenAiCompatibilityMode::Standard {
@@ -1635,10 +1777,12 @@ fn remember_openai_compatibility_mode(
     }
     let key = openai_compatibility_cache_key(
         provider_id,
+        base_url,
         target_protocol,
         model_id,
         declares_tools,
         uses_reasoning_tokens,
+        config_revision,
     );
     if let Ok(mut entries) = state.openai_compatibility_modes.lock() {
         entries.insert(key, mode);
@@ -1985,7 +2129,7 @@ pub(super) async fn proxy_standard_request(
     } else {
         encrypt_secret(&state.paths.home_dir, &api_key_context.provided_key).ok()
     };
-    let config = config_snapshot(&state);
+    let (config, config_revision) = config_snapshot_with_revision(&state);
     let request_payload_storage = request_payload_storage_enabled(&config);
     let mut client_request_payload = if request_payload_storage {
         serde_json::to_string(&body).ok()
@@ -2031,6 +2175,12 @@ pub(super) async fn proxy_standard_request(
         protocol != ProviderProtocol::AnthropicMessages || thinking_explicitly_enabled(&body);
     let allow_anthropic_reasoning_fallback = !sanitize_classifier_response;
     let upstream_timeout = (!stream).then_some(UPSTREAM_NON_STREAM_TIMEOUT);
+    // Streaming attempts get a separate time-to-first-byte guard: headers are
+    // expected before generation starts, and the aggregate failover loop is
+    // serial. Non-streaming attempts (including non-stream-via-stream) keep
+    // only the whole-request timeout above because their headers legitimately
+    // arrive after the full body has been generated.
+    let upstream_response_header_timeout = stream.then(upstream_response_header_timeout).flatten();
     let upstream_query = query.clone();
 
     // Serial failover across the route's candidate chain. Non-aggregated
@@ -2288,10 +2438,12 @@ pub(super) async fn proxy_standard_request(
             let cached = cached_openai_compatibility_mode(
                 &state,
                 &target.provider_id,
+                &target.provider.base_url,
                 target_protocol,
                 &target.model_id,
                 request_declares_tools,
                 request_uses_reasoning_tokens,
+                config_revision,
             );
             if request_declares_tools && cached == OpenAiCompatibilityMode::Compatibility {
                 OpenAiCompatibilityMode::ToolHistoryCompatibility
@@ -2361,6 +2513,7 @@ pub(super) async fn proxy_standard_request(
                 gemini_action: gemini_action.map(ToString::to_string),
             },
             upstream_timeout,
+            upstream_response_header_timeout,
         )
         .await
         {
@@ -2398,7 +2551,7 @@ pub(super) async fn proxy_standard_request(
                 target_protocol,
                 ProviderProtocol::OpenAiChatCompletions | ProviderProtocol::OpenAiResponses
             )
-            && response.status().as_u16() >= 400
+            && is_openai_compatibility_retryable_status(response.status().as_u16())
         {
             for (retry_mode, retry_body) in retry_bodies_for_openai_compatibility(
                 &converted_request_body,
@@ -2435,6 +2588,7 @@ pub(super) async fn proxy_standard_request(
                         gemini_action: gemini_action.map(ToString::to_string),
                     },
                     upstream_timeout,
+                    upstream_response_header_timeout,
                 )
                 .await
                 {
@@ -2443,10 +2597,12 @@ pub(super) async fn proxy_standard_request(
                         remember_openai_compatibility_mode(
                             &state,
                             &target.provider_id,
+                            &target.provider.base_url,
                             target_protocol,
                             &target.model_id,
                             request_declares_tools,
                             request_uses_reasoning_tokens,
+                            config_revision,
                             retry_mode,
                         );
                         record_and_broadcast_event(
@@ -2525,6 +2681,7 @@ pub(super) async fn proxy_standard_request(
             upstream_stream,
             backend_key,
             policy: *policy,
+            attempt_started_at_ms: attempt_started_at,
             reasoning_context: reasoning_context.clone(),
         };
         let status = response.status().as_u16();
@@ -2555,9 +2712,10 @@ pub(super) async fn proxy_standard_request(
             continue;
         }
 
-        state
-            .backend_health
-            .record_success(&candidate.backend_key, now_millis());
+        // A non-trigger status only means the handshake did not fail. Success
+        // is recorded once the response body reaches a real terminal state
+        // (see the dispatch below / the streaming closures), so a 200 that is
+        // followed by a truncated or failed stream cannot clear a cooldown.
         attempts.push(FailoverAttempt {
             provider_id: target.provider_id.clone(),
             model_id: target.model_id.clone(),
@@ -2758,6 +2916,10 @@ pub(super) async fn proxy_standard_request(
                 finalizer.disarm();
             }
         }
+        // The handshake status is judged before consuming the body; the
+        // dispatch paths record health from the real terminal state.
+        let upstream_status = response.status().as_u16();
+        let stream_backend_health = StreamBackendHealth::new(&state, &candidate, upstream_status);
         if upstream_stream && !stream {
             let (
                 result,
@@ -2767,6 +2929,7 @@ pub(super) async fn proxy_standard_request(
                 response_status,
                 ttft_ms,
                 materialization_error,
+                detected_error_source,
             ) = into_materialized_stream_response(
                 response,
                 protocol,
@@ -2783,26 +2946,27 @@ pub(super) async fn proxy_standard_request(
             .await;
             let latency_ms = elapsed_millis_since(started_instant, std::time::Instant::now());
             let status_code = response_status.as_u16() as i64;
-            // A 200 handshake whose stream turned out to carry an error
-            // event still means the backend is unhealthy — record it so
-            // the next request skips this backend (in-request failover is
-            // not attempted here; the error is passed through as today).
-            if candidate.policy.triggers.contains(response_status.as_u16()) {
-                state.backend_health.record_failure(
-                    &candidate.backend_key,
-                    &candidate.policy,
-                    now_millis(),
-                );
-            }
+            // A 200 handshake whose stream turned out to be truncated or to
+            // carry an error event still means the backend is unhealthy —
+            // record it so the next request skips this backend (in-request
+            // failover is not attempted here; the error is passed through as
+            // today). Only a complete, successful materialization counts as
+            // a success.
+            record_non_stream_backend_health(
+                &state.backend_health,
+                &candidate,
+                upstream_status,
+                response_status.as_u16(),
+                detected_error_source.as_deref(),
+                now_millis(),
+            );
             if let Some(log_id) = request_log_id {
                 // A materialization cap breach is a gateway-side failure, not
                 // an upstream status; record the message and blame the gateway
-                // so the truncation is unmistakable in the logs UI.
-                let error_source = if materialization_error.is_some() {
-                    Some(ERROR_SOURCE_GATEWAY.to_string())
-                } else {
-                    upstream_error_source_for_status(status_code)
-                };
+                // so the truncation is unmistakable in the logs UI. A
+                // truncated upstream stream blames the upstream instead.
+                let error_source =
+                    detected_error_source.or_else(|| upstream_error_source_for_status(status_code));
                 let update = RequestLogUpdate {
                     latency_ms: Some(latency_ms),
                     status_code: Some(status_code),
@@ -2889,6 +3053,7 @@ pub(super) async fn proxy_standard_request(
                 allow_anthropic_reasoning_fallback,
                 network_recorder.clone(),
                 streaming_log_context,
+                stream_backend_health,
                 Some(activity_guard),
             )
             .await
@@ -2898,6 +3063,7 @@ pub(super) async fn proxy_standard_request(
                 target_protocol,
                 network_recorder.clone(),
                 streaming_log_context,
+                stream_backend_health,
                 Some(activity_guard),
             )
             .await
@@ -2916,6 +3082,14 @@ pub(super) async fn proxy_standard_request(
                 )
                 .await;
             let status_code = result.status().as_u16() as i64;
+            record_non_stream_backend_health(
+                &state.backend_health,
+                &candidate,
+                upstream_status,
+                status_code as u16,
+                None,
+                now_millis(),
+            );
             let latency_ms = elapsed_millis_since(started_instant, std::time::Instant::now());
             if let Some(log_id) = request_log_id {
                 let update = RequestLogUpdate {
@@ -2989,6 +3163,14 @@ pub(super) async fn proxy_standard_request(
             let (result, usage, response_payload) =
                 into_proxy_response(response, !stream, network_recorder.clone()).await;
             let status_code = result.status().as_u16() as i64;
+            record_non_stream_backend_health(
+                &state.backend_health,
+                &candidate,
+                upstream_status,
+                status_code as u16,
+                None,
+                now_millis(),
+            );
             let latency_ms = elapsed_millis_since(started_instant, std::time::Instant::now());
             if let Some(log_id) = request_log_id {
                 let update = RequestLogUpdate {
@@ -3225,6 +3407,18 @@ where
     MaterializeCollectOutcome::Complete(collected)
 }
 
+/// Whether a stream that failed mid-read already delivered a complete terminal
+/// event. The streaming paths tolerate a tail read error after the terminal
+/// event (upstream closed without the HTTP chunk terminator, or the idle
+/// timeout fired during close); materialization must do the same instead of
+/// returning a 502 for a body it can fully reconstruct.
+fn partial_stream_counts_as_complete(protocol: ProviderProtocol, partial: &[u8]) -> bool {
+    let mut observer = SseStreamObserver::new(protocol);
+    observer.push(&String::from_utf8_lossy(partial));
+    observer.finish();
+    observer.is_complete() && observer.error_event().is_none()
+}
+
 async fn into_materialized_stream_response(
     response: reqwest::Response,
     request_protocol: ProviderProtocol,
@@ -3245,6 +3439,9 @@ async fn into_materialized_stream_response(
     StatusCode,
     Option<i64>,
     Option<String>,
+    // Error source for the log row when the failure was detected on the
+    // gateway side (materialization cap); `None` means "derive from status".
+    Option<String>,
 ) {
     let status = response.status();
     let headers = response.headers().clone();
@@ -3263,6 +3460,7 @@ async fn into_materialized_stream_response(
                 response_payload.clone(),
                 response_payload,
                 result_status,
+                None,
                 None,
                 None,
             );
@@ -3286,6 +3484,7 @@ async fn into_materialized_stream_response(
             upstream_payload,
             response_payload,
             result_status,
+            None,
             None,
             None,
         );
@@ -3345,29 +3544,46 @@ async fn into_materialized_stream_response(
                 StatusCode::BAD_GATEWAY,
                 first_token_ms(first_token_at),
                 Some(message),
+                Some(ERROR_SOURCE_GATEWAY.to_string()),
             );
         }
         MaterializeCollectOutcome::StreamFailed { partial, error } => {
-            let raw_stream = String::from_utf8_lossy(&partial).to_string();
-            let payload = protocol_error_payload(
-                request_protocol,
-                &format!("failed to read upstream stream: {error}"),
-            );
-            let (result, client_payload) = build_json_response(
-                StatusCode::BAD_GATEWAY,
-                &headers,
-                &payload,
-                &network_recorder,
-            );
-            return (
-                result,
-                None,
-                Some(raw_stream),
-                client_payload,
-                StatusCode::BAD_GATEWAY,
-                first_token_ms(first_token_at),
-                None,
-            );
+            // A read error after the protocol terminal event is only a
+            // transport tail failure (no chunk terminator, or the idle timeout
+            // during close). The body is already complete, so materialize it
+            // and record the warning exactly like the streaming paths do.
+            if partial_stream_counts_as_complete(target_protocol, &partial) {
+                tracing::warn!(
+                    provider = provider_id,
+                    model = requested_model,
+                    error = %error,
+                    "ignoring upstream stream read error after terminal SSE event"
+                );
+                partial
+            } else {
+                let raw_stream = String::from_utf8_lossy(&partial).to_string();
+                let message = format!("failed to read upstream stream: {error}");
+                let payload = protocol_error_payload(request_protocol, &message);
+                let (result, client_payload) = build_json_response(
+                    StatusCode::BAD_GATEWAY,
+                    &headers,
+                    &payload,
+                    &network_recorder,
+                );
+                // The observer already consumed every collected byte, so any
+                // usage the upstream reported before the read failure is
+                // available — log it instead of pretending no tokens arrived.
+                return (
+                    result,
+                    observer.observed_usage_stats(),
+                    Some(raw_stream),
+                    client_payload,
+                    StatusCode::BAD_GATEWAY,
+                    first_token_ms(first_token_at),
+                    Some(message),
+                    None,
+                );
+            }
         }
     };
 
@@ -3398,6 +3614,34 @@ async fn into_materialized_stream_response(
             error_status,
             first_token_ms(first_token_at),
             None,
+            None,
+        );
+    }
+
+    // A clean EOF without a protocol terminal event is a truncated upstream
+    // stream. Materializing it would fabricate a complete non-stream response
+    // out of partial deltas (and tool arguments), so reject it instead.
+    let mut terminal_probe = SseStreamObserver::new(target_protocol);
+    terminal_probe.push(&raw_stream);
+    terminal_probe.finish();
+    if !terminal_probe.is_complete() {
+        let message = "upstream stream ended without terminal event".to_string();
+        let payload = protocol_error_payload(request_protocol, &message);
+        let (result, client_payload) = build_json_response(
+            StatusCode::BAD_GATEWAY,
+            &headers,
+            &payload,
+            &network_recorder,
+        );
+        return (
+            result,
+            observer.observed_usage_stats(),
+            Some(raw_stream),
+            client_payload,
+            StatusCode::BAD_GATEWAY,
+            first_token_ms(first_token_at),
+            Some(message),
+            None,
         );
     }
 
@@ -3419,6 +3663,7 @@ async fn into_materialized_stream_response(
             client_payload,
             StatusCode::BAD_GATEWAY,
             first_token_ms(first_token_at),
+            None,
             None,
         );
     };
@@ -3443,6 +3688,7 @@ async fn into_materialized_stream_response(
                 client_payload,
                 StatusCode::BAD_GATEWAY,
                 first_token_ms(first_token_at),
+                None,
                 None,
             );
         }
@@ -3492,9 +3738,11 @@ async fn into_materialized_stream_response(
         status,
         first_token_ms(first_token_at),
         None,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn into_streaming_converted_response(
     response: reqwest::Response,
     request_protocol: ProviderProtocol,
@@ -3506,6 +3754,7 @@ async fn into_streaming_converted_response(
     allow_anthropic_reasoning_fallback: bool,
     network_recorder: NetworkByteRecorder,
     log_context: Option<StreamingLogContext>,
+    backend_health: StreamBackendHealth,
     activity_guard: Option<RequestActivityGuard>,
 ) -> Response {
     let status = response.status();
@@ -3651,12 +3900,16 @@ async fn into_streaming_converted_response(
                         "upstream stream idle timeout after {}s",
                         idle_timeout.as_secs()
                     );
-                    if observer.is_complete() {
+                    // A tail network error after a NATURAL terminal event is
+                    // still a success; an explicit SSE error event is not.
+                    if observer.is_complete() && observer.error_event().is_none() {
+                        backend_health.record_success();
                         finalizer.record_usage(observer.observed_usage_stats());
                         finalizer.finish().await;
                         tracing::warn!(error = %message, "ignoring idle timeout after terminal SSE event");
                         return;
                     }
+                    backend_health.record_failure();
                     finalizer.record_error_detail(build_error_detail(
                         "upstream",
                         Some(message.clone()),
@@ -3721,12 +3974,16 @@ async fn into_streaming_converted_response(
                 Ok(None) => break,
                 Err(error) => {
                     let message = format!("upstream stream read failed: {error}");
-                    if observer.is_complete() {
+                    // A tail network error after a NATURAL terminal event is
+                    // still a success; an explicit SSE error event is not.
+                    if observer.is_complete() && observer.error_event().is_none() {
+                        backend_health.record_success();
                         finalizer.record_usage(observer.observed_usage_stats());
                         finalizer.finish().await;
                         tracing::warn!(error = %message, "ignoring upstream stream read error after terminal SSE event");
                         return;
                     }
+                    backend_health.record_failure();
                     finalizer.record_error_detail(build_error_detail(
                         "upstream",
                         Some(message.clone()),
@@ -3778,6 +4035,7 @@ async fn into_streaming_converted_response(
                     )
                 });
             let status = upstream_error_status(code.as_deref(), &message);
+            backend_health.record_failure();
             finalizer.record_usage(observer.observed_usage_stats());
             finalizer.record_error_detail(build_error_detail(
                 "upstream",
@@ -3794,12 +4052,44 @@ async fn into_streaming_converted_response(
             return;
         }
 
+        // A clean EOF without any protocol terminal event (message_stop,
+        // finish_reason, response.completed, …) is a truncated upstream
+        // stream, not a success: the transformer's finish() would synthesize
+        // a happy ending for partial text / tool arguments. Emit exactly one
+        // protocol-appropriate error frame and record the failure instead.
+        if !observer.is_complete() {
+            let message = "upstream stream ended without terminal event".to_string();
+            backend_health.record_failure();
+            finalizer.record_usage(observer.observed_usage_stats());
+            finalizer.record_error_detail(build_error_detail(
+                "upstream",
+                Some(message.clone()),
+                Some(StatusCode::BAD_GATEWAY.as_u16() as i64),
+                None,
+                None,
+            ));
+            let frame = sse_error_frame(
+                request_protocol,
+                &upstream_error_payload(request_protocol, &message, "api_error", None),
+            );
+            network_recorder.record_egress(frame.len());
+            finalizer.push_client_response(&frame);
+            finalizer.fail(
+                StatusCode::BAD_GATEWAY.as_u16() as i64,
+                message.clone(),
+                ERROR_SOURCE_UPSTREAM.to_string(),
+            ).await;
+            yield Ok::<Bytes, std::io::Error>(Bytes::from(frame));
+            return;
+        }
+
         for transformed in transformer.finish() {
             network_recorder.record_egress(transformed.len());
             finalizer.push_client_response(&transformed);
             yield Ok::<Bytes, std::io::Error>(Bytes::from(transformed));
         }
 
+        backend_health.record_success();
         finalizer.record_usage(observer.observed_usage_stats());
         finalizer.finish().await;
     };
@@ -4016,7 +4306,7 @@ fn upstream_error_payload(
                 "message": message
             }
         }),
-        ProviderProtocol::OpenAiChatCompletions | ProviderProtocol::OpenAiResponses => json!({
+        ProviderProtocol::OpenAiChatCompletions => json!({
             "error": {
                 "message": message,
                 "type": error_type,
@@ -4024,6 +4314,21 @@ fn upstream_error_payload(
                 "param": Value::Null
             }
         }),
+        // Responses clients dispatch on the top-level `type` discriminator, not
+        // the chat-style nested `error` object.
+        ProviderProtocol::OpenAiResponses => {
+            let message = if message.trim().is_empty() {
+                "upstream stream error"
+            } else {
+                message
+            };
+            json!({
+                "type": "error",
+                "code": code.map(|value| Value::String(value.to_string())).unwrap_or(Value::Null),
+                "message": message,
+                "param": Value::Null
+            })
+        }
         ProviderProtocol::Gemini => json!({
             "error": {
                 "code": code
@@ -4182,6 +4487,7 @@ async fn into_streaming_proxy_response(
     protocol: ProviderProtocol,
     network_recorder: NetworkByteRecorder,
     log_context: Option<StreamingLogContext>,
+    backend_health: StreamBackendHealth,
     activity_guard: Option<RequestActivityGuard>,
 ) -> Response {
     let status = response.status();
@@ -4255,12 +4561,16 @@ async fn into_streaming_proxy_response(
                         "upstream stream idle timeout after {}s",
                         idle_timeout.as_secs()
                     );
-                    if observer.is_complete() {
+                    // A tail network error after a NATURAL terminal event is
+                    // still a success; an explicit SSE error event is not.
+                    if observer.is_complete() && observer.error_event().is_none() {
+                        backend_health.record_success();
                         finalizer.record_usage(observer.observed_usage_stats());
                         finalizer.finish().await;
                         tracing::warn!(error = %message, "ignoring idle timeout after terminal SSE event");
                         return;
                     }
+                    backend_health.record_failure();
                     finalizer.record_error_detail(build_error_detail(
                         "upstream",
                         Some(message.clone()),
@@ -4298,12 +4608,16 @@ async fn into_streaming_proxy_response(
                 Ok(None) => break,
                 Err(error) => {
                     let message = format!("upstream stream read failed: {error}");
-                    if observer.is_complete() {
+                    // A tail network error after a NATURAL terminal event is
+                    // still a success; an explicit SSE error event is not.
+                    if observer.is_complete() && observer.error_event().is_none() {
+                        backend_health.record_success();
                         finalizer.record_usage(observer.observed_usage_stats());
                         finalizer.finish().await;
                         tracing::warn!(error = %message, "ignoring upstream stream read error after terminal SSE event");
                         return;
                     }
+                    backend_health.record_failure();
                     finalizer.record_error_detail(build_error_detail(
                         "upstream",
                         Some(message.clone()),
@@ -4350,6 +4664,7 @@ async fn into_streaming_proxy_response(
                     )
                 });
             let status = upstream_error_status(code.as_deref(), &message);
+            backend_health.record_failure();
             finalizer.record_usage(observer.observed_usage_stats());
             finalizer.record_error_detail(build_error_detail(
                 "upstream",
@@ -4366,6 +4681,30 @@ async fn into_streaming_proxy_response(
             return;
         }
 
+        // A clean EOF with no terminal event means the upstream truncated the
+        // stream. Passthrough must stay byte-faithful (no synthetic frames),
+        // so abort the client body and record the upstream failure.
+        if !observer.is_complete() {
+            let message = "upstream stream ended without terminal event".to_string();
+            backend_health.record_failure();
+            finalizer.record_usage(observer.observed_usage_stats());
+            finalizer.record_error_detail(build_error_detail(
+                "upstream",
+                Some(message.clone()),
+                Some(StatusCode::BAD_GATEWAY.as_u16() as i64),
+                None,
+                None,
+            ));
+            finalizer.fail(
+                StatusCode::BAD_GATEWAY.as_u16() as i64,
+                message.clone(),
+                ERROR_SOURCE_UPSTREAM.to_string(),
+            ).await;
+            yield Err::<Bytes, std::io::Error>(std::io::Error::other(message));
+            return;
+        }
+
+        backend_health.record_success();
         finalizer.record_usage(observer.observed_usage_stats());
         finalizer.finish().await;
     };
@@ -6301,6 +6640,52 @@ mod tests {
     }
 
     #[test]
+    fn compatibility_retry_status_is_limited_to_structural_errors() {
+        for status in [400, 422] {
+            assert!(
+                is_openai_compatibility_retryable_status(status),
+                "{status} should trigger a body-compatibility retry"
+            );
+        }
+        for status in [401, 402, 403, 404, 408, 409, 429, 500, 502, 503, 504] {
+            assert!(
+                !is_openai_compatibility_retryable_status(status),
+                "{status} must not trigger a body-compatibility retry"
+            );
+        }
+    }
+
+    #[test]
+    fn compatibility_cache_key_includes_base_url_and_revision() {
+        let protocol = ProviderProtocol::OpenAiChatCompletions;
+        let key = |base_url: &str, revision: u64| {
+            openai_compatibility_cache_key(
+                "provider-a",
+                base_url,
+                protocol,
+                "model-a",
+                true,
+                false,
+                revision,
+            )
+        };
+        assert_eq!(
+            key("https://a.example/v1", 7),
+            key("https://a.example/v1", 7)
+        );
+        assert_ne!(
+            key("https://a.example/v1", 7),
+            key("https://b.example/v1", 7),
+            "a different base URL is a different provider identity"
+        );
+        assert_ne!(
+            key("https://a.example/v1", 7),
+            key("https://a.example/v1", 8),
+            "a config write must invalidate learned modes"
+        );
+    }
+
+    #[test]
     fn build_request_body_compatibility_downgrade_wins_over_token_rename() {
         // Compat downgrades run after normalization: a reasoning model's
         // `max_tokens` is renamed for the API, then a custom provider that
@@ -6504,7 +6889,7 @@ mod tests {
             .expect("fetch fake upstream");
         let state = make_test_state();
         let recorder = NetworkByteRecorder::new(&state, "anthropic");
-        let (result, usage, upstream_payload, client_payload, status, _ttft, error) =
+        let (result, usage, upstream_payload, client_payload, status, _ttft, error, error_source) =
             into_materialized_stream_response(
                 response,
                 ProviderProtocol::AnthropicMessages,
@@ -6528,6 +6913,7 @@ mod tests {
             error.contains("buffering limit"),
             "unexpected error: {error}"
         );
+        assert_eq!(error_source.as_deref(), Some(ERROR_SOURCE_GATEWAY));
         assert!(
             client_payload
                 .as_deref()
@@ -6539,5 +6925,309 @@ mod tests {
                 .is_some_and(|payload| payload.len() <= NON_STREAM_MATERIALIZATION_LIMIT_BYTES)
         );
         server.abort();
+    }
+
+    #[test]
+    fn response_header_timeout_env_parsing_defaults_and_disables() {
+        let default = Some(std::time::Duration::from_secs(120));
+        assert_eq!(upstream_response_header_timeout_from_value(None), default);
+        assert_eq!(
+            upstream_response_header_timeout_from_value(Some("")),
+            default
+        );
+        assert_eq!(
+            upstream_response_header_timeout_from_value(Some("not-a-number")),
+            default
+        );
+        assert_eq!(
+            upstream_response_header_timeout_from_value(Some(" 45 ")),
+            Some(std::time::Duration::from_secs(45))
+        );
+        assert_eq!(upstream_response_header_timeout_from_value(Some("0")), None);
+    }
+
+    #[test]
+    fn upstream_error_payload_matches_each_client_protocol() {
+        let chat = upstream_error_payload(
+            ProviderProtocol::OpenAiChatCompletions,
+            "overloaded",
+            "api_error",
+            Some("503"),
+        );
+        assert_eq!(
+            chat.pointer("/error/message").and_then(Value::as_str),
+            Some("overloaded")
+        );
+        assert_eq!(
+            chat.pointer("/error/code").and_then(Value::as_str),
+            Some("503")
+        );
+        assert!(chat.get("type").is_none(), "chat keeps the nested shape");
+
+        let responses = upstream_error_payload(
+            ProviderProtocol::OpenAiResponses,
+            "overloaded",
+            "api_error",
+            Some("503"),
+        );
+        assert_eq!(responses.get("type").and_then(Value::as_str), Some("error"));
+        assert_eq!(
+            responses.get("message").and_then(Value::as_str),
+            Some("overloaded")
+        );
+        assert_eq!(responses.get("code").and_then(Value::as_str), Some("503"));
+        assert!(responses.get("error").is_none(), "Responses must not nest");
+    }
+
+    #[test]
+    fn partial_stream_with_terminal_event_counts_as_complete() {
+        let complete = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        assert!(partial_stream_counts_as_complete(
+            ProviderProtocol::AnthropicMessages,
+            complete.as_bytes()
+        ));
+
+        let truncated = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n\n",
+        );
+        assert!(!partial_stream_counts_as_complete(
+            ProviderProtocol::AnthropicMessages,
+            truncated.as_bytes()
+        ));
+
+        let error_after_complete = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+            "event: error\n",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n",
+        );
+        assert!(
+            !partial_stream_counts_as_complete(
+                ProviderProtocol::AnthropicMessages,
+                error_after_complete.as_bytes()
+            ),
+            "an explicit error event must still fail"
+        );
+    }
+
+    /// Raw-TCP upstream that writes `body` with a Content-Length differing from
+    /// the bytes actually sent, then closes. `extra` bytes beyond the body make
+    /// the client stream end with a read error after `body` was delivered;
+    /// `body` must fit in the response exactly otherwise.
+    async fn spawn_raw_sse_upstream(
+        body: &'static str,
+        content_length_delta: i64,
+    ) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake upstream");
+        let addr = listener.local_addr().expect("fake upstream addr");
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let length = body.len() as i64 + content_length_delta;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {length}\r\n\r\n"
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(body.as_bytes()).await;
+        });
+        addr
+    }
+
+    async fn materialize_from_addr(
+        addr: std::net::SocketAddr,
+    ) -> (
+        Response,
+        Option<UsageStats>,
+        Option<String>,
+        Option<String>,
+        StatusCode,
+        Option<String>,
+        Option<String>,
+    ) {
+        let client = reqwest::Client::new();
+        let response = client
+            .get(format!("http://{addr}/v1/messages"))
+            .send()
+            .await
+            .expect("fetch fake upstream");
+        let state = make_test_state();
+        let recorder = NetworkByteRecorder::new(&state, "anthropic");
+        let (result, usage, _upstream, client_payload, status, _ttft, error, error_source) =
+            into_materialized_stream_response(
+                response,
+                ProviderProtocol::AnthropicMessages,
+                ProviderProtocol::AnthropicMessages,
+                "mock-provider",
+                "mock-model",
+                &ReasoningSignatureContext::new("mock-provider", "mock-model"),
+                false,
+                true,
+                true,
+                recorder,
+                std::time::Instant::now(),
+            )
+            .await;
+        (
+            result,
+            usage,
+            _upstream,
+            client_payload,
+            status,
+            error,
+            error_source,
+        )
+    }
+
+    #[tokio::test]
+    async fn materialization_tolerates_tail_read_error_after_terminal_event() {
+        let terminal = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tail\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"mock-model\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"tail-ok\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        // Promise 64 more bytes than the body: the body stream reports a read
+        // error after the complete terminal event was already delivered.
+        let addr = spawn_raw_sse_upstream(terminal, 64).await;
+        let (result, usage, _upstream, client_payload, status, error, error_source) =
+            materialize_from_addr(addr).await;
+
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a tail read error after the terminal event must not fail materialization"
+        );
+        assert_eq!(result.status(), StatusCode::OK);
+        assert!(error.is_none());
+        assert!(error_source.is_none());
+        assert!(
+            usage.is_some(),
+            "observed usage must survive the tail error"
+        );
+        let payload: Value = serde_json::from_str(&client_payload.expect("client payload"))
+            .expect("decode materialized body");
+        assert_eq!(
+            payload.pointer("/content/0/text").and_then(Value::as_str),
+            Some("tail-ok")
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_materialization_logs_observed_usage() {
+        let truncated = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_trunc\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"mock-model\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":7,\"output_tokens\":0}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n\n",
+        );
+        let addr = spawn_raw_sse_upstream(truncated, 0).await;
+        let (_result, usage, _upstream, _client_payload, status, error, _error_source) =
+            materialize_from_addr(addr).await;
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            error.is_some_and(|error| error.contains("without terminal event")),
+            "truncation must still be reported"
+        );
+        let usage = usage.expect("tokens observed before truncation must be logged");
+        assert_eq!(usage.input_tokens, 7);
+    }
+
+    #[tokio::test]
+    async fn materialization_read_failure_without_terminal_logs_observed_usage() {
+        let partial = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_read_fail\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"mock-model\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":9,\"output_tokens\":0}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n\n",
+        );
+        // Promise more bytes than the body: the read fails mid-body with no
+        // terminal event, so the request must fail but keep the observed usage.
+        let addr = spawn_raw_sse_upstream(partial, 64).await;
+        let (_result, usage, _upstream, _client_payload, status, error, _error_source) =
+            materialize_from_addr(addr).await;
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("failed to read upstream stream")),
+            "a mid-body read failure must be reported: {error:?}"
+        );
+        let usage = usage.expect("tokens observed before the read failure must be logged");
+        assert_eq!(usage.input_tokens, 9);
+    }
+
+    fn health_test_candidate(consecutive_failures: u32) -> SelectedCandidate {
+        SelectedCandidate {
+            provider_id: "mock-provider".to_string(),
+            model_id: "mock-model".to_string(),
+            target_protocol: ProviderProtocol::AnthropicMessages,
+            cross_protocol: false,
+            upstream_stream: false,
+            backend_key: "mock-provider:mock-model".to_string(),
+            policy: FailoverPolicy {
+                consecutive_failures,
+                ..FailoverPolicy::default()
+            },
+            attempt_started_at_ms: 100,
+            reasoning_context: ReasoningSignatureContext::new("mock-provider", "mock-model"),
+        }
+    }
+
+    #[test]
+    fn gateway_sourced_materialization_failure_does_not_trip_backend_health() {
+        let candidate = health_test_candidate(1);
+        let registry = BackendHealthRegistry::new();
+        record_non_stream_backend_health(
+            &registry,
+            &candidate,
+            200,
+            502,
+            Some(ERROR_SOURCE_GATEWAY),
+            1_000,
+        );
+        assert!(
+            registry.snapshot().is_empty(),
+            "a gateway-side cap breach must not blame the backend"
+        );
+
+        // The same status blamed on the upstream does trip the cooldown.
+        record_non_stream_backend_health(&registry, &candidate, 200, 502, None, 1_000);
+        let snapshot = registry.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].consecutive_failures, 1);
+    }
+
+    #[test]
+    fn handshake_trigger_suppresses_completion_success() {
+        let policy = FailoverPolicy {
+            triggers: cc_gw_core::health::StatusTriggerSet::from_codes(&["200".to_string()])
+                .expect("valid trigger"),
+            ..FailoverPolicy::default()
+        };
+        assert!(handshake_status_suppresses_success(&policy, 200));
+        assert!(!handshake_status_suppresses_success(&policy, 201));
     }
 }

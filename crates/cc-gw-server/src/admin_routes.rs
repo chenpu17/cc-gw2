@@ -1337,6 +1337,9 @@ pub(super) async fn api_provider_test(
             query: request_query.clone(),
             gemini_action: prefers_gemini_protocol.then(|| "generateContent".to_string()),
         },
+        // Connectivity probes are non-streaming: headers only arrive after the
+        // full response is generated, so no separate header-wait budget.
+        None,
         None,
     )
     .await

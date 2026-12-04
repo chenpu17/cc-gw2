@@ -242,13 +242,28 @@ impl BackendHealthRegistry {
     /// Clears the failure counter and cooldown; keeps `last_success_at` for
     /// observability. Backends that never failed are not tracked.
     pub fn record_success(&self, key: &str, now_ms: i64) {
+        self.record_success_for_attempt(key, i64::MAX, now_ms);
+    }
+
+    /// Records a success on behalf of an attempt that began at
+    /// `attempt_started_ms`.
+    ///
+    /// A long-running attempt (e.g. a stream) can finish after failures from
+    /// other requests already put the backend into cooldown. Clearing the
+    /// counters then would erase a failure that this attempt never observed,
+    /// so only clear when no failure landed after the attempt began. When the
+    /// completion is superseded we still update `last_success_at` for
+    /// observability but leave the failure counter and cooldown untouched.
+    pub fn record_success_for_attempt(&self, key: &str, attempt_started_ms: i64, now_ms: i64) {
         let Ok(mut entries) = self.entries.lock() else {
             return;
         };
         if let Some(state) = entries.get_mut(key) {
-            state.consecutive_failures = 0;
-            state.cooldown_until = 0;
             state.last_success_at = now_ms;
+            if state.last_failure_at <= attempt_started_ms {
+                state.consecutive_failures = 0;
+                state.cooldown_until = 0;
+            }
         }
     }
 
@@ -367,6 +382,33 @@ mod tests {
         assert_eq!(snapshot.len(), 1);
         assert_eq!(snapshot[0].consecutive_failures, 0);
         assert_eq!(snapshot[0].state(2_000), "healthy");
+    }
+
+    #[test]
+    fn stale_attempt_success_does_not_clear_a_newer_failure() {
+        let registry = BackendHealthRegistry::new();
+        let policy = policy(1, 60_000, 600_000);
+        registry.record_failure("p1:m1", &policy, 200);
+        assert!(!registry.is_available("p1:m1", 300));
+
+        // This attempt started at t=100, before the t=200 failure landed. Its
+        // late completion must not wipe the fresh cooldown.
+        registry.record_success_for_attempt("p1:m1", 100, 500);
+        assert!(
+            !registry.is_available("p1:m1", 600),
+            "a stale success must not clear a mid-flight failure"
+        );
+        let snapshot = registry.snapshot();
+        assert_eq!(snapshot[0].consecutive_failures, 1);
+        assert_eq!(snapshot[0].cooldown_until, Some(60_200));
+        assert_eq!(snapshot[0].last_success_at, Some(500));
+
+        // An attempt that began after the failure clears it as usual.
+        registry.record_success_for_attempt("p1:m1", 300, 700);
+        assert!(registry.is_available("p1:m1", 800));
+        let snapshot = registry.snapshot();
+        assert_eq!(snapshot[0].consecutive_failures, 0);
+        assert_eq!(snapshot[0].cooldown_until, None);
     }
 
     #[test]

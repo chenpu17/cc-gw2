@@ -644,12 +644,25 @@ pub fn prepare_proxy_payload(body: Value, model: &str, stream: bool) -> Value {
     payload
 }
 
+/// Sends one upstream attempt.
+///
+/// Timeout layers (all optional, all explicit so callers stay deterministic):
+/// - `timeout`: whole-request budget configured on the reqwest builder. It
+///   covers connect, waiting for headers, and reading the full body, so only
+///   non-streaming callers pass it.
+/// - `response_header_timeout`: budget for `send()` only, i.e. connect/TLS plus
+///   waiting for the upstream's response headers (time-to-first-byte). Applied
+///   by `tokio::time::timeout` so it never bounds the SSE body lifetime; body
+///   stalls are handled by the proxy's per-chunk idle timeout. Streaming
+///   callers pass it; non-streaming callers pass `None` because their headers
+///   legitimately arrive only after full generation.
 pub async fn forward_request(
     client: &Client,
     provider: &ProviderConfig,
     protocol: ProviderProtocol,
     request: ProxyRequest,
     timeout: Option<std::time::Duration>,
+    response_header_timeout: Option<std::time::Duration>,
 ) -> Result<reqwest::Response> {
     let headers = build_headers(
         provider,
@@ -688,7 +701,16 @@ pub async fn forward_request(
     if let Some(timeout) = timeout {
         builder = builder.timeout(timeout);
     }
-    let response = builder.send().await?;
+    // Time-to-first-byte guard for streaming attempts: an upstream that
+    // completes TCP/TLS but never sends headers leaves `send()` pending
+    // forever, which would stall the serial aggregate failover chain. This
+    // wraps only the header wait, not the response body.
+    let response = match response_header_timeout {
+        Some(limit) => tokio::time::timeout(limit, builder.send())
+            .await
+            .map_err(|_| anyhow::anyhow!("upstream response header timeout after {limit:?}"))??,
+        None => builder.send().await?,
+    };
 
     Ok(response)
 }
@@ -696,11 +718,12 @@ pub async fn forward_request(
 #[cfg(test)]
 mod tests {
     use super::{
-        ProviderConfig, ProviderProtocol, apply_query_string, build_headers, gemini_request_url,
-        parse_models_payload, provider_prefers_anthropic_protocol,
-        provider_prefers_openai_responses_protocol, resolve_endpoint, resolve_models_url,
-        resolve_upstream_url,
+        ProviderConfig, ProviderProtocol, ProxyRequest, apply_query_string, build_headers,
+        forward_request, gemini_request_url, parse_models_payload,
+        provider_prefers_anthropic_protocol, provider_prefers_openai_responses_protocol,
+        resolve_endpoint, resolve_models_url, resolve_upstream_url,
     };
+    use reqwest::Client;
     use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
     use serde_json::json;
 
@@ -1382,5 +1405,56 @@ mod tests {
     fn parse_models_payload_rejects_empty_or_unknown_shapes() {
         assert_eq!(parse_models_payload(&json!({ "data": [] })), None);
         assert_eq!(parse_models_payload(&json!({ "error": "nope" })), None);
+    }
+
+    #[tokio::test]
+    async fn forward_request_times_out_waiting_for_response_headers() {
+        // Accept the connection but never write response headers, simulating an
+        // upstream stuck after TCP/TLS setup (time-to-first-byte never arrives).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub upstream");
+        let address = listener.local_addr().expect("stub upstream address");
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.expect("accept connection");
+            std::future::pending::<()>().await;
+        });
+
+        let provider = ProviderConfig {
+            base_url: format!("http://{address}"),
+            use_absolute_url: Some(true),
+            ..ProviderConfig::default()
+        };
+        let request = ProxyRequest {
+            model: "test-model".to_string(),
+            body: json!({ "messages": [] }),
+            stream: true,
+            incoming_headers: HeaderMap::new(),
+            passthrough_headers: HeaderMap::new(),
+            query: None,
+            gemini_action: None,
+        };
+
+        let started = std::time::Instant::now();
+        let error = forward_request(
+            &Client::new(),
+            &provider,
+            ProviderProtocol::OpenAiChatCompletions,
+            request,
+            None,
+            Some(std::time::Duration::from_millis(150)),
+        )
+        .await
+        .expect_err("stalled headers must fail the attempt");
+        assert!(
+            error.to_string().contains("response header timeout"),
+            "unexpected error: {error:#}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "header timeout should fire promptly"
+        );
+
+        server.abort();
     }
 }

@@ -8726,6 +8726,162 @@ async fn anthropic_to_openai_retry_drops_metadata_and_tool_choice() {
     assert!(recorded[0].get("tool_choice").is_some());
     assert!(recorded[1].get("metadata").is_none());
     assert!(recorded[1].get("tool_choice").is_none());
+    drop(recorded);
+
+    // The successful structural retry was learned: the next request starts in
+    // the downgraded mode instead of probing the standard body again.
+    let cached_response = client
+        .post(format!("http://{gateway_addr}/v1/messages"))
+        .json(&json!({
+            "model": "claude-test",
+            "max_tokens": 128,
+            "metadata": { "user_id": "user-1" },
+            "tool_choice": { "type": "tool", "name": "lookup" },
+            "messages": [{
+                "role": "user",
+                "content": [{ "type": "text", "text": "hello" }]
+            }]
+        }))
+        .send()
+        .await
+        .expect("send cached anthropic request");
+    assert_eq!(cached_response.status(), StatusCode::OK);
+
+    let recorded = attempts.lock().expect("lock attempts");
+    assert_eq!(recorded.len(), 3);
+    assert!(recorded[2].get("metadata").is_none());
+    assert!(recorded[2].get("tool_choice").is_none());
+    drop(recorded);
+
+    let db_path = home_dir.join("data").join("gateway.db");
+    let events = list_events(
+        &db_path,
+        10,
+        None,
+        None,
+        Some("openai_compatibility_mode_learned"),
+        None,
+    )
+    .expect("list compatibility mode events");
+    assert_eq!(events.events.len(), 1);
+    assert_eq!(
+        events.events[0].mode.as_deref(),
+        Some("strip-metadata-tool-choice")
+    );
+
+    gateway_handle.abort();
+    upstream_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
+/// Auth/billing/rate-limit/server failures are not body-shape errors: the
+/// compatibility retry must not fire, nothing may be learned, and the upstream
+/// response passes through unchanged.
+#[tokio::test]
+async fn anthropic_to_openai_does_not_retry_non_structural_statuses() {
+    let attempts = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let attempts_for_route = Arc::clone(&attempts);
+    let upstream_status = Arc::new(Mutex::new(StatusCode::TOO_MANY_REQUESTS));
+    let status_for_route = Arc::clone(&upstream_status);
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(move |AxumJson(payload): AxumJson<Value>| {
+            let attempts = Arc::clone(&attempts_for_route);
+            let status = Arc::clone(&status_for_route);
+            async move {
+                record_payload(&attempts, &payload);
+                let status = *status.lock().expect("lock upstream status");
+                (
+                    status,
+                    Json(json!({ "error": { "message": "transient upstream failure" } })),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let (upstream_addr, upstream_handle) = spawn_router(upstream).await;
+
+    let mut config = GatewayConfig::default();
+    config.providers = vec![cc_gw_core::config::ProviderConfig {
+        id: "flaky-openai".to_string(),
+        label: "Flaky OpenAI".to_string(),
+        base_url: format!("http://{upstream_addr}"),
+        provider_type: Some("openai".to_string()),
+        default_model: Some("gpt-test".to_string()),
+        models: vec![cc_gw_core::config::ProviderModelConfig {
+            id: "gpt-test".to_string(),
+            label: Some("GPT Test".to_string()),
+            ..Default::default()
+        }],
+        ..cc_gw_core::config::ProviderConfig::default()
+    }];
+    config.defaults.completion = Some("flaky-openai:gpt-test".to_string());
+    if let Some(anthropic) = config.endpoint_routing.get_mut("anthropic") {
+        anthropic.defaults.completion = Some("flaky-openai:gpt-test".to_string());
+        anthropic.compatibility =
+            Some(cc_gw_core::config::EndpointCompatibilityConfig { enabled: true });
+    }
+
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "anthropic-openai-non-structural-statuses").await;
+    let client = reqwest::Client::new();
+    let request_body = json!({
+        "model": "claude-test",
+        "max_tokens": 128,
+        "metadata": { "user_id": "user-1" },
+        "tool_choice": { "type": "tool", "name": "lookup" },
+        "messages": [{
+            "role": "user",
+            "content": [{ "type": "text", "text": "hello" }]
+        }]
+    });
+
+    for (index, upstream_code) in [429_u16, 401, 503].into_iter().enumerate() {
+        *upstream_status.lock().expect("lock upstream status") =
+            StatusCode::from_u16(upstream_code).expect("valid status");
+        let response = client
+            .post(format!("http://{gateway_addr}/v1/messages"))
+            .json(&request_body)
+            .send()
+            .await
+            .expect("send anthropic request");
+        assert_eq!(
+            response.status().as_u16(),
+            upstream_code,
+            "upstream status must pass through unchanged"
+        );
+
+        let recorded = attempts.lock().expect("lock attempts");
+        assert_eq!(
+            recorded.len(),
+            index + 1,
+            "status {upstream_code} must produce exactly one upstream attempt"
+        );
+        let attempt = recorded.last().expect("attempt payload");
+        assert!(
+            attempt.get("metadata").is_some(),
+            "status {upstream_code} must not downgrade the request body"
+        );
+        assert!(
+            attempt.get("tool_choice").is_some(),
+            "status {upstream_code} must not downgrade the request body"
+        );
+    }
+
+    let db_path = home_dir.join("data").join("gateway.db");
+    let events = list_events(
+        &db_path,
+        10,
+        None,
+        None,
+        Some("openai_compatibility_mode_learned"),
+        None,
+    )
+    .expect("list compatibility mode events");
+    assert!(
+        events.events.is_empty(),
+        "transient failures must not learn a compatibility mode"
+    );
 
     gateway_handle.abort();
     upstream_handle.abort();
@@ -9145,6 +9301,10 @@ async fn openai_responses_same_protocol_does_not_retry_or_strip_metadata() {
     config.defaults.completion = Some("retry-openai-responses:gpt-test".to_string());
     if let Some(openai) = config.endpoint_routing.get_mut("openai") {
         openai.defaults.completion = Some("retry-openai-responses:gpt-test".to_string());
+        // Even with compatibility enabled, a same-protocol request keeps the
+        // standard body and never enters the lossy retry ladder.
+        openai.compatibility =
+            Some(cc_gw_core::config::EndpointCompatibilityConfig { enabled: true });
     }
 
     let (home_dir, gateway_addr, gateway_handle) =
@@ -13352,5 +13512,664 @@ async fn config_redacts_provider_secrets_and_merges_write_only_updates() {
     assert!(!disk_text.contains("hdr-secret"));
 
     gateway_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
+// ---------------------------------------------------------------------------
+// Terminal-state semantics (issues #20/#21): a 200 handshake is not a success,
+// and only a protocol terminal event finalizes a stream as healthy.
+// ---------------------------------------------------------------------------
+
+const PARTIAL_ANTHROPIC_STREAM: &str = concat!(
+    "event: message_start\n",
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_partial\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-partial\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":7,\"output_tokens\":0}}}\n\n",
+    "event: content_block_start\n",
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+    "event: content_block_delta\n",
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"half a sent\"}}\n\n",
+);
+
+const ERROR_ANTHROPIC_STREAM: &str = concat!(
+    "event: message_start\n",
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_error\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-error\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null}}\n\n",
+    "event: error\n",
+    "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"upstream overloaded\"}}\n\n",
+);
+
+const TERMINAL_ANTHROPIC_STREAM: &str = concat!(
+    "event: message_start\n",
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ok\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-backup\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+    "event: content_block_start\n",
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+    "event: content_block_delta\n",
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"complete\"}}\n\n",
+    "event: message_delta\n",
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}\n\n",
+    "event: message_stop\n",
+    "data: {\"type\":\"message_stop\"}\n\n",
+);
+
+fn sse_response(body: &'static str) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from(body))
+        .expect("build SSE response")
+}
+
+fn anthropic_message_json(model: &str) -> Response {
+    Json(json!({
+        "id": "msg_backup",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{ "type": "text", "text": "backup-ok" }],
+        "stop_reason": "end_turn",
+        "usage": { "input_tokens": 5, "output_tokens": 3 }
+    }))
+    .into_response()
+}
+
+/// Upstream stub for terminal-semantics tests. The request's model and stream
+/// flag decide the response shape:
+///
+/// - `claude-partial`  -> 200 SSE with a couple of deltas and NO terminal event
+/// - `claude-error`    -> 200 SSE carrying an upstream `error` event
+/// - `claude-flaky`    -> first hit 500, every later hit 400
+/// - `claude-recovering` -> first hit 500, later hits a valid terminal stream
+/// - anything else     -> a valid terminal stream (or a JSON message when the
+///   client did not ask for streaming)
+async fn spawn_terminal_state_upstream() -> (SocketAddr, JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hits_for_route = Arc::clone(&hits);
+    let flaky_hits = Arc::new(AtomicU64::new(0));
+    let recovering_hits = Arc::new(AtomicU64::new(0));
+    let upstream = Router::new().route(
+        "/v1/messages",
+        post(move |AxumJson(payload): AxumJson<Value>| {
+            let hits = Arc::clone(&hits_for_route);
+            let flaky_hits = Arc::clone(&flaky_hits);
+            let recovering_hits = Arc::clone(&recovering_hits);
+            async move {
+                let model = payload
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let wants_stream = payload
+                    .get("stream")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                hits.lock().expect("lock hits").push(model.clone());
+
+                match model.as_str() {
+                    "claude-partial" => return sse_response(PARTIAL_ANTHROPIC_STREAM),
+                    "claude-error" => return sse_response(ERROR_ANTHROPIC_STREAM),
+                    "claude-flaky" => {
+                        let hit = flaky_hits.fetch_add(1, Ordering::SeqCst);
+                        return if hit == 0 {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({ "type": "error", "error": { "type": "api_error", "message": "flaky is dead" } })),
+                            )
+                                .into_response()
+                        } else {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": "bad request" } })),
+                            )
+                                .into_response()
+                        };
+                    }
+                    "claude-recovering" => {
+                        if recovering_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({ "type": "error", "error": { "type": "api_error", "message": "recovering is dead" } })),
+                            )
+                                .into_response();
+                        }
+                    }
+                    _ => {}
+                }
+
+                if wants_stream {
+                    sse_response(TERMINAL_ANTHROPIC_STREAM)
+                } else {
+                    anthropic_message_json(&model)
+                }
+            }
+        }),
+    );
+    let (addr, handle) = spawn_router(upstream).await;
+    (addr, handle, hits)
+}
+
+/// Aggregate route whose primary is `primary_model` and whose backup answers a
+/// valid terminal stream.
+fn terminal_failover_config(
+    upstream_addr: SocketAddr,
+    primary_model: &str,
+    failover: Option<cc_gw_core::config::FailoverPolicyConfig>,
+) -> GatewayConfig {
+    let base_url = format!("http://{upstream_addr}");
+    GatewayConfig {
+        providers: vec![
+            aggregate_provider_config(
+                "team",
+                "team-claude",
+                &[&format!("primary:{primary_model}"), "backup:claude-backup"],
+                failover,
+            ),
+            anthropic_backend_config("primary", primary_model, base_url.clone()),
+            anthropic_backend_config("backup", "claude-backup", base_url),
+        ],
+        ..GatewayConfig::default()
+    }
+}
+
+async fn backend_health_entry(
+    client: &reqwest::Client,
+    gateway_addr: SocketAddr,
+    key: &str,
+) -> Option<Value> {
+    let health: Value = client
+        .get(format!(
+            "http://{gateway_addr}/api/providers/backends/health"
+        ))
+        .send()
+        .await
+        .expect("request backends health")
+        .json()
+        .await
+        .expect("decode backends health");
+    health
+        .get("backends")
+        .and_then(Value::as_array)
+        .and_then(|backends| {
+            backends
+                .iter()
+                .find(|backend| backend.get("key").and_then(Value::as_str) == Some(key))
+                .cloned()
+        })
+}
+
+async fn latest_log_item(client: &reqwest::Client, gateway_addr: SocketAddr) -> Value {
+    let logs: Value = client
+        .get(format!("http://{gateway_addr}/api/logs?limit=1"))
+        .send()
+        .await
+        .expect("request logs")
+        .json()
+        .await
+        .expect("decode logs");
+    logs.get("items")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .cloned()
+        .expect("log item")
+}
+
+/// Drain a client body, reporting whether the transport aborted mid-stream.
+async fn drain_stream(response: reqwest::Response) -> (String, bool) {
+    let mut body = Vec::new();
+    let mut aborted = false;
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(bytes) => body.extend_from_slice(&bytes),
+            Err(_) => {
+                aborted = true;
+                break;
+            }
+        }
+    }
+    (String::from_utf8_lossy(&body).to_string(), aborted)
+}
+
+fn streaming_request(model: &str) -> Value {
+    json!({
+        "model": model,
+        "max_tokens": 64,
+        "stream": true,
+        "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hello" }] }]
+    })
+}
+
+#[tokio::test]
+async fn passthrough_stream_without_terminal_event_aborts_and_marks_backend_failed() {
+    let (upstream_addr, upstream_handle, hits) = spawn_terminal_state_upstream().await;
+    let config = terminal_failover_config(
+        upstream_addr,
+        "claude-partial",
+        Some(cc_gw_core::config::FailoverPolicyConfig {
+            consecutive_failures: Some(1),
+            cooldown_seconds: Some(60),
+            failure_window_seconds: Some(600),
+            trigger_status_codes: None,
+        }),
+    );
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "terminal-partial-passthrough").await;
+    let client = reqwest::Client::new();
+    let api_key = create_gateway_api_key(&client, gateway_addr).await;
+
+    let response = client
+        .post(format!("http://{gateway_addr}/v1/messages"))
+        .header("x-api-key", &api_key)
+        .json(&streaming_request("team-claude"))
+        .send()
+        .await
+        .expect("send streaming request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let (body, aborted) = drain_stream(response).await;
+    assert!(
+        aborted,
+        "a truncated passthrough stream must abort the client body instead of ending cleanly: {body}"
+    );
+
+    sleep(Duration::from_millis(250)).await;
+    let log = latest_log_item(&client, gateway_addr).await;
+    assert_eq!(log.get("status_code").and_then(Value::as_i64), Some(502));
+    assert_eq!(
+        log.get("error_source").and_then(Value::as_str),
+        Some("upstream")
+    );
+    assert!(
+        log.get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|error| error.contains("without terminal event")),
+        "log must record the truncation: {log}"
+    );
+
+    let primary = backend_health_entry(&client, gateway_addr, "primary:claude-partial")
+        .await
+        .expect("primary health entry");
+    assert_eq!(
+        primary.get("state").and_then(Value::as_str),
+        Some("cooling"),
+        "a truncated stream must count as a backend failure: {primary}"
+    );
+
+    // The next request skips the tripped backend entirely.
+    let response = client
+        .post(format!("http://{gateway_addr}/v1/messages"))
+        .header("x-api-key", &api_key)
+        .json(&streaming_request("team-claude"))
+        .send()
+        .await
+        .expect("send second streaming request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.expect("read stream body");
+    assert!(body.contains("complete"), "backup should serve: {body}");
+    assert_eq!(
+        hits.lock()
+            .expect("lock hits")
+            .iter()
+            .filter(|model| *model == "claude-partial")
+            .count(),
+        1,
+        "cooling primary must not be retried"
+    );
+
+    gateway_handle.abort();
+    upstream_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
+#[tokio::test]
+async fn converted_stream_without_terminal_event_emits_error_frame_and_fails() {
+    let (upstream_addr, upstream_handle, _hits) = spawn_terminal_state_upstream().await;
+    let config = terminal_failover_config(
+        upstream_addr,
+        "claude-partial",
+        Some(cc_gw_core::config::FailoverPolicyConfig {
+            consecutive_failures: Some(1),
+            cooldown_seconds: Some(60),
+            failure_window_seconds: Some(600),
+            trigger_status_codes: None,
+        }),
+    );
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "terminal-partial-converted").await;
+    let client = reqwest::Client::new();
+    let api_key = create_gateway_api_key(&client, gateway_addr).await;
+
+    let response = client
+        .post(format!("http://{gateway_addr}/openai/v1/chat/completions"))
+        .header("authorization", format!("Bearer {api_key}"))
+        .json(&json!({
+            "model": "team-claude",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hello" }]
+        }))
+        .send()
+        .await
+        .expect("send converted streaming request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.expect("read converted stream body");
+    assert!(
+        body.contains("upstream stream ended without terminal event"),
+        "client must receive an explicit error frame: {body}"
+    );
+    assert!(
+        !body.contains("[DONE]"),
+        "a truncated stream must not synthesize a happy OpenAI finish: {body}"
+    );
+
+    sleep(Duration::from_millis(250)).await;
+    let log = latest_log_item(&client, gateway_addr).await;
+    assert_eq!(log.get("status_code").and_then(Value::as_i64), Some(502));
+    assert_eq!(
+        log.get("error_source").and_then(Value::as_str),
+        Some("upstream")
+    );
+
+    let primary = backend_health_entry(&client, gateway_addr, "primary:claude-partial")
+        .await
+        .expect("primary health entry");
+    assert_eq!(
+        primary.get("state").and_then(Value::as_str),
+        Some("cooling")
+    );
+
+    gateway_handle.abort();
+    upstream_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
+#[tokio::test]
+async fn non_stream_via_stream_without_terminal_event_returns_502() {
+    let (upstream_addr, upstream_handle, _hits) = spawn_terminal_state_upstream().await;
+    let base_url = format!("http://{upstream_addr}");
+    let mut config = GatewayConfig::default();
+    let mut provider = anthropic_backend_config("partial", "claude-partial", base_url);
+    provider.models[0].non_stream_via_stream = Some(true);
+    config.providers = vec![provider];
+    config.defaults.completion = Some("claude-partial".to_string());
+    if let Some(openai_routing) = config.endpoint_routing.get_mut("openai") {
+        openai_routing.defaults.completion = Some("claude-partial".to_string());
+    }
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "terminal-partial-materialized").await;
+    let client = reqwest::Client::new();
+    let api_key = create_gateway_api_key(&client, gateway_addr).await;
+
+    let response = client
+        .post(format!("http://{gateway_addr}/v1/messages"))
+        .header("x-api-key", &api_key)
+        .json(&json!({
+            "model": "claude-partial",
+            "max_tokens": 64,
+            "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hello" }] }]
+        }))
+        .send()
+        .await
+        .expect("send materialized request");
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_GATEWAY,
+        "a truncated upstream stream must not materialize into a partial 200"
+    );
+    let body: Value = response
+        .json()
+        .await
+        .expect("decode materialized error body");
+    assert_eq!(
+        body.pointer("/error/message").and_then(Value::as_str),
+        Some("upstream stream ended without terminal event")
+    );
+
+    sleep(Duration::from_millis(250)).await;
+    let log = latest_log_item(&client, gateway_addr).await;
+    assert_eq!(log.get("status_code").and_then(Value::as_i64), Some(502));
+    assert_eq!(
+        log.get("error_source").and_then(Value::as_str),
+        Some("upstream"),
+        "a truncated upstream stream is an upstream failure, not a gateway one"
+    );
+    assert!(
+        log.get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|error| error.contains("without terminal event"))
+    );
+
+    let backend = backend_health_entry(&client, gateway_addr, "partial:claude-partial")
+        .await
+        .expect("partial health entry");
+    assert_eq!(
+        backend.get("consecutiveFailures").and_then(Value::as_u64),
+        Some(1)
+    );
+
+    gateway_handle.abort();
+    upstream_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
+#[tokio::test]
+async fn sse_error_event_marks_backend_failed_and_next_request_skips_it() {
+    let (upstream_addr, upstream_handle, hits) = spawn_terminal_state_upstream().await;
+    let config = terminal_failover_config(
+        upstream_addr,
+        "claude-error",
+        Some(cc_gw_core::config::FailoverPolicyConfig {
+            consecutive_failures: Some(1),
+            cooldown_seconds: Some(60),
+            failure_window_seconds: Some(600),
+            trigger_status_codes: None,
+        }),
+    );
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "terminal-sse-error").await;
+    let client = reqwest::Client::new();
+    let api_key = create_gateway_api_key(&client, gateway_addr).await;
+
+    let response = client
+        .post(format!("http://{gateway_addr}/v1/messages"))
+        .header("x-api-key", &api_key)
+        .json(&streaming_request("team-claude"))
+        .send()
+        .await
+        .expect("send streaming request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let (body, _aborted) = drain_stream(response).await;
+    assert!(
+        body.contains("overloaded_error"),
+        "passthrough keeps upstream error bytes: {body}"
+    );
+
+    sleep(Duration::from_millis(250)).await;
+    let log = latest_log_item(&client, gateway_addr).await;
+    assert_eq!(log.get("status_code").and_then(Value::as_i64), Some(502));
+    let primary = backend_health_entry(&client, gateway_addr, "primary:claude-error")
+        .await
+        .expect("primary health entry");
+    assert_eq!(
+        primary.get("state").and_then(Value::as_str),
+        Some("cooling")
+    );
+
+    let response = client
+        .post(format!("http://{gateway_addr}/v1/messages"))
+        .header("x-api-key", &api_key)
+        .json(&streaming_request("team-claude"))
+        .send()
+        .await
+        .expect("send second streaming request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.expect("read stream body");
+    assert!(body.contains("complete"), "backup should serve: {body}");
+    assert_eq!(
+        hits.lock()
+            .expect("lock hits")
+            .iter()
+            .filter(|model| *model == "claude-error")
+            .count(),
+        1
+    );
+
+    gateway_handle.abort();
+    upstream_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
+#[tokio::test]
+async fn valid_terminal_stream_records_success_and_clears_cooldown() {
+    let (upstream_addr, upstream_handle, hits) = spawn_terminal_state_upstream().await;
+    let config = terminal_failover_config(
+        upstream_addr,
+        "claude-recovering",
+        Some(cc_gw_core::config::FailoverPolicyConfig {
+            consecutive_failures: Some(1),
+            cooldown_seconds: Some(1),
+            failure_window_seconds: Some(600),
+            trigger_status_codes: None,
+        }),
+    );
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "terminal-success-clears").await;
+    let client = reqwest::Client::new();
+    let api_key = create_gateway_api_key(&client, gateway_addr).await;
+
+    // First request: the primary 500s, tripping the cooldown; the backup
+    // answers without streaming.
+    let response = client
+        .post(format!("http://{gateway_addr}/v1/messages"))
+        .header("x-api-key", &api_key)
+        .json(&json!({
+            "model": "team-claude",
+            "max_tokens": 64,
+            "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hello" }] }]
+        }))
+        .send()
+        .await
+        .expect("send first request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let primary = backend_health_entry(&client, gateway_addr, "primary:claude-recovering")
+        .await
+        .expect("primary health entry");
+    assert_eq!(
+        primary.get("state").and_then(Value::as_str),
+        Some("cooling")
+    );
+
+    // Cooldown expires; the primary is probed and answers a complete stream.
+    sleep(Duration::from_millis(1100)).await;
+    let response = client
+        .post(format!("http://{gateway_addr}/v1/messages"))
+        .header("x-api-key", &api_key)
+        .json(&streaming_request("team-claude"))
+        .send()
+        .await
+        .expect("send recovery request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.expect("read recovery stream");
+    assert!(body.contains("complete"), "primary should serve: {body}");
+
+    sleep(Duration::from_millis(250)).await;
+    let primary = backend_health_entry(&client, gateway_addr, "primary:claude-recovering")
+        .await
+        .expect("primary health entry");
+    assert_eq!(
+        primary.get("state").and_then(Value::as_str),
+        Some("healthy"),
+        "a natural terminal event must clear the failure/cooldown: {primary}"
+    );
+    assert_eq!(
+        primary.get("consecutiveFailures").and_then(Value::as_u64),
+        Some(0)
+    );
+
+    // Recovery is real: the primary keeps serving.
+    let response = client
+        .post(format!("http://{gateway_addr}/v1/messages"))
+        .header("x-api-key", &api_key)
+        .json(&streaming_request("team-claude"))
+        .send()
+        .await
+        .expect("send post-recovery request");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        hits.lock()
+            .expect("lock hits")
+            .iter()
+            .filter(|model| *model == "claude-recovering")
+            .count(),
+        3
+    );
+
+    gateway_handle.abort();
+    upstream_handle.abort();
+    let _ = stdfs::remove_dir_all(home_dir);
+}
+
+#[tokio::test]
+async fn non_trigger_400_does_not_clear_existing_backend_failure() {
+    let (upstream_addr, upstream_handle, _hits) = spawn_terminal_state_upstream().await;
+    let config = terminal_failover_config(
+        upstream_addr,
+        "claude-flaky",
+        Some(cc_gw_core::config::FailoverPolicyConfig {
+            consecutive_failures: Some(2),
+            cooldown_seconds: Some(60),
+            failure_window_seconds: Some(600),
+            trigger_status_codes: None,
+        }),
+    );
+    let (home_dir, gateway_addr, gateway_handle) =
+        spawn_test_gateway(config, "terminal-400-neutral").await;
+    let client = reqwest::Client::new();
+    let api_key = create_gateway_api_key(&client, gateway_addr).await;
+
+    let request_body = json!({
+        "model": "team-claude",
+        "max_tokens": 64,
+        "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hello" }] }]
+    });
+
+    // First hit fails with 500 -> one recorded failure (below the threshold).
+    let response = client
+        .post(format!("http://{gateway_addr}/v1/messages"))
+        .header("x-api-key", &api_key)
+        .json(&request_body)
+        .send()
+        .await
+        .expect("send failing request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let primary = backend_health_entry(&client, gateway_addr, "primary:claude-flaky")
+        .await
+        .expect("primary health entry");
+    assert_eq!(
+        primary.get("consecutiveFailures").and_then(Value::as_u64),
+        Some(1)
+    );
+
+    // Second hit is a non-trigger 400: neutral, so the previous failure count
+    // (and any cooldown) must survive instead of being reset by a handshake.
+    let response = client
+        .post(format!("http://{gateway_addr}/v1/messages"))
+        .header("x-api-key", &api_key)
+        .json(&request_body)
+        .send()
+        .await
+        .expect("send 400 request");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let primary = backend_health_entry(&client, gateway_addr, "primary:claude-flaky")
+        .await
+        .expect("primary health entry");
+    assert_eq!(
+        primary.get("consecutiveFailures").and_then(Value::as_u64),
+        Some(1),
+        "a client-side 400 must neither clear nor add a backend failure: {primary}"
+    );
+    assert_eq!(
+        primary.get("state").and_then(Value::as_str),
+        Some("degraded")
+    );
+
+    gateway_handle.abort();
+    upstream_handle.abort();
     let _ = stdfs::remove_dir_all(home_dir);
 }

@@ -201,6 +201,13 @@ CLI 启动时的后端解析顺序：
 4. 工作区 `target/release` 或 `target/debug`
 5. `cargo run -p cc-gw-server --`
 
+可选环境变量：
+
+- `CC_GW_HOME`：数据目录（默认 `~/.cc-gw`）
+- `PORT`：服务端口（默认 `4100`）
+- `RUST_LOG`：日志过滤（默认 `cc_gw_server=info,axum=info`）
+- `CC_GW_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS`：流式请求等待上游响应头的秒数（默认 `120`，设为 `0` 关闭该超时）
+
 ## 安装与发布
 
 对外发布模型：
