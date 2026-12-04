@@ -6,7 +6,12 @@ const Table = React.forwardRef<
   HTMLTableElement,
   React.HTMLAttributes<HTMLTableElement>
 >(({ className, ...props }, ref) => (
-  <div className="relative w-full overflow-auto">
+  // The scroll container must be reachable from the keyboard (WCAG 2.1.1):
+  // once focused, arrow keys scroll a table that overflows its card.
+  <div
+    tabIndex={0}
+    className="relative w-full overflow-auto rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+  >
     <table
       ref={ref}
       className={cn('w-full caption-bottom border-collapse text-sm', className)}

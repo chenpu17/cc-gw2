@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
-import { NavLink, Outlet, useLocation } from 'react-router-dom'
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { MoreHorizontal, Search } from 'lucide-react'
 import { navGroups, navigationRoutes } from '@/app/routes'
+import { GO_SHORTCUTS, KeyboardShortcutsDialog } from '@/components/KeyboardShortcutsDialog'
 import { ThemeSwitcher } from '@/components/ThemeSwitcher'
 import { LanguageSwitcher } from '@/components/LanguageSwitcher'
 import { cn } from '@/lib/utils'
@@ -253,6 +254,9 @@ export function AppLayout() {
   const location = useLocation()
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
+  const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  const navigate = useNavigate()
+  const goSequenceRef = useRef<number | null>(null)
   const { authEnabled, username, logout } = useAuth()
   const [loggingOut, setLoggingOut] = useState(false)
   const rpm = useHeaderRpm()
@@ -309,17 +313,56 @@ export function AppLayout() {
     }
   }, [mobileNavOpen])
 
-  // ⌘K / Ctrl+K opens the command palette from anywhere.
+  // Global keyboard layer: ⌘K / Ctrl+K toggles the command palette, `?` opens
+  // the shortcut sheet, and a `g` prefix followed by a letter jumps to a
+  // workspace. Anything typed into a field or an open modal stays untouched.
   useEffect(() => {
+    const goTargets: Record<string, string> = Object.fromEntries(
+      GO_SHORTCUTS.map((item) => [item.key, item.path])
+    )
+
     const onKey = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault()
         setPaletteOpen((open) => !open)
+        return
+      }
+      if (event.metaKey || event.ctrlKey || event.altKey) return
+
+      const target = event.target
+      const typing =
+        target instanceof HTMLElement &&
+        (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))
+      if (typing) return
+
+      // A modal owns the keyboard; only its own Escape handling applies.
+      if (document.querySelector('[role="dialog"]')) return
+
+      if (event.key === '?') {
+        event.preventDefault()
+        setShortcutsOpen(true)
+        return
+      }
+
+      if (event.key.toLowerCase() === 'g' && !event.shiftKey) {
+        goSequenceRef.current = Date.now()
+        return
+      }
+
+      const startedAt = goSequenceRef.current
+      goSequenceRef.current = null
+      if (!startedAt || Date.now() - startedAt > 1500 || event.shiftKey) return
+
+      const path = goTargets[event.key.toLowerCase()]
+      if (path) {
+        event.preventDefault()
+        navigate(path)
       }
     }
+
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [navigate])
 
   const handleLogout = async () => {
     if (loggingOut) return
@@ -447,6 +490,7 @@ export function AppLayout() {
       )}
 
       <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
+      <KeyboardShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
     </div>
   )
 }
