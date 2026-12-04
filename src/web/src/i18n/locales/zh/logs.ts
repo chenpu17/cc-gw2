@@ -1,6 +1,54 @@
 export default {
   title: '请求日志',
   description: '搜索并筛选近期请求，快速定位提供商、模型、会话与失败记录。',
+  views: {
+    requests: '请求日志',
+    sessions: '会话'
+  },
+  sessions: {
+    title: '会话',
+    description: '按会话聚合 token、缓存、费用与失败；点击会话可回看它的完整请求。',
+    range: {
+      '1d': '24 小时',
+      '7d': '7 天',
+      '30d': '30 天'
+    },
+    searchPlaceholder: '搜索会话 ID',
+    refresh: '刷新',
+    refreshing: '刷新中',
+    summary: {
+      sessions: '会话数',
+      requests: '本页请求',
+      failures: '本页失败',
+      cost: '本页费用'
+    },
+    table: {
+      session: '会话',
+      lastSeen: '最后活动',
+      clients: '客户端',
+      models: '模型',
+      requests: '请求',
+      tokens: '输入 / 输出',
+      cacheRead: '缓存读取',
+      cost: '费用',
+      viewRequests: '查看请求'
+    },
+    unpriced: '未计价请求：{{count}}',    unknownUsage: '—',
+    empty: {
+      title: '还没有带会话 ID 的请求',
+      description: 'Claude Code 等客户端会随请求发送会话 ID；普通单次调用不会计入会话。'
+    },
+    error: {
+      title: '会话加载失败',
+      retry: '重试'
+    },
+    pagination: {
+      perPage: '每页',
+      previous: '上一页',
+      next: '下一页',
+      pageLabel: '第 {{page}} / {{total}} 页'
+    }
+  },
   filtersTitle: '筛选条件',
   filtersDescription: '组合多种条件精准定位请求记录。',
   summary: {

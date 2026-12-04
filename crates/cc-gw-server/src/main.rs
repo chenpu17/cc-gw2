@@ -760,6 +760,7 @@ fn build_router(state: AppState) -> Router {
         )
         .route("/api/keys/{id}/reveal", get(admin_routes::api_keys_reveal))
         .route("/api/logs", get(admin_routes::api_logs))
+        .route("/api/sessions", get(admin_routes::api_sessions))
         .route("/api/logs/export", post(admin_routes::api_logs_export))
         .route("/api/logs/cleanup", post(admin_routes::api_logs_cleanup))
         .route("/api/logs/clear", post(admin_routes::api_logs_clear))

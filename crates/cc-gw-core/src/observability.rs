@@ -1012,6 +1012,279 @@ pub fn query_logs(db_path: &Path, query: &LogQuery) -> Result<LogListResult> {
     Ok(LogListResult { total, items })
 }
 
+/// Filters for the session rollup. Sessions without any recorded id (single
+/// one-shot requests, clients that never sent a session header) are excluded:
+/// aggregating them under a synthetic id would invent conversations.
+#[derive(Debug, Default)]
+pub struct SessionQuery {
+    pub limit: i64,
+    pub offset: i64,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    pub endpoint: Option<String>,
+    pub client_kind: Option<String>,
+    /// Substring matched against the session id only.
+    pub q: Option<String>,
+}
+
+/// One conversation rolled up from `request_logs`. Token sums stay `None`
+/// when no row in the group reported usage, so the UI can render `—` instead
+/// of a misleading zero; `unpriced_requests` counts rows the pricing engine
+/// could not price.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub requests: i64,
+    pub failures: i64,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_creation_tokens: Option<i64>,
+    pub cache_write_30m_tokens: Option<i64>,
+    pub cache_write_12h_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub clients: Vec<String>,
+    pub models: Vec<String>,
+    pub endpoints: Vec<String>,
+    pub cost: Option<f64>,
+    pub unpriced_requests: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionListResult {
+    pub total: i64,
+    pub items: Vec<SessionSummary>,
+}
+
+fn build_session_filters(query: &SessionQuery) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
+    let mut conditions = vec![
+        "session_id IS NOT NULL".to_string(),
+        "session_id <> ''".to_string(),
+    ];
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+
+    if let Some(from) = query.from {
+        conditions.push("timestamp >= ?".to_string());
+        params.push(Box::new(from));
+    }
+    if let Some(to) = query.to {
+        conditions.push("timestamp <= ?".to_string());
+        params.push(Box::new(to));
+    }
+    if let Some(endpoint) = query.endpoint.as_deref().filter(|value| !value.is_empty()) {
+        conditions.push("endpoint = ?".to_string());
+        params.push(Box::new(endpoint.to_string()));
+    }
+    if let Some(client_kind) = query
+        .client_kind
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        conditions.push("client_kind = ?".to_string());
+        params.push(Box::new(client_kind.to_string()));
+    }
+    if let Some(keyword) = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let escaped = keyword
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        conditions.push("session_id LIKE ? ESCAPE '\\'".to_string());
+        params.push(Box::new(format!("%{escaped}%")));
+    }
+
+    (format!(" WHERE {}", conditions.join(" AND ")), params)
+}
+
+fn add_optional_sum(target: &mut Option<i64>, value: Option<i64>) {
+    if let Some(value) = value {
+        *target = Some(target.unwrap_or(0) + value);
+    }
+}
+
+/// Roll request logs up by session id over the selected window.
+///
+/// Two passes keep the page boundary at the session level: the first page
+/// selects the N most recent session ids, the second aggregates every
+/// (model, provider, endpoint, client) group belonging to those ids. Costs
+/// are folded per group so mixed-model sessions sum exact per-model prices
+/// instead of pricing an aggregate token blob. `session_id` is the only
+/// supported identity — gateway gaps are not presented as tool spans.
+pub fn query_sessions(
+    db_path: &Path,
+    query: &SessionQuery,
+    pricing: &PricingEngine,
+) -> Result<SessionListResult> {
+    let conn = open_db(db_path)?;
+    let limit = query.limit.clamp(1, 100);
+    let offset = query.offset.max(0);
+
+    let (where_clause, params) = build_session_filters(query);
+    let total: i64 = conn.query_row(
+        &format!("SELECT COUNT(DISTINCT session_id) FROM request_logs {where_clause}"),
+        rusqlite::params_from_iter(params.iter().map(|value| value.as_ref())),
+        |row| row.get(0),
+    )?;
+
+    let (where_clause, mut page_params) = build_session_filters(query);
+    page_params.push(Box::new(limit));
+    page_params.push(Box::new(offset));
+    let mut ids_stmt = conn.prepare(&format!(
+        "SELECT session_id, MAX(timestamp) AS last_seen
+         FROM request_logs
+         {where_clause}
+         GROUP BY session_id
+         ORDER BY last_seen DESC
+         LIMIT ? OFFSET ?"
+    ))?;
+    let ids: Vec<String> = ids_stmt
+        .query_map(
+            rusqlite::params_from_iter(page_params.iter().map(|value| value.as_ref())),
+            |row| row.get(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+
+    if ids.is_empty() {
+        return Ok(SessionListResult {
+            total,
+            items: Vec::new(),
+        });
+    }
+
+    let placeholders = std::iter::repeat("?")
+        .take(ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT session_id, model, provider, endpoint, client_kind,
+                COUNT(*),
+                SUM(CASE WHEN status_code IS NOT NULL AND status_code >= 400 THEN 1 ELSE 0 END),
+                SUM(input_tokens), SUM(output_tokens), SUM(cached_tokens),
+                SUM(cache_read_tokens), SUM(cache_creation_tokens),
+                SUM(cache_write_30m_tokens), SUM(cache_write_12h_tokens),
+                SUM(reasoning_tokens),
+                SUM(CASE WHEN input_tokens IS NULL THEN 1 ELSE 0 END),
+                {},
+                {},
+                MIN(timestamp), MAX(timestamp)
+         FROM request_logs
+         WHERE session_id IN ({placeholders})
+         GROUP BY session_id, model, provider, endpoint, client_kind",
+        crate::billing::BILLABLE_INPUT_SUM_SQL,
+        crate::billing::LEGACY_WRITE_SUM_SQL
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let group_params: Vec<Box<dyn rusqlite::ToSql>> = ids
+        .iter()
+        .map(|id| Box::new(id.clone()) as Box<dyn rusqlite::ToSql>)
+        .collect();
+    let mut rows = stmt.query(rusqlite::params_from_iter(
+        group_params.iter().map(|value| value.as_ref()),
+    ))?;
+
+    let mut sessions: HashMap<String, SessionSummary> = HashMap::new();
+    let mut folds: HashMap<String, CostFold> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let session_id: String = row.get(0)?;
+        let model: String = row.get(1)?;
+        let provider: String = row.get(2)?;
+        let endpoint: String = row.get(3)?;
+        let client_kind: Option<String> = row.get(4)?;
+        let requests: i64 = row.get(5)?;
+        let failures: i64 = row.get(6)?;
+        let unknown_usage: i64 = row.get(15)?;
+        let first_seen: i64 = row.get(18)?;
+        let last_seen: i64 = row.get(19)?;
+
+        let summary = sessions
+            .entry(session_id.clone())
+            .or_insert_with(|| SessionSummary {
+                session_id: session_id.clone(),
+                requests: 0,
+                failures: 0,
+                input_tokens: None,
+                output_tokens: None,
+                cache_read_tokens: None,
+                cache_creation_tokens: None,
+                cache_write_30m_tokens: None,
+                cache_write_12h_tokens: None,
+                reasoning_tokens: None,
+                first_seen,
+                last_seen,
+                clients: Vec::new(),
+                models: Vec::new(),
+                endpoints: Vec::new(),
+                cost: None,
+                unpriced_requests: 0,
+            });
+        summary.requests += requests;
+        summary.failures += failures;
+        summary.first_seen = summary.first_seen.min(first_seen);
+        summary.last_seen = summary.last_seen.max(last_seen);
+        if !model.is_empty() && !summary.models.contains(&model) {
+            summary.models.push(model.clone());
+        }
+        if !endpoint.is_empty() && !summary.endpoints.contains(&endpoint) {
+            summary.endpoints.push(endpoint.clone());
+        }
+        if let Some(client) = client_kind.filter(|value| !value.is_empty()) {
+            if !summary.clients.contains(&client) {
+                summary.clients.push(client);
+            }
+        }
+
+        let usage = UsageTotals {
+            input: row.get(7)?,
+            output: row.get(8)?,
+            cache_read: row.get(10)?,
+            cache_creation: row.get(11)?,
+            cache_write_30m: row.get(12)?,
+            cache_write_12h: row.get(13)?,
+            legacy_write: row.get(17)?,
+            billable_input: row.get(16)?,
+        };
+        add_optional_sum(&mut summary.input_tokens, usage.input);
+        add_optional_sum(&mut summary.output_tokens, usage.output);
+        add_optional_sum(&mut summary.cache_read_tokens, usage.cache_read);
+        add_optional_sum(&mut summary.cache_creation_tokens, usage.cache_creation);
+        add_optional_sum(&mut summary.cache_write_30m_tokens, usage.cache_write_30m);
+        add_optional_sum(&mut summary.cache_write_12h_tokens, usage.cache_write_12h);
+        add_optional_sum(&mut summary.reasoning_tokens, row.get(14)?);
+
+        let breakdown = pricing.compute(&model, Some(&provider), &usage);
+        folds
+            .entry(session_id)
+            .or_default()
+            .add(breakdown, requests, unknown_usage);
+    }
+
+    let mut items = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(mut summary) = sessions.remove(&id) else {
+            continue;
+        };
+        summary.clients.sort();
+        summary.models.sort();
+        summary.endpoints.sort();
+        if let Some(fold) = folds.remove(&id) {
+            let (cost, unpriced_requests) = fold.finish();
+            summary.cost = cost;
+            summary.unpriced_requests = unpriced_requests;
+        }
+        items.push(summary);
+    }
+
+    Ok(SessionListResult { total, items })
+}
+
 /// Whether the gateway has ever recorded a request. Deliberately unfiltered:
 /// the dashboard uses it to decide whether onboarding guidance may stay
 /// collapsed, and an endpoint-scoped summary must not make an idle filter look
@@ -2130,6 +2403,132 @@ mod tests {
         // No endpoint argument exists on purpose: traffic to one endpoint keeps
         // onboarding collapsed while the dashboard is scoped to another.
         assert!(has_any_request_log(&db_path).expect("after insert"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn query_sessions_rolls_up_usage_cost_and_failures() {
+        let root = std::env::temp_dir().join(format!(
+            "cc-gw2-observability-sessions-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let db_path = root.join("gateway.db");
+        initialize_database(&db_path).expect("init database");
+        let now = chrono::Utc::now().timestamp_millis();
+
+        let insert = |session: Option<&str>, model: &str, timestamp: i64| {
+            insert_request_log(
+                &db_path,
+                &RequestLogInput {
+                    timestamp,
+                    session_id: session.map(str::to_string),
+                    source_ip: None,
+                    client_kind: Some("claude-code".to_string()),
+                    user_agent: None,
+                    endpoint: "anthropic".to_string(),
+                    provider: "mock".to_string(),
+                    model: model.to_string(),
+                    client_model: None,
+                    stream: false,
+                    api_key_id: None,
+                    api_key_name: None,
+                    api_key_value: None,
+                },
+            )
+            .expect("insert request log")
+        };
+
+        let alpha_first = insert(Some("session-alpha"), "claude-sonnet-4-5", now - 4_000);
+        finalize_request_log(
+            &db_path,
+            alpha_first,
+            &RequestLogUpdate {
+                status_code: Some(200),
+                input_tokens: Some(1_000),
+                output_tokens: Some(100),
+                cache_read_tokens: Some(400),
+                ..Default::default()
+            },
+        )
+        .expect("finalize priced row");
+        // An unpriced model in the same session must not hide the priced rows'
+        // cost, but the request is still counted as unpriced.
+        let alpha_failed = insert(Some("session-alpha"), "legacy-unpriced", now - 3_000);
+        finalize_request_log(
+            &db_path,
+            alpha_failed,
+            &RequestLogUpdate {
+                status_code: Some(429),
+                ..Default::default()
+            },
+        )
+        .expect("finalize failed row");
+
+        let beta = insert(Some("session-beta"), "claude-haiku-4-5", now - 1_000);
+        finalize_request_log(
+            &db_path,
+            beta,
+            &RequestLogUpdate {
+                status_code: Some(200),
+                input_tokens: Some(50),
+                output_tokens: Some(5),
+                ..Default::default()
+            },
+        )
+        .expect("finalize beta row");
+        // No session id: a one-shot request is not a conversation.
+        insert(None, "claude-haiku-4-5", now - 500);
+
+        let result = query_sessions(
+            &db_path,
+            &SessionQuery {
+                limit: 20,
+                ..Default::default()
+            },
+            &test_pricing(),
+        )
+        .expect("query sessions");
+
+        assert_eq!(
+            result.total, 2,
+            "requests without a session id are excluded"
+        );
+        assert_eq!(result.items.len(), 2);
+        assert_eq!(result.items[0].session_id, "session-beta");
+        assert_eq!(result.items[0].requests, 1);
+
+        let alpha = &result.items[1];
+        assert_eq!(alpha.session_id, "session-alpha");
+        assert_eq!(alpha.requests, 2);
+        assert_eq!(alpha.failures, 1);
+        assert_eq!(alpha.input_tokens, Some(1_000));
+        assert_eq!(alpha.output_tokens, Some(100));
+        assert_eq!(alpha.cache_read_tokens, Some(400));
+        assert_eq!(alpha.clients, vec!["claude-code".to_string()]);
+        assert_eq!(
+            alpha.models,
+            vec![
+                "claude-sonnet-4-5".to_string(),
+                "legacy-unpriced".to_string()
+            ]
+        );
+        assert!(alpha.cost.expect("priced rows still produce a cost") > 0.0);
+        assert_eq!(alpha.unpriced_requests, 1);
+
+        let recent = query_sessions(
+            &db_path,
+            &SessionQuery {
+                from: Some(now - 2_000),
+                limit: 20,
+                ..Default::default()
+            },
+            &test_pricing(),
+        )
+        .expect("filtered query");
+        assert_eq!(recent.total, 1);
+        assert_eq!(recent.items[0].session_id, "session-beta");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

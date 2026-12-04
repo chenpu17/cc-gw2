@@ -141,6 +141,20 @@ test('@data logs with populated rows', async ({ page }) => {
   await expectPageSnapshot(page, 'data-logs.png', { fullPage: true })
 })
 
+test('@data sessions with seeded conversations', async ({ page }) => {
+  const settled = page
+    .waitForResponse((response) => new URL(response.url()).pathname === '/api/sessions', {
+      timeout: 15_000
+    })
+    .catch(() => null)
+  await gotoPage(page, '/ui/logs?view=sessions')
+  await settled
+  await expect(page.getByTestId('sessions-panel')).toContainText('fixture-session-alpha')
+  await hideVolatileVisualValues(page)
+  await expectPageSnapshot(page, 'data-sessions-viewport.png')
+  await expectPageSnapshot(page, 'data-sessions.png', { fullPage: true })
+})
+
 test('@data events with seeded entries', async ({ page, request }) => {
   // Traffic requests only record *request logs*; gateway events come from
   // system actions. Without this seed the page renders its empty state, so

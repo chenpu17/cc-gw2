@@ -45,6 +45,9 @@ export const queryKeys = {
     recent: (endpoint = 'all') => ['logs', 'recent', endpoint] as const,
     detail: (id: number | string | null) => ['logs', 'detail', id] as const
   },
+  sessions: {
+    list: (params: Record<string, unknown>) => ['sessions', params] as const
+  },
   events: {
     list: (params: { limit?: number; cursor?: number; level?: string; type?: string }) => ['events', params] as const,
     stats: () => ['events', 'stats'] as const

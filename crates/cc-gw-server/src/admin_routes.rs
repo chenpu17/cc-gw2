@@ -2610,6 +2610,57 @@ pub(super) async fn api_logs(
     }
 }
 
+pub(super) async fn api_sessions(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let session_query = cc_gw_core::observability::SessionQuery {
+        limit: query
+            .get("limit")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(20),
+        offset: query
+            .get("offset")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0),
+        from: query.get("from").and_then(|value| value.parse().ok()),
+        to: query.get("to").and_then(|value| value.parse().ok()),
+        endpoint: query
+            .get("endpoint")
+            .cloned()
+            .filter(|value| !value.is_empty()),
+        client_kind: query
+            .get("clientKind")
+            .cloned()
+            .filter(|value| !value.is_empty()),
+        q: query.get("q").cloned().filter(|value| !value.is_empty()),
+    };
+    let db_path = state.paths.db_path.clone();
+    let pricing = pricing_engine(&state);
+    let currency = pricing.display_currency().code().to_string();
+    match state
+        .blocking
+        .run_with_timeout("api_sessions", ADMIN_QUERY_TIMEOUT, move || {
+            let result =
+                cc_gw_core::observability::query_sessions(&db_path, &session_query, &pricing)?;
+            let mut value = serde_json::to_value(result)?;
+            if let Some(object) = value.as_object_mut() {
+                object.insert("costCurrency".to_string(), json!(currency));
+            }
+            Ok::<Value, anyhow::Error>(value)
+        })
+        .await
+    {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(error)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+        Err(error) => blocking_error_response(error),
+    }
+}
+
 pub(super) async fn api_logs_export(
     State(state): State<AppState>,
     Json(body): Json<Value>,

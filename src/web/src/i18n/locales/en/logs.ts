@@ -1,6 +1,55 @@
 export default {
   title: 'Request Logs',
   description: 'Search and filter recent traffic by provider, model, session, status, and date.',
+  views: {
+    requests: 'Requests',
+    sessions: 'Sessions'
+  },
+  sessions: {
+    title: 'Sessions',
+    description: 'Token, cache, cost, and failures rolled up per session; open one to replay its requests.',
+    range: {
+      '1d': '24 hours',
+      '7d': '7 days',
+      '30d': '30 days'
+    },
+    searchPlaceholder: 'Search session ID',
+    refresh: 'Refresh',
+    refreshing: 'Refreshing',
+    summary: {
+      sessions: 'Sessions',
+      requests: 'Page requests',
+      failures: 'Page failures',
+      cost: 'Page cost'
+    },
+    table: {
+      session: 'Session',
+      lastSeen: 'Last seen',
+      clients: 'Clients',
+      models: 'Models',
+      requests: 'Requests',
+      tokens: 'Input / output',
+      cacheRead: 'Cache read',
+      cost: 'Cost',
+      viewRequests: 'View requests'
+    },
+    unpriced: 'Unpriced requests: {{count}}',
+    unknownUsage: '—',
+    empty: {
+      title: 'No requests with a session ID yet',
+      description: 'Clients such as Claude Code send a session ID with each request; one-off calls are not grouped.'
+    },
+    error: {
+      title: 'Unable to load sessions',
+      retry: 'Retry'
+    },
+    pagination: {
+      perPage: 'Per page',
+      previous: 'Previous',
+      next: 'Next',
+      pageLabel: 'Page {{page}} / {{total}}'
+    }
+  },
   filtersTitle: 'Filters',
   filtersDescription: 'Combine conditions to zero in on the requests you care about.',
   summary: {
