@@ -48,6 +48,50 @@ test('keyboard help, g-sequence navigation, and typing guards', async ({ page })
   await expect(dialog).toBeHidden()
 })
 
+test('every visible control exposes an accessible name', async ({ page }) => {
+  const baseUrl = harness.baseUrl()
+  // WCAG 4.1.2: icon-only actions must still be announced. Scanning the
+  // primary workspaces catches shortcuts added without a label.
+  const paths = [
+    '/',
+    '/logs',
+    '/usage',
+    '/events',
+    '/models',
+    '/providers',
+    '/routing',
+    '/api-keys',
+    '/access',
+    '/settings',
+    '/help'
+  ]
+
+  for (const path of paths) {
+    await page.goto(`${baseUrl}/ui${path}`)
+    await expect(page.getByRole('heading', { level: 1 }).first()).toBeVisible()
+
+    const controls = page.locator('main button:visible, main a:visible')
+    const count = await controls.count()
+    for (let index = 0; index < count; index += 1) {
+      const control = controls.nth(index)
+      const name = await control.evaluate((element) => {
+        const ariaLabel = element.getAttribute('aria-label')?.trim()
+        if (ariaLabel) return ariaLabel
+        if (element.getAttribute('aria-labelledby')) return 'labelledby'
+        const text = element.textContent?.trim()
+        if (text) return text
+        const imageAlt = element.querySelector('img[alt]')?.getAttribute('alt')?.trim()
+        if (imageAlt) return imageAlt
+        return element.getAttribute('title')?.trim() ?? ''
+      })
+      expect(
+        name,
+        `${path} control #${index} has no accessible name: ${await control.evaluate((element) => element.outerHTML.slice(0, 120))}`
+      ).not.toBe('')
+    }
+  }
+})
+
 test('scrolling tables are reachable from the keyboard', async ({ page }) => {
   const baseUrl = harness.baseUrl()
   // API keys always renders its table (the wildcard row exists by default);

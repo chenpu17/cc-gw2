@@ -321,7 +321,11 @@ export function ProtocolSection({
               <Label className="text-sm font-medium text-foreground">{t('settings.protocol.http.enable')}</Label>
               <p className="text-xs text-muted-foreground">{t('settings.protocol.http.hint')}</p>
             </div>
-            <Switch checked={form.httpEnabled} onCheckedChange={(checked) => onSetForm((previous) => ({ ...previous, httpEnabled: checked }))} />
+            <Switch
+              aria-label={t('settings.protocol.http.enable')}
+              checked={form.httpEnabled}
+              onCheckedChange={(checked) => onSetForm((previous) => ({ ...previous, httpEnabled: checked }))}
+            />
           </div>
 
           {form.httpEnabled ? (
@@ -344,7 +348,11 @@ export function ProtocolSection({
               </div>
               <p className="text-xs text-muted-foreground">{t('settings.protocol.https.hint')}</p>
             </div>
-            <Switch checked={form.httpsEnabled} onCheckedChange={(checked) => onSetForm((previous) => ({ ...previous, httpsEnabled: checked }))} />
+            <Switch
+              aria-label={t('settings.protocol.https.enable')}
+              checked={form.httpsEnabled}
+              onCheckedChange={(checked) => onSetForm((previous) => ({ ...previous, httpsEnabled: checked }))}
+            />
           </div>
 
           {form.httpsEnabled ? (
@@ -491,7 +499,11 @@ export function SecuritySection({
                 <Badge variant={authForm.enabled ? 'success' : 'secondary'}>
                   {authForm.enabled ? t('settings.auth.statusEnabled') : t('settings.auth.statusDisabled')}
                 </Badge>
-                <Switch checked={authForm.enabled} onCheckedChange={(checked) => onSetAuthForm((previous) => ({ ...previous, enabled: checked }))} />
+                <Switch
+                  aria-label={t('settings.auth.enable')}
+                  checked={authForm.enabled}
+                  onCheckedChange={(checked) => onSetAuthForm((previous) => ({ ...previous, enabled: checked }))}
+                />
               </div>
             </div>
 
@@ -1044,7 +1056,12 @@ function ToggleCard({
         <Label className={cn('text-sm font-semibold text-foreground', labelClassName)}>{label}</Label>
         <p className={cn('text-xs text-muted-foreground', hintClassName)}>{hint}</p>
       </div>
-      <Switch checked={checked} onCheckedChange={onCheckedChange} className="self-start sm:self-auto" />
+      <Switch
+        aria-label={label}
+        checked={checked}
+        onCheckedChange={onCheckedChange}
+        className="self-start sm:self-auto"
+      />
     </div>
   )
 }
