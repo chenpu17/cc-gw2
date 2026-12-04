@@ -80,6 +80,51 @@ test('models filters narrow the catalog and can be cleared', async ({ page }) =>
   await expect(page.getByTestId('models-result-count')).toContainText('3 个结果')
 })
 
+test('narrow screens scroll the catalog instead of crushing columns', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(`${aggregateHarness.baseUrl()}/ui/models`)
+  await expect(page.getByRole('heading', { name: '模型', level: 1 })).toBeVisible()
+
+  // The empty detail panel is a desktop hint; it must not occupy the viewport.
+  await expect(page.getByTestId('models-detail')).toBeHidden()
+
+  const table = page.getByTestId('models-table')
+  const metrics = await table.evaluate((element) => {
+    const container = element.parentElement as HTMLElement
+    const header = element.querySelector('thead') as HTMLElement | null
+    return {
+      scrollWidth: container.scrollWidth,
+      clientWidth: container.clientWidth,
+      headerHeight: header?.getBoundingClientRect().height ?? 0
+    }
+  })
+  // A minimum table width turns compression into explicit horizontal scroll...
+  expect(metrics.scrollWidth).toBeGreaterThan(metrics.clientWidth)
+  // ...and the header stays a single 36px row (no per-character wrapping).
+  expect(metrics.headerHeight).toBeLessThan(48)
+
+  // The model column is pinned while the rest scrolls.
+  const container = table.locator('..')
+  await container.evaluate((element) => {
+    element.scrollLeft = 320
+  })
+  const firstCell = page.getByTestId('model-row-agg:agg-model').locator('td').first()
+  const cellBox = await firstCell.boundingBox()
+  expect(cellBox).not.toBeNull()
+  expect(cellBox!.x).toBeLessThan(60)
+
+  // The bottom tab bar points at the workspace it is actually showing.
+  const primaryNav = page.getByRole('navigation', { name: '主导航' })
+  await expect(primaryNav.getByRole('link', { name: '模型' })).toHaveAttribute(
+    'aria-current',
+    'page'
+  )
+
+  // Selecting a row still reveals the detail below the list.
+  await page.getByTestId('model-row-agg:agg-model').locator('td').first().click()
+  await expect(page.getByTestId('models-detail')).toBeVisible()
+})
+
 test('providers stay reachable from the shared tab strip and via deep link', async ({ page }) => {
   await page.goto(`${harness.baseUrl()}/ui/models`)
   await page.getByTestId('workspace-tab-providers').click()

@@ -57,14 +57,16 @@ export function ModelsTable({
         ) : rows.length === 0 ? (
           <div className="p-4">{emptyState}</div>
         ) : (
-          <Table data-testid="models-table">
+          <Table data-testid="models-table" className="min-w-[880px]">
             <TableHeader>
               <TableRow className="hover:bg-transparent">
-                <TableHead className="h-9">{t('models.table.model')}</TableHead>
-                <TableHead className="h-9">{t('models.table.provider')}</TableHead>
-                <TableHead className="h-9">{t('models.table.protocol')}</TableHead>
-                <TableHead className="h-9">{t('models.table.status')}</TableHead>
-                <TableHead className="h-9 text-right">
+                <TableHead className="sticky left-0 z-20 h-9 whitespace-nowrap bg-card">
+                  {t('models.table.model')}
+                </TableHead>
+                <TableHead className="h-9 whitespace-nowrap">{t('models.table.provider')}</TableHead>
+                <TableHead className="h-9 whitespace-nowrap">{t('models.table.protocol')}</TableHead>
+                <TableHead className="h-9 whitespace-nowrap">{t('models.table.status')}</TableHead>
+                <TableHead className="h-9 whitespace-nowrap text-right">
                   <button
                     type="button"
                     onClick={onToggleSort}
@@ -80,9 +82,9 @@ export function ModelsTable({
                     {sortByRequests ? <ArrowDown className="h-3 w-3" aria-hidden="true" /> : null}
                   </button>
                 </TableHead>
-                <TableHead className="h-9 text-right">{t('models.table.ttft')}</TableHead>
-                <TableHead className="h-9 text-right">{t('models.table.tpot')}</TableHead>
-                <TableHead className="h-9 text-right">{t('models.table.cost')}</TableHead>
+                <TableHead className="h-9 whitespace-nowrap text-right">{t('models.table.ttft')}</TableHead>
+                <TableHead className="h-9 whitespace-nowrap text-right">{t('models.table.tpot')}</TableHead>
+                <TableHead className="h-9 whitespace-nowrap text-right">{t('models.table.cost')}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -109,7 +111,7 @@ export function ModelsTable({
                       selected && 'bg-muted'
                     )}
                   >
-                    <TableCell className="py-2">
+                    <TableCell className="sticky left-0 z-10 bg-card py-2 group-hover:bg-muted/50 group-data-[state=selected]:bg-muted">
                       <div className="flex min-w-0 flex-col gap-0.5">
                         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                           <span className="truncate font-mono text-[13px] font-medium text-foreground">

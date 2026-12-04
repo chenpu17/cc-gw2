@@ -42,7 +42,7 @@ export function ModelStatusBadges({
 
   if (aggregate || !hasStatusBreakdown(stats)) {
     return (
-      <span className="text-[11px] text-muted-foreground" data-testid="model-status-unsampled">
+      <span className="whitespace-nowrap text-[11px] text-muted-foreground" data-testid="model-status-unsampled">
         {t('models.status.unsampled')}
       </span>
     )
@@ -55,7 +55,7 @@ export function ModelStatusBadges({
 
   if (ok + rateLimited + failed + pending === 0) {
     return (
-      <span className="text-[11px] text-muted-foreground" data-testid="model-status-no-traffic">
+      <span className="whitespace-nowrap text-[11px] text-muted-foreground" data-testid="model-status-no-traffic">
         {t('models.status.noTraffic')}
       </span>
     )

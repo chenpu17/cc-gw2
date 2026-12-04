@@ -22,7 +22,9 @@ function isNavigationItemActive(pathname: string, item: (typeof navigationRoutes
 }
 
 /** mobile bottom tab bar: the four core destinations + a "more" drawer entry */
-const mobileTabPaths = ['/', '/logs', '/providers', '/api-keys']
+// `/models` is the primary entry of the models/providers workspace; pointing
+// the tab at `/providers` made the bar disagree with the page title.
+const mobileTabPaths = ['/', '/logs', '/models', '/api-keys']
 
 function GatewayBrandMark({ compact }: { compact?: boolean }) {
   return (

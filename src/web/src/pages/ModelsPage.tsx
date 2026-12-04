@@ -102,16 +102,20 @@ export default function ModelsPage() {
               registerRow={state.registerRow}
             />
 
-            <ModelDetailPanel
-              row={state.selectedRow}
-              provider={state.selectedProvider}
-              config={state.config}
-              references={state.references}
-              aggregateMemberships={state.aggregateMemberships}
-              customEndpoints={state.customEndpoints}
-              costCurrency={state.costCurrency}
-              onClose={() => state.selectRow(null)}
-            />
+            {/* Below lg the detail sits under the list; an empty placeholder
+                would just consume the mobile viewport, so keep it desktop-only. */}
+            <div className={state.selectedRow ? 'min-w-0' : 'hidden min-w-0 lg:block'}>
+              <ModelDetailPanel
+                row={state.selectedRow}
+                provider={state.selectedProvider}
+                config={state.config}
+                references={state.references}
+                aggregateMemberships={state.aggregateMemberships}
+                customEndpoints={state.customEndpoints}
+                costCurrency={state.costCurrency}
+                onClose={() => state.selectRow(null)}
+              />
+            </div>
           </div>
         </>
       )}
