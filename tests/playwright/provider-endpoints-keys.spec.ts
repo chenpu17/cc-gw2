@@ -120,9 +120,14 @@ test('stored legacy key is write-only, kept on blank, and explicitly clearable',
   expect(JSON.stringify(initial)).not.toContain('legacy-key')
 
   await page.goto(`${baseUrl}/ui/providers`)
-  await page.getByTestId('provider-rail-row').filter({ hasText: 'Stub Provider' }).click()
+  const legacyRailRow = page.getByTestId('provider-rail-row').filter({ hasText: 'Stub Provider' })
+  // The rail and the profile share one auth presentation: a stored legacy key
+  // must read as configured in both places (issue #29).
+  await expect(legacyRailRow).toContainText('已配置 API Key')
+  await legacyRailRow.click()
   const panel = page.getByTestId('provider-detail-panel')
   await expect(panel).toBeVisible()
+  await expect(panel.getByTestId('provider-auth-state')).toHaveText('已配置 API Key')
   await panel.getByTestId('provider-edit').click()
 
   // Blank save keeps the stored key; the field shows an empty "configured" input.
@@ -149,6 +154,12 @@ test('stored legacy key is write-only, kept on blank, and explicitly clearable',
   await expect(apiKeyInput).toHaveAttribute('placeholder', '保存后清除密钥')
   await panel.getByTestId('provider-save').click()
   await expect(page.getByText('已更新提供商：Stub Provider Renamed')).toBeVisible()
+
+  // Clearing the last credential flips both surfaces to the same "none" state.
+  await expect(
+    page.getByTestId('provider-rail-row').filter({ hasText: 'Stub Provider Renamed' })
+  ).toContainText('未配置密钥')
+  await expect(panel.getByTestId('provider-auth-state')).toHaveText('未配置密钥')
 
   const cleared = await getConfig(request, baseUrl)
   const clearedProvider = cleared.providers.find((provider: any) => provider.id === 'stub')
@@ -224,7 +235,11 @@ test('dual-endpoint provider routes native protocols and switches keys', async (
   // UI：切换 active 密钥到 key-b 并保存（行序即 key-a、key-b；输入值不算
   // 文本内容，hasText 过滤不了 input，按序取第二行）
   await page.goto(`${baseUrl}/ui/providers`)
-  await page.getByTestId('provider-rail-row').filter({ hasText: 'Dual Surface' }).click()
+  const dualRailRow = page.getByTestId('provider-rail-row').filter({ hasText: 'Dual Surface' })
+  // Named keys count as configured in the rail and are itemized in the profile.
+  await expect(dualRailRow).toContainText('2 个密钥')
+  await dualRailRow.click()
+  await expect(page.getByTestId('provider-auth-state')).toHaveText('2 个命名密钥 · 当前 key-a')
   const panel = page.getByTestId('provider-detail-panel')
   await expect(panel).toBeVisible()
   // 面板默认只读档案，显式进入编辑

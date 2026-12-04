@@ -407,6 +407,7 @@ export default {
     modelsMeta_other: '{{count}} models',
     keysMeta_one: '{{count}} key',
     keysMeta_other: '{{count}} keys',
+    singleKeyMeta: 'API key configured',
     noKeysMeta: 'no keys',
     dirtyHint: 'Unsaved changes',
     save: 'Save changes',

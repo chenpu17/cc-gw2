@@ -492,6 +492,40 @@ export interface ProviderTestResult {
   testedAt: number
 }
 
+/**
+ * One auth presentation used by both the provider rail and the profile view.
+ * `keys` wins over the legacy single `apiKey`; a named key only counts when it
+ * actually holds a stored value (`configured` on read responses, non-empty
+ * draft value otherwise). Aggregate providers never forward requests, so auth
+ * is not applicable instead of "missing".
+ */
+export interface ProviderAuthSummary {
+  kind: 'aggregate' | 'named' | 'single' | 'missing'
+  /** Named keys that hold a stored value. */
+  namedKeys: number
+  /** Label/id of the effective named key (`named` only). */
+  activeKeyLabel?: string
+}
+
+export function summarizeProviderAuth(provider: ProviderConfig): ProviderAuthSummary {
+  if (provider.type === 'aggregate') {
+    return { kind: 'aggregate', namedKeys: 0 }
+  }
+  const usableKeys = (provider.keys ?? []).filter(
+    (key) => key.configured ?? key.value.trim().length > 0
+  )
+  const activeKey = usableKeys.find((key) => key.active) ?? usableKeys[0]
+  if (activeKey) {
+    return {
+      kind: 'named',
+      namedKeys: usableKeys.length,
+      activeKeyLabel: activeKey.label || activeKey.id
+    }
+  }
+  const singleKeyConfigured = provider.apiKeyConfigured ?? Boolean(provider.apiKey?.trim())
+  return { kind: singleKeyConfigured ? 'single' : 'missing', namedKeys: 0 }
+}
+
 export function routeTargetMatchesProvider(target: string, providerId: string): boolean {
   if (!target) return false
   const [targetProvider] = target.split(':')

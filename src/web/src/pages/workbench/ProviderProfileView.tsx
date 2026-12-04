@@ -12,6 +12,7 @@ import { queryKeys } from '@/services/queryKeys'
 import { cn } from '@/lib/utils'
 import type { ProviderConfig, ProviderEndpointProtocol } from '@/types/providers'
 import { describeAuthMode, providerTypeLabel } from './ProviderDrawerSteps'
+import { summarizeProviderAuth } from './shared'
 
 const ENDPOINT_PROTOCOL_SHORT: Record<ProviderEndpointProtocol, string> = {
   anthropic: 'Anthropic',
@@ -82,20 +83,17 @@ export function ProviderProfileView({ provider }: { provider: ProviderConfig }) 
   const { t } = useTranslation()
   const isAggregate = provider.type === 'aggregate'
 
-  const activeKey = useMemo(() => {
-    if (!provider.keys || provider.keys.length === 0) return null
-    return provider.keys.find((key) => key.active) ?? provider.keys[0]
-  }, [provider.keys])
-
-  const hasStoredApiKey = provider.apiKeyConfigured ?? Boolean(provider.apiKey)
-  const keyState = activeKey
-    ? t('providers.profile.namedKeys', {
-        count: provider.keys?.length ?? 0,
-        id: activeKey.label || activeKey.id
-      })
-    : hasStoredApiKey
-      ? t('providers.profile.singleKey')
-      : t('providers.profile.noKey')
+  const auth = useMemo(() => summarizeProviderAuth(provider), [provider])
+  const keyState =
+    auth.kind === 'named'
+      ? t('providers.profile.namedKeys', {
+          count: auth.namedKeys,
+          id: auth.activeKeyLabel
+        })
+      : auth.kind === 'single'
+        ? t('providers.profile.singleKey')
+        : t('providers.profile.noKey')
+  const hasCredential = auth.kind === 'named' || auth.kind === 'single'
 
   const advancedFlags = useMemo(() => {
     const flags: string[] = []
@@ -164,7 +162,11 @@ export function ProviderProfileView({ provider }: { provider: ProviderConfig }) 
               <span className="flex flex-wrap items-center gap-2">
                 <span>{describeAuthMode(provider.type, provider.authMode ?? 'apiKey', t)}</span>
                 <span className="text-muted-foreground">·</span>
-                <span className={cn(activeKey || hasStoredApiKey ? 'text-foreground' : 'text-warning')}>
+                <span
+                  data-testid="provider-auth-state"
+                  data-auth-kind={auth.kind}
+                  className={cn(hasCredential ? 'text-foreground' : 'text-warning')}
+                >
                   {keyState}
                 </span>
               </span>

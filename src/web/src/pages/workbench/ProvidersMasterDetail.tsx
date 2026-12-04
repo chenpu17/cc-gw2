@@ -18,6 +18,7 @@ import { cn } from '@/lib/utils'
 import type { ProviderConfig } from '@/types/providers'
 import { PROVIDER_TYPE_OPTIONS, providerTypeLabel } from './ProviderDrawerSteps'
 import { ProviderDetailPanel } from './ProviderDetailPanel'
+import { summarizeProviderAuth } from './shared'
 import type { ProvidersState } from './useProvidersState'
 
 interface ProvidersMasterDetailProps {
@@ -120,12 +121,14 @@ export function ProvidersMasterDetail({
     const parts: string[] = []
     const modelCount = provider.models?.length ?? 0
     parts.push(t('providers.masterDetail.modelsMeta', { count: modelCount }))
-    if (provider.type !== 'aggregate') {
-      const keyCount = provider.keys?.length ?? 0
+    const auth = summarizeProviderAuth(provider)
+    if (auth.kind !== 'aggregate') {
       parts.push(
-        keyCount > 0
-          ? t('providers.masterDetail.keysMeta', { count: keyCount })
-          : t('providers.masterDetail.noKeysMeta')
+        auth.kind === 'named'
+          ? t('providers.masterDetail.keysMeta', { count: auth.namedKeys })
+          : auth.kind === 'single'
+            ? t('providers.masterDetail.singleKeyMeta')
+            : t('providers.masterDetail.noKeysMeta')
       )
     }
     return parts.join(' · ')

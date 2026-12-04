@@ -399,6 +399,7 @@ export default {
     backToList: '返回列表',
     modelsMeta: '{{count}} 个模型',
     keysMeta: '{{count}} 个密钥',
+    singleKeyMeta: '已配置 API Key',
     noKeysMeta: '未配置密钥',
     dirtyHint: '有未保存的修改',
     save: '保存修改',
