@@ -1,83 +1,222 @@
 /**
- * Seeded data-state visual regression (desktop-zh only — `@data` is in the
- * en/narrow `grepInvert` list). Generates realistic traffic through the gateway
- * before navigating, so dashboard / logs show populated metrics, charts and
- * rows rather than empty-state shells (covered by visual.spec.ts).
+ * Seeded data-state visual regression.
+ *
+ * Unlike `visual.spec.ts` (empty shells), this suite first writes deterministic
+ * fictional providers/models/routes into the isolated gateway and drives a
+ * fixed traffic mix through the real proxy path (success, cache split,
+ * streaming, long context, wildcard/unpriced, 429 and 5xx). The resulting
+ * dashboard / models / routing / logs baselines therefore cover populated
+ * tables, charts, costs and failure rows.
+ *
+ * Matrix: canonical desktop-zh + desktop-en + narrow-zh projects capture the
+ * light, minimal family; dark (minimal) viewport baselines are captured in the
+ * canonical project only. Every volatile cell (timestamps, measured latency,
+ * ids) stays masked via `data-visual-volatile` — tokens and prices are fixed by
+ * the fixture markers instead.
  */
-import { visualTest as test, expect, expectPageSnapshot, hideVolatileVisualValues, waitForVisualReady } from './visual-helpers'
+import type { Page } from '@playwright/test'
 import { createGatewayHarness } from './harness'
+import { seedCockpitConfig, seedCockpitTraffic } from './data-fixtures'
+import {
+  expect,
+  visualTest as test,
+  expectPageSnapshot,
+  hideVolatileVisualValues,
+  waitForVisualReady,
+} from './visual-helpers'
 
 const harness = createGatewayHarness()
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ request }) => {
   await harness.start()
+  await seedCockpitConfig(request, harness)
+  await seedCockpitTraffic(request, harness)
 })
 
 test.afterAll(async () => {
   await harness.stop()
 })
 
-test.describe('@data seeded data-state', () => {
-  test.beforeAll(async ({ request }) => {
-    const baseUrl = harness.baseUrl()
-    // Mix of anthropic-protocol and openai-protocol requests to vary the logs.
-    for (let i = 0; i < 12; i += 1) {
-      await request.post(`${baseUrl}/v1/messages`, {
-        data: {
-          model: 'stub-model',
-          messages: [{ role: 'user', content: [{ type: 'text', text: `data-state request ${i}` }] }],
-        },
-        headers: { 'content-type': 'application/json' },
-      })
+function h1(page: Page) {
+  return page.getByRole('heading', { level: 1 })
+}
+
+type VisualTheme = 'light' | 'dark'
+
+/** Navigate and pin the color axis AFTER the helper's light/minimal pin. */
+async function gotoPage(page: Page, path: string, theme: VisualTheme = 'light') {
+  await page.goto(`${harness.baseUrl()}${path}`)
+  if (theme === 'dark') {
+    await page.evaluate(() => {
+      window.localStorage.setItem('cc-gw-theme', 'dark')
+      window.localStorage.setItem('cc-gw-skin', 'minimal')
+    })
+    await page.reload()
+  }
+  await waitForVisualReady(page, h1(page))
+}
+
+/** Wait for the page's primary data query, skipping if it was already cached. */
+async function openPopulated(
+  page: Page,
+  path: string,
+  apiPath: string,
+  theme: VisualTheme = 'light'
+) {
+  const settled = page
+    .waitForResponse((response) => new URL(response.url()).pathname === apiPath, { timeout: 15_000 })
+    .catch(() => null)
+  await gotoPage(page, path, theme)
+  await settled
+  await page.waitForTimeout(300)
+}
+
+async function openDashboard(page: Page, theme: VisualTheme = 'light') {
+  await openPopulated(page, '/ui/', '/api/dashboard/summary', theme)
+  await expect(page.getByText('anthropic-lab').first()).toBeVisible()
+}
+
+async function openModels(page: Page, theme: VisualTheme = 'light') {
+  await openPopulated(page, '/ui/models', '/api/stats/model', theme)
+  await expect(page.getByTestId('models-table')).toBeVisible()
+  await expect(page.getByTestId('model-row-openai-lab:gpt-6.2-astra')).toBeVisible()
+}
+
+async function openRouting(page: Page, theme: VisualTheme = 'light') {
+  await gotoPage(page, '/ui/routing', theme)
+  await expect(page.getByTestId('routing-hit-simulator')).toContainText('→')
+}
+
+async function openLogs(page: Page, theme: VisualTheme = 'light') {
+  await openPopulated(page, '/ui/logs', '/api/logs', theme)
+  // The logs page swaps the table for stacked cards under `md`; `data-log-id`
+  // tags both the table row and the narrow card, so wait for whichever layout
+  // is visible in this project's viewport.
+  await expect(page.locator('[data-log-id]:visible').first()).toBeVisible()
+}
+
+async function expectNoPageOverflow(page: Page) {
+  const metrics = await page.evaluate(() => {
+    const scroll = document.querySelector('[data-testid="app-scroll"]') as HTMLElement | null
+    return {
+      documentOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      scrollOverflow: scroll ? scroll.scrollWidth - scroll.clientWidth : null,
     }
-    for (let i = 0; i < 4; i += 1) {
-      await request.post(`${baseUrl}/v1/chat/completions`, {
-        data: {
-          model: 'stub-model',
-          messages: [{ role: 'user', content: `openai data-state ${i}` }],
-        },
-        headers: { 'content-type': 'application/json' },
-      })
+  })
+  expect(metrics.documentOverflow, 'document overflows horizontally').toBeLessThanOrEqual(1)
+  expect(metrics.scrollOverflow, 'app-scroll overflows horizontally').toBeLessThanOrEqual(1)
+}
+
+test('@data dashboard with populated traffic', async ({ page }) => {
+  await openDashboard(page)
+  await hideVolatileVisualValues(page)
+  await expectPageSnapshot(page, 'data-dashboard-viewport.png')
+  await expectPageSnapshot(page, 'data-dashboard.png', { fullPage: true })
+})
+
+test('@data dashboard at 1280x800 desktop first screen', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name.startsWith('narrow'), 'desktop first-screen capture')
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await openDashboard(page)
+  await hideVolatileVisualValues(page)
+  await expectPageSnapshot(page, 'data-dashboard-1280.png')
+})
+
+test('@data models with populated traffic', async ({ page }) => {
+  await openModels(page)
+  await hideVolatileVisualValues(page)
+  await expectPageSnapshot(page, 'data-models.png', { fullPage: true })
+})
+
+test('@data routing with populated traffic', async ({ page }) => {
+  await openRouting(page)
+  await hideVolatileVisualValues(page)
+  await expectPageSnapshot(page, 'data-routing.png')
+})
+
+test('@data logs with populated rows', async ({ page }) => {
+  await openLogs(page)
+  await hideVolatileVisualValues(page)
+  await expectPageSnapshot(page, 'data-logs-viewport.png')
+  await expectPageSnapshot(page, 'data-logs.png', { fullPage: true })
+})
+
+test('@data events with seeded entries', async ({ page, request }) => {
+  // Traffic requests only record *request logs*; gateway events come from
+  // system actions. Without this seed the page renders its empty state, so
+  // the baseline would cover no event card at all.
+  await request.post(`${harness.baseUrl()}/api/keys`, { data: { name: 'Data State Event Seed' } })
+
+  await gotoPage(page, '/ui/events')
+  // Two matches by design: the card's message and its API-key meta chip.
+  await expect(page.getByText('Data State Event Seed').first()).toBeVisible()
+  await page.waitForTimeout(300)
+  await hideVolatileVisualValues(page)
+  await expectPageSnapshot(page, 'data-events.png', { fullPage: true })
+})
+
+test('@data dark dashboard, models and logs stay legible', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop-zh', 'dark matrix runs in the canonical project')
+
+  await openDashboard(page, 'dark')
+  await hideVolatileVisualValues(page)
+  await expectPageSnapshot(page, 'data-dashboard-dark.png')
+
+  await openModels(page, 'dark')
+  await hideVolatileVisualValues(page)
+  await expectPageSnapshot(page, 'data-models-dark.png')
+
+  await openLogs(page, 'dark')
+  await hideVolatileVisualValues(page)
+  await expectPageSnapshot(page, 'data-logs-dark.png')
+})
+
+test('@data failed log opens the inspector with the upstream cause', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop-zh', 'zh canonical interaction assertion')
+
+  await page.goto(`${harness.baseUrl()}/ui/logs`)
+  await waitForVisualReady(page, h1(page))
+  await expect(page.locator('tbody tr[data-log-id]').first()).toBeVisible()
+
+  await page.getByRole('button', { name: '仅看失败' }).click()
+  const failed = page.locator('tbody tr[data-log-id]').first()
+  await expect(failed).toBeVisible()
+  await failed.getByRole('button', { name: '详情' }).click()
+
+  await expect(page.getByTestId('log-details-inspector')).toBeVisible()
+  await expect(page.getByTestId('log-error-summary')).toContainText('fixture upstream')
+})
+
+test('@data model detail exposes seeded routing references', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop-zh', 'zh canonical interaction assertion')
+
+  await openModels(page)
+  await page.getByTestId('model-row-anthropic-lab:claude-opus-4-5').click()
+  const detail = page.getByTestId('models-detail')
+  await expect(detail).toBeVisible()
+  await expect(detail.getByTestId('model-detail-references')).toContainText('claude-opus-4-5')
+  await expect(detail.getByTestId('model-detail-performance')).toBeVisible()
+})
+
+test('@data populated workspaces never overflow at narrow and medium widths', async ({
+  page,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop-zh', 'layout assertions run once')
+
+  for (const width of [320, 768, 1280]) {
+    await page.setViewportSize({ width, height: 900 })
+    for (const path of ['/ui/', '/ui/models', '/ui/logs']) {
+      await page.goto(`${harness.baseUrl()}${path}`)
+      await waitForVisualReady(page, h1(page))
+      await expectNoPageOverflow(page)
     }
-    // A couple of auth failures populate an error/warn event + a 401 log row.
-    for (let i = 0; i < 2; i += 1) {
-      await request.post(`${baseUrl}/v1/messages`, {
-        data: { model: 'stub-model', messages: [{ role: 'user', content: 'bad' }] },
-        headers: { 'content-type': 'application/json', 'x-api-key': `invalid-${i}` },
-      })
-    }
-  })
+  }
 
-  test('dashboard with seeded traffic', async ({ page }) => {
-    await page.goto(`${harness.baseUrl()}/ui/`)
-    await waitForVisualReady(page, page.getByRole('heading', { level: 1 }))
-    // Let the daily-metrics / model-usage queries settle after first paint.
-    await page.waitForTimeout(500)
-    await hideVolatileVisualValues(page)
-    await expectPageSnapshot(page, 'data-dashboard.png', { fullPage: true })
-  })
-
-  test('logs with seeded rows', async ({ page }) => {
-    await page.goto(`${harness.baseUrl()}/ui/logs`)
-    await waitForVisualReady(page, page.getByRole('heading', { level: 1 }))
-    await expect(page.locator('tbody tr').first()).toBeVisible()
-    await page.waitForTimeout(300)
-    await hideVolatileVisualValues(page)
-    await expectPageSnapshot(page, 'data-logs.png', { fullPage: true })
-  })
-
-  test('events with seeded entries', async ({ page, request }) => {
-    // Traffic requests only record *request logs*; gateway events come from
-    // system actions. Without this seed the page renders its empty state, so
-    // the baseline would cover no event card at all.
-    await request.post(`${harness.baseUrl()}/api/keys`, { data: { name: 'Data State Event Seed' } })
-
-    await page.goto(`${harness.baseUrl()}/ui/events`)
-    await waitForVisualReady(page, page.getByRole('heading', { level: 1 }))
-    // Two matches by design: the card's message and its API-key meta chip.
-    await expect(page.getByText('Data State Event Seed').first()).toBeVisible()
-    await page.waitForTimeout(300)
-    await hideVolatileVisualValues(page)
-    await expectPageSnapshot(page, 'data-events.png', { fullPage: true })
-  })
+  // Keyboard focus must remain visible on the populated catalog rows.
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await openModels(page)
+  const row = page.getByTestId('model-row-openai-lab:gpt-6.2-astra')
+  await row.focus()
+  const focusRing = await row.evaluate((element) => getComputedStyle(element).boxShadow)
+  expect(focusRing, 'focused model row has no visible focus ring').not.toBe('none')
 })

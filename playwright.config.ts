@@ -11,9 +11,11 @@ const NARROW_VIEWPORT = { width: 390, height: 844 }
  * suites exactly once. The three non-canonical projects are restricted via
  * `testMatch` to `visual*.spec.ts` only — they never re-run behavior suites,
  * keeping CI time unchanged. Within visual specs, `grepInvert` excludes the
- * desktop-zh-only `@overlay-only` (full overlay sweep) and `@data` (seeded
- * data-state) suites, so en/narrow projects capture page shells + the sampled
- * overlays only.
+ * desktop-zh-only `@overlay-only` (full overlay sweep) from the other projects.
+ * The seeded `@data` suite runs in desktop-zh plus desktop-en and narrow-zh so
+ * populated baselines cover the English and mobile risks; narrow-en keeps the
+ * shell-only matrix to bound runtime, and the dark `@data` captures skip
+ * themselves outside the canonical project.
  *
  * `snapshotPathTemplate` drops the platform suffix (visual baselines are
  * darwin-only local artifacts — CI never runs them) and encodes the project
@@ -41,14 +43,14 @@ export default defineConfig({
     {
       name: 'desktop-en',
       testMatch: /visual.*\.spec\.ts$/,
-      grepInvert: /@overlay-only|@data/,
+      grepInvert: /@overlay-only/,
       use: { viewport: DESKTOP_VIEWPORT, colorScheme: 'light' },
       metadata: { locale: 'en' },
     },
     {
       name: 'narrow-zh',
       testMatch: /visual.*\.spec\.ts$/,
-      grepInvert: /@overlay-only|@data/,
+      grepInvert: /@overlay-only/,
       use: { viewport: NARROW_VIEWPORT, colorScheme: 'light' },
       metadata: { locale: 'zh' },
     },

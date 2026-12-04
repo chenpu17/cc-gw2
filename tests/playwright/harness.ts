@@ -164,6 +164,58 @@ function geminiModelJson(model: string): Record<string, unknown> {
   }
 }
 
+/**
+ * Deterministic Anthropic usage selected by a prompt marker.
+ *
+ * Seeded visual-data tests need varied token/cache/cost columns that do not
+ * drift between runs. Markers are additive: without one the historical
+ * `{ input: 9, output: 4 }` shape is returned, so existing assertions hold.
+ */
+function anthropicUsageFor(raw: string): Record<string, number> {
+  if (raw.includes('e2e-cache-usage')) {
+    return {
+      input_tokens: 1480,
+      output_tokens: 236,
+      cache_read_input_tokens: 1024,
+      cache_creation_input_tokens: 320,
+    }
+  }
+  if (raw.includes('e2e-long-usage')) {
+    return {
+      input_tokens: 126800,
+      output_tokens: 3480,
+      cache_read_input_tokens: 98000,
+    }
+  }
+  return { input_tokens: 9, output_tokens: 4 }
+}
+
+/** Deterministic OpenAI usage selected by a prompt marker (see above). */
+function openAiUsageFor(messageText: string): Record<string, unknown> {
+  if (messageText.includes('e2e-openai-cache')) {
+    return {
+      prompt_tokens: 2048,
+      completion_tokens: 264,
+      total_tokens: 2312,
+      prompt_tokens_details: {
+        cached_tokens: 1536,
+        // GPT-6 tiered cache-write fields the billing engine reads.
+        cache_write_tokens: 256,
+        cache_write_tokens_details: { ttl_30m_tokens: 192, ttl_12h_tokens: 64 },
+      },
+    }
+  }
+  if (messageText.includes('e2e-openai-reasoning')) {
+    return {
+      prompt_tokens: 860,
+      completion_tokens: 512,
+      total_tokens: 1372,
+      completion_tokens_details: { reasoning_tokens: 384 },
+    }
+  }
+  return { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 }
+}
+
 async function startStubProvider(
   port: number,
   options: { marker?: string; registryVersion?: string } = {}
@@ -327,6 +379,30 @@ async function startStubProvider(
       if (requestPath === '/v1/messages') {
         const rawMessages = JSON.stringify(body.messages ?? '')
 
+        // Deterministic outcome fixtures for seeded visual data. The gateway
+        // records these as real failure rows and error events, so populated
+        // snapshots can cover rate limiting and upstream outages without a
+        // paid key or a flaky real upstream.
+        if (rawMessages.includes('e2e-rate-limit')) {
+          res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '30' })
+          res.end(JSON.stringify({
+            type: 'error',
+            error: { type: 'rate_limit_error', message: 'fixture upstream rate limit' },
+          }))
+          return
+        }
+        if (rawMessages.includes('e2e-upstream-500')) {
+          res.writeHead(500, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({
+            type: 'error',
+            error: { type: 'api_error', message: 'fixture upstream failure' },
+          }))
+          return
+        }
+        // Marker-driven usage keeps token/cost/cache columns deterministic and
+        // varied; the default shape is unchanged for every existing fixture.
+        const usage = anthropicUsageFor(rawMessages)
+
         // Minimal Anthropic Messages surface (native anthropic-endpoint legs).
         if (body.stream === true) {
           // Protocol-conversion fixture: an empty text block followed by
@@ -355,11 +431,11 @@ async function startStubProvider(
                 ['message_stop', { type: 'message_stop' }],
               ]
             : [
-                ['message_start', { type: 'message_start', message: { id: 'msg_stub', type: 'message', role: 'assistant', model: body.model ?? 'stub-model', content: [], usage: { input_tokens: 9, output_tokens: 1 } } }],
+                ['message_start', { type: 'message_start', message: { id: 'msg_stub', type: 'message', role: 'assistant', model: body.model ?? 'stub-model', content: [], usage } }],
                 ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
                 ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `${marker} anthropic stream` } }],
                 ['content_block_stop', { type: 'content_block_stop', index: 0 }],
-                ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 4 } }],
+                ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: usage.output_tokens } }],
                 ['message_stop', { type: 'message_stop' }],
               ]
           res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -379,7 +455,7 @@ async function startStubProvider(
           content: [{ type: 'text', text: `${marker} anthropic response` }],
           stop_reason: 'end_turn',
           stop_sequence: null,
-          usage: { input_tokens: 9, output_tokens: 4 },
+          usage,
         }))
         return
       }
@@ -389,6 +465,24 @@ async function startStubProvider(
           ? body.messages[body.messages.length - 1]?.content ?? ''
           : ''
         const messageText = typeof message === 'string' ? message : ''
+
+        // Deterministic failure fixtures for seeded visual data (same role as
+        // the Anthropic markers above).
+        if (messageText.includes('e2e-openai-rate-limit')) {
+          res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '30' })
+          res.end(JSON.stringify({
+            error: { message: 'fixture upstream rate limit', type: 'rate_limit_error', code: 429 },
+          }))
+          return
+        }
+        if (messageText.includes('e2e-openai-upstream-500')) {
+          res.writeHead(500, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({
+            error: { message: 'fixture upstream failure', type: 'server_error', code: 500 },
+          }))
+          return
+        }
+        const openAiUsage = openAiUsageFor(messageText)
 
         // The aggregate-failover fixtures' "always broken" backends: lets e2e
         // exercise priority failover without tearing down the stub server.
@@ -416,7 +510,7 @@ async function startStubProvider(
           const omitUsage = rawBody.includes('no-usage')
           const usageChunk = nestUsageInDelta
             ? { id: 'chatcmpl_stub', object: 'chat.completion.chunk', model: body.model ?? 'stub-model', choices: [{ index: 0, delta: { usage: { prompt_tokens: 41, completion_tokens: 7, total_tokens: 48 } } }] }
-            : { id: 'chatcmpl_stub', object: 'chat.completion.chunk', model: body.model ?? 'stub-model', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 } }
+            : { id: 'chatcmpl_stub', object: 'chat.completion.chunk', model: body.model ?? 'stub-model', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: openAiUsage }
           res.writeHead(200, { 'content-type': 'text/event-stream' })
           res.write(`data: ${JSON.stringify({ id: 'chatcmpl_stub', object: 'chat.completion.chunk', model: body.model ?? 'stub-model', choices: [{ index: 0, delta: { role: 'assistant', content: `${marker} stream` } }] })}\n\n`)
           if (!omitUsage) {
@@ -465,11 +559,7 @@ async function startStubProvider(
           }],
         }
         if (!omitUsage) {
-          completion.usage = {
-            prompt_tokens: 12,
-            completion_tokens: 4,
-            total_tokens: 16,
-          }
+          completion.usage = openAiUsage
         }
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify(completion))

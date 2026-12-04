@@ -23,6 +23,7 @@ export function LogCard({ record, providerLabelMap, onSelect, costCurrency }: Lo
   return (
     <button
       type="button"
+      data-log-id={record.id}
       data-session-id={sessionTone?.sessionId}
       data-session-color={sessionTone?.colorKey}
       style={accentStyle}
