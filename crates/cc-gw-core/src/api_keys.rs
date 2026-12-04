@@ -874,7 +874,10 @@ pub fn delete_api_key(db_path: &Path, id: i64, ip_address: Option<&str>) -> Resu
         bail!("Cannot delete wildcard key");
     }
 
-    conn.execute("DELETE FROM api_keys WHERE id = ?1", params![id])?;
+    // Record the audit trail *before* removing the row. `api_key_audit_logs`
+    // references `api_keys` with ON DELETE SET NULL, so an insert after the
+    // delete would hit `FOREIGN KEY constraint failed` and answer 400 even
+    // though the key was already gone.
     record_audit_log(
         &conn,
         Some(existing.0),
@@ -892,6 +895,7 @@ pub fn delete_api_key(db_path: &Path, id: i64, ip_address: Option<&str>) -> Resu
         Some(existing.1.as_str()),
         ip_address,
     );
+    conn.execute("DELETE FROM api_keys WHERE id = ?1", params![id])?;
     Ok(())
 }
 
@@ -1422,6 +1426,47 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp home");
         dir
+    }
+
+    #[test]
+    fn delete_api_key_keeps_the_audit_trail_without_a_dangling_foreign_key() {
+        use crate::storage::initialize_database;
+
+        let home = temp_home("delete-audit");
+        let db_path = home.join("gateway.db");
+        initialize_database(&db_path).expect("init database");
+
+        let created = create_api_key(&db_path, &home, "to-delete", None, None, None, None)
+            .expect("create key");
+
+        // This failed with FOREIGN KEY constraint failed while the audit row
+        // was written after the DELETE: the key was gone yet the API answered
+        // 400, so callers could never tell a delete from a failure.
+        delete_api_key(&db_path, created.id, None).expect("delete key");
+
+        let conn = open_db(&db_path).expect("open db");
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM api_keys WHERE id = ?1",
+                params![created.id],
+                |row| row.get(0),
+            )
+            .expect("count remaining keys");
+        assert_eq!(remaining, 0);
+
+        let (api_key_id, name, operation): (Option<i64>, Option<String>, String) = conn
+            .query_row(
+                "SELECT api_key_id, api_key_name, operation \
+                 FROM api_key_audit_logs WHERE operation = 'delete'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("delete audit row");
+        assert_eq!(api_key_id, None, "ON DELETE SET NULL clears the reference");
+        assert_eq!(name.as_deref(), Some("to-delete"));
+        assert_eq!(operation, "delete");
+
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]
