@@ -179,7 +179,7 @@ export default {
     live: 'Live',
     reconnecting: 'Reconnecting…',
     failed: 'Connection failed — reload to retry',
-    allClear: 'No recent anomalies',
+    allClear: 'No recent gateway alerts',
     viewAll: 'View all events'
   },
   providerObserved: {

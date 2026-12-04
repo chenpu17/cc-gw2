@@ -177,7 +177,7 @@ export default {
     live: '实时',
     reconnecting: '重连中…',
     failed: '连接失败 — 刷新以重试',
-    allClear: '最近无异常事件',
+    allClear: '最近无网关告警',
     viewAll: '查看全部事件'
   },
   providerObserved: {

@@ -95,7 +95,9 @@ test('dashboard supports refresh, endpoint filters, compaction, and recent reque
   await expect(page.getByTestId('dashboard-spotlight-grid').getByText('RPM')).toBeVisible()
   // 无 warn/error 事件时「需要关注」整区收拢为一条全绿细条
   await expect(page.getByTestId('dashboard-all-clear')).toBeVisible()
-  await expect(page.getByTestId('dashboard-all-clear')).toContainText('最近无异常事件')
+  // The strip covers gateway/system events only; request failures live in the
+  // KPI card and recent observations, so the copy must not overclaim “all clear”.
+  await expect(page.getByTestId('dashboard-all-clear')).toContainText('最近无网关告警')
   // 'stub' 也会出现在折叠的「性能详情」模型表里（隐藏），过滤可见元素
   await expect(page.getByText('stub').filter({ visible: true }).first()).toBeVisible()
   await expect(page.getByTestId('dashboard-overview-panel')).toBeVisible()
