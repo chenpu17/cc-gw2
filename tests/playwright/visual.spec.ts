@@ -144,6 +144,17 @@ test('api keys visual shell stays aligned with redesign baseline', async ({ page
   }
 })
 
+test('access visual shell stays aligned with redesign baseline', async ({ page }) => {
+  await page.goto(`${harness.baseUrl()}/ui/access`)
+  await waitForVisualReady(page, h1(page))
+  // Wait for the key summary to settle so the wildcard hint is in frame.
+  await expect(page.getByTestId('access-key-hint')).toBeVisible()
+  // Endpoint addresses carry the harness's ephemeral port; snippet text embeds
+  // it too. Both are masked in the component, this hides anything else.
+  await hideVolatileVisualValues(page)
+  await expectPageSnapshot(page, 'access-page.png', { fullPage: true })
+})
+
 test('settings visual shell stays aligned with redesign baseline', async ({ page }) => {
   await page.goto(`${harness.baseUrl()}/ui/settings`)
   await waitForVisualReady(page, h1(page))

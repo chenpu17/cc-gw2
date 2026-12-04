@@ -7,6 +7,7 @@ export default {
   providers: 'Providers',
   routing: 'Routing',
   apiKeys: 'API Keys',
+  access: 'Access',
   settings: 'Settings',
   help: 'Help',
   about: 'About',

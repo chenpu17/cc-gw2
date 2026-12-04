@@ -18,6 +18,7 @@ import zhBilling from './locales/zh/billing'
 import zhHelp from './locales/zh/help'
 import zhAbout from './locales/zh/about'
 import zhApiKeys from './locales/zh/apiKeys'
+import zhAccess from './locales/zh/access'
 import zhEndpoints from './locales/zh/endpoints'
 import zhWorkbench from './locales/zh/workbench'
 import zhSetup from './locales/zh/setup'
@@ -39,6 +40,7 @@ import enBilling from './locales/en/billing'
 import enHelp from './locales/en/help'
 import enAbout from './locales/en/about'
 import enApiKeys from './locales/en/apiKeys'
+import enAccess from './locales/en/access'
 import enEndpoints from './locales/en/endpoints'
 import enWorkbench from './locales/en/workbench'
 import enSetup from './locales/en/setup'
@@ -63,6 +65,7 @@ const resources = {
       help: zhHelp,
       about: zhAbout,
       apiKeys: zhApiKeys,
+      access: zhAccess,
       endpoints: zhEndpoints,
       workbench: zhWorkbench,
       setup: zhSetup,
@@ -87,6 +90,7 @@ const resources = {
       help: enHelp,
       about: enAbout,
       apiKeys: enApiKeys,
+      access: enAccess,
       endpoints: enEndpoints,
       workbench: enWorkbench,
       setup: enSetup,
