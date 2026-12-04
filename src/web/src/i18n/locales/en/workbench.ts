@@ -19,7 +19,7 @@ export default {
     flowEndpoint: 'Endpoint',
     flowMatch: 'Rule / alias match',
     rulesTitle: 'Rule projection',
-    rulesOrderNote: 'Shown in configuration order, not absolute priority: protocol rules win, exact beats wildcard, and alias/direct/default matching is decided by the backend resolver.',
+    rulesOrderNote: 'Shown in configuration order. The backend checks protocol-specific rules first, then exact matches, then wildcard specificity; only equally specific rules follow this order. Alias/direct/default matching is decided by the backend resolver.',
     scopeShared: 'Shared',
     aggregateBadge: 'Aggregate',
     memberCount_one: '{{count}} member',
@@ -87,7 +87,7 @@ export default {
   },
   routing: {
     rulesTitle: 'Route rules',
-    rulesSubtitle: 'Matched top-to-bottom, * wildcards supported; drag the left handle to set priority',
+    rulesSubtitle: 'Exact matches win; wildcards match by specificity, and only equally specific rules follow top-to-bottom order — drag the left handle to change that order',
     rulesSubtitleUnified: 'Unified endpoints can branch by protocol: the same model ID may target different Anthropic and OpenAI destinations. Protocol rules win; "All protocols" is the fallback',
     scopeLabel: 'Protocol',
     scopeAll: 'All protocols',

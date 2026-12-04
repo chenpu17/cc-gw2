@@ -170,6 +170,29 @@ test('aggregate models show their member chain and reverse references', async ({
   await expect(page.getByTestId('models-detail')).toContainText('agg-model')
 })
 
+test('narrow routing puts editable rules before the read-only topology', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(`${harness.baseUrl()}/ui/routing`)
+  const rules = page.getByTestId('routing-rules-card')
+  const topology = page.getByTestId('routing-topology')
+  await expect(rules).toBeVisible()
+  await expect(topology).toBeVisible()
+
+  // Copy must match the resolver: specificity decides, configuration order is
+  // only a tie-breaker — not "matched top-to-bottom".
+  await expect(rules).toContainText('精确匹配优先')
+  await expect(rules).not.toContainText('从上往下匹配')
+
+  // On narrow screens the editable card comes first; the projection follows.
+  const [rulesBox, topologyBox] = await Promise.all([
+    rules.boundingBox(),
+    topology.boundingBox()
+  ])
+  expect(rulesBox).not.toBeNull()
+  expect(topologyBox).not.toBeNull()
+  expect(rulesBox!.y).toBeLessThan(topologyBox!.y)
+})
+
 test('routing topology projects saved targets and links into the models workbench', async ({
   page
 }) => {

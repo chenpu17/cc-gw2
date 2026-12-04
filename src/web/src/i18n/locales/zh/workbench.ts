@@ -19,7 +19,7 @@ export default {
     flowEndpoint: '端点',
     flowMatch: '命中规则 / 别名',
     rulesTitle: '规则投影',
-    rulesOrderNote: '按配置顺序展示，不代表绝对优先级：协议规则优先，精确匹配优先于通配符，别名 / 直接匹配 / 默认由后端 resolver 决定。',
+    rulesOrderNote: '按配置顺序展示。后端先看协议专属规则，再精确匹配，最后按通配符的具体程度匹配；只有具体程度相同的规则才按此顺序。别名 / 直接匹配 / 默认由后端 resolver 决定。',
     scopeShared: '共享',
     aggregateBadge: '聚合',
     memberCount_other: '{{count}} 个成员',
@@ -85,7 +85,7 @@ export default {
   },
   routing: {
     rulesTitle: '路由规则',
-    rulesSubtitle: '从上往下匹配，支持 * 通配符；拖动左侧手柄调整优先级',
+    rulesSubtitle: '精确匹配优先，通配符按具体程度匹配；同等具体程度才按从上到下顺序，拖动左侧手柄调整该顺序',
     rulesSubtitleUnified: '统一端点可按协议分流：同一模型 ID 可分别指向 Anthropic 与 OpenAI 目标；协议规则优先，未命中时回退「全部协议」',
     scopeLabel: '生效协议',
     scopeAll: '全部协议',

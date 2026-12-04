@@ -54,7 +54,6 @@ export function RoutingWorkspace({
 
   return (
     <div data-testid="routing-workspace" className="flex flex-col gap-3.5">
-      <RoutingTopology routing={routing} endpoint={endpoint} endpointPath={endpointPath} config={config} />
       {isGeminiSurface ? (
         <p
           data-testid="gemini-routing-notice"
@@ -90,6 +89,9 @@ export function RoutingWorkspace({
           <EndpointConfigCard routing={routing} endpoint={endpoint} tabInfo={tabInfo} config={config} customEndpoints={customEndpoints} />
         </div>
       </div>
+      {/* Read-only projection sits after the editor: on narrow screens the
+          editable rules/defaults must come first, not a full-height diagram. */}
+      <RoutingTopology routing={routing} endpoint={endpoint} endpointPath={endpointPath} config={config} />
     </div>
   )
 }
