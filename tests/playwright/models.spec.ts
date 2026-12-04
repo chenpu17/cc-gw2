@@ -125,6 +125,65 @@ test('narrow screens scroll the catalog instead of crushing columns', async ({ p
   await expect(page.getByTestId('models-detail')).toBeVisible()
 })
 
+test('narrow filters collapse behind a toggle with an active count', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(`${aggregateHarness.baseUrl()}/ui/models`)
+
+  const toggle = page.getByTestId('models-filter-toggle')
+  const conditions = page.getByTestId('models-filter-conditions')
+  await expect(toggle).toBeVisible()
+  // Search stays on screen; the three selects start hidden so they don't take
+  // the catalog's first screen.
+  await expect(page.getByTestId('models-search')).toBeVisible()
+  await expect(conditions).toBeHidden()
+
+  // Touch target for the primary filter control.
+  const toggleBox = await toggle.boundingBox()
+  expect(toggleBox).not.toBeNull()
+  expect(toggleBox!.height).toBeGreaterThanOrEqual(44)
+
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(conditions).toBeVisible()
+
+  await page.getByRole('combobox', { name: '提供商' }).click()
+  await page.getByRole('option', { name: 'Stub Provider' }).click()
+  await expect(page.getByTestId('models-result-count')).toContainText('2 个结果')
+  // The toggle carries the number of hidden conditions still in effect.
+  await expect(toggle.getByText('1', { exact: true })).toBeVisible()
+
+  await toggle.click()
+  await expect(conditions).toBeHidden()
+  await expect(page.getByTestId('models-result-count')).toContainText('2 个结果')
+
+  await page.getByRole('button', { name: '清除筛选' }).click()
+  await expect(page.getByTestId('models-result-count')).toContainText('3 个结果')
+  await expect(toggle.getByText('1', { exact: true })).toHaveCount(0)
+})
+
+test('catalog never wraps per character and never overflows the document', async ({ page }) => {
+  for (const width of [320, 390, 768, 1024, 1280, 1440]) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto(`${aggregateHarness.baseUrl()}/ui/models`)
+    await expect(page.getByRole('heading', { name: '模型', level: 1 })).toBeVisible()
+    await expect(page.getByTestId('models-table')).toBeVisible()
+
+    const metrics = await page.evaluate(() => {
+      const scroll = document.querySelector('[data-testid="app-scroll"]') as HTMLElement
+      const table = document.querySelector('[data-testid="models-table"]') as HTMLElement
+      const header = table.querySelector('thead') as HTMLElement
+      return {
+        scrollOverflow: scroll.scrollWidth - scroll.clientWidth,
+        headerHeight: header.getBoundingClientRect().height
+      }
+    })
+    // The table itself scrolls horizontally when needed; the page must not.
+    expect(metrics.scrollOverflow, `page overflows at ${width}px`).toBeLessThanOrEqual(1)
+    // A single header row — no per-character wrapping of status/protocol text.
+    expect(metrics.headerHeight, `header wrapped at ${width}px`).toBeLessThan(48)
+  }
+})
+
 test('providers stay reachable from the shared tab strip and via deep link', async ({ page }) => {
   await page.goto(`${harness.baseUrl()}/ui/models`)
   await page.getByTestId('workspace-tab-providers').click()

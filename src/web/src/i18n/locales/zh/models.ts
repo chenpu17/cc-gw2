@@ -14,6 +14,7 @@ export default {
   },
   filters: {
     searchPlaceholder: '搜索模型 ID、名称或提供商',
+    toggle: '筛选',
     provider: '提供商',
     providerAll: '全部提供商',
     protocol: '协议',

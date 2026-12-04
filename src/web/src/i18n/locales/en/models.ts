@@ -15,6 +15,7 @@ export default {
   },
   filters: {
     searchPlaceholder: 'Search model ID, label, or provider',
+    toggle: 'Filters',
     provider: 'Provider',
     providerAll: 'All providers',
     protocol: 'Protocol',
