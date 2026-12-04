@@ -19,9 +19,10 @@ const badgeVariants = cva(
           'bg-error-bg text-error',
         outline:
           'border border-border bg-transparent text-muted-foreground',
-        // ok = dark neutral (no green in Modernist); live dot stays round
+        // Status chips are static by default: a pulsing dot is reserved for
+        // live indicators (see the live-pulse animation note in tailwind).
         success:
-          'gap-1.5 bg-success-bg text-success before:h-1.5 before:w-1.5 before:rounded-full before:bg-success before:animate-live-pulse',
+          'gap-1.5 bg-success-bg text-success before:h-1.5 before:w-1.5 before:rounded-full before:bg-success',
         warning:
           'bg-warning-bg text-warning',
         info:

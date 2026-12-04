@@ -88,6 +88,48 @@ function rootToken(page: Page, name: string) {
   )
 }
 
+/** WCAG 2.x relative luminance of a `#rgb`/`#rrggbb` token value. */
+function relativeLuminance(hex: string): number {
+  const value = hex.trim().replace('#', '')
+  const full = value.length === 3 ? value.split('').map((c) => c + c).join('') : value
+  const channels = [0, 2, 4].map((offset) => {
+    const channel = parseInt(full.slice(offset, offset + 2), 16) / 255
+    return channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4
+  })
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+}
+
+function contrastRatio(foreground: string, background: string): number {
+  const foregroundLuminance = relativeLuminance(foreground)
+  const backgroundLuminance = relativeLuminance(background)
+  const lighter = Math.max(foregroundLuminance, backgroundLuminance)
+  const darker = Math.min(foregroundLuminance, backgroundLuminance)
+  return (lighter + 0.05) / (darker + 0.05)
+}
+
+/** Default family status text is used at 11px, so it must clear WCAG AA 4.5:1. */
+const STATUS_PAIRS = ['success', 'warning', 'error', 'info']
+
+test('默认家族状态色在明暗两套下满足 WCAG AA 对比度', async ({ page }) => {
+  for (const theme of ['light', 'dark'] as const) {
+    await seedAndReload(page, { 'cc-gw-theme': theme, 'cc-gw-skin': 'minimal' })
+    for (const status of STATUS_PAIRS) {
+      const text = await rootToken(page, `--${status}`)
+      const background = await rootToken(page, `--${status}-bg`)
+      expect(
+        contrastRatio(text, background),
+        `${status}/${theme}: ${text} on ${background}`
+      ).toBeGreaterThanOrEqual(4.5)
+    }
+    const destructive = await rootToken(page, '--destructive')
+    const destructiveForeground = await rootToken(page, '--destructive-foreground')
+    expect(
+      contrastRatio(destructiveForeground, destructive),
+      `destructive/${theme}: ${destructiveForeground} on ${destructive}`
+    ).toBeGreaterThanOrEqual(4.5)
+  }
+})
+
 for (const family of FAMILIES) {
   test(`light: ${family.skin} 渲染家族色与家族结构`, async ({ page }) => {
     await seedAndReload(page, { 'cc-gw-theme': 'light', 'cc-gw-skin': family.skin })

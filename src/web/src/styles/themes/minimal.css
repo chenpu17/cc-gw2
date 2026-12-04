@@ -19,17 +19,20 @@
   --muted-foreground: #64656f;
   --accent: #ebebf1;
   --accent-foreground: #17181b;
-  --destructive: #e5484d;
+  --destructive: #c22a30;
   --destructive-foreground: #ffffff;
   --border: #e3e4ea;
   --input: #e3e4ea;
   --ring: #5e6ad2;
   --radius: 10px;
 
-  --success: #2f9e63;   --success-bg: #e4f5ea;
-  --warning: #b7791f;   --warning-bg: #fbf0d8;
-  --error: #e5484d;     --error-bg: #fdeaea;
-  --info: #0b7fc4;      --info-bg: #e4f2fb;
+  /* Status text is used at 11px on its own tinted background, so each pair is
+     tuned to clear WCAG AA 4.5:1 instead of the 3.0–3.8:1 the older palette had.
+     The same value doubles as the indicator dot (>=3:1 on cards). */
+  --success: #1f7a4d;   --success-bg: #e4f5ea;
+  --warning: #8a5a00;   --warning-bg: #fbf0d8;
+  --error: #c22a30;     --error-bg: #fdeaea;
+  --info: #0a649c;      --info-bg: #e4f2fb;
 
   --chart-1: #5e6ad2;
   --chart-2: #7b84dc;
@@ -70,7 +73,9 @@
   --accent: #26272e;
   --accent-foreground: #f2f3f5;
   --destructive: #ff6369;
-  --destructive-foreground: #ffffff;
+  /* Light red is an accent on dark surfaces: near-black label, not white
+     (white would be only 2.9:1). */
+  --destructive-foreground: #0b0c11;
   --border: #26272e;
   --input: #26272e;
   --ring: #7f89ff;
