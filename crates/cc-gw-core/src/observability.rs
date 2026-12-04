@@ -199,6 +199,12 @@ pub struct MetricsOverview {
     pub today: MetricsOverviewSection,
     /// Previous local day; drives the today-card delta pills (vs yesterday).
     pub yesterday: MetricsOverviewSection,
+    /// Rolling local-day window requested via `?days=`; `None` for callers
+    /// that only need the all-time / today / yesterday split.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<MetricsOverviewSection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_days: Option<i64>,
     /// 成本展示货币（"CNY"/"USD"），成本字段均以此币种计。
     pub cost_currency: String,
 }
@@ -230,6 +236,10 @@ pub struct ModelUsageMetric {
     pub requests: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
+    /// Sum of cache-read input over the window; the Usage workspace shows the
+    /// cache split per model, while the Models page keeps its own columns.
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
     pub avg_latency_ms: i64,
     pub avg_ttft_ms: Option<f64>,
     pub avg_tpot_ms: Option<f64>,
@@ -1654,8 +1664,27 @@ pub fn get_metrics_overview(
         totals,
         today: today_section,
         yesterday: yesterday_section,
+        window: None,
+        window_days: None,
         cost_currency: pricing.display_currency().code().to_string(),
     })
+}
+
+/// Rolling window section for `/api/stats/overview?days=N`: sums request_logs
+/// from the start of the local day `days - 1` days ago through today. It uses
+/// the same local-day alignment as [`get_daily_metrics`] so a 1/7/30-day page
+/// and its trend chart describe exactly the same rows.
+pub fn get_metrics_window(
+    db_path: &Path,
+    days: i64,
+    endpoint: Option<&str>,
+    pricing: &PricingEngine,
+) -> Result<MetricsOverviewSection> {
+    let conn = open_db(db_path)?;
+    let since = local_daily_range_start_millis(days.clamp(1, 90));
+    // No upper bound: today's in-flight and completed rows both belong to the
+    // window, mirroring the all-time section's inclusive end.
+    request_log_metrics_section(&conn, Some((since, i64::MAX)), endpoint, pricing)
 }
 
 pub fn get_daily_metrics(
@@ -1817,7 +1846,10 @@ pub fn get_model_usage_metrics(
     pricing: &PricingEngine,
 ) -> Result<Vec<ModelUsageMetric>> {
     let conn = open_db(db_path)?;
-    let since = chrono::Utc::now().timestamp_millis() - days * 24 * 60 * 60 * 1000;
+    // Local-day alignment, shared with `get_daily_metrics` and
+    // `get_metrics_window`: a Usage page's KPI, trend and model split must
+    // describe the same rows instead of drifting by the current time of day.
+    let since = local_daily_range_start_millis(days.clamp(1, 90));
     // SUM 保持可空：整组 input 未知 → 该行未计价（而不是 0 tokens 冒充免费）。
     // cache 两列只为成本计算新增，展示口径不变；billable 列逐行钳零后求和。
     // 末尾三列是窗口内的观测状态计数（成功/限流/失败），新列必须追加在最后，
@@ -1897,6 +1929,8 @@ pub fn get_model_usage_metrics(
             requests,
             input_tokens: usage.input.unwrap_or(0),
             output_tokens: usage.output.unwrap_or(0),
+            cache_read_tokens: usage.cache_read.unwrap_or(0),
+            cache_creation_tokens: usage.cache_creation.unwrap_or(0),
             avg_latency_ms: if requests > 0 {
                 total_latency / requests
             } else {
@@ -1961,7 +1995,8 @@ pub fn get_dimension_usage_metrics(
     pricing: &PricingEngine,
 ) -> Result<Vec<DimensionUsageMetric>> {
     let conn = open_db(db_path)?;
-    let since = chrono::Utc::now().timestamp_millis() - days.clamp(1, 90) * 24 * 60 * 60 * 1000;
+    // Same local-day window as the daily series and the overview window.
+    let since = local_daily_range_start_millis(days.clamp(1, 90));
     let group = dimension.group_expression();
     let cost_by_key = dimension_cost_by_key(&conn, group, since, endpoint, pricing)?;
     let sql = if endpoint.is_some() {
@@ -2608,6 +2643,84 @@ mod tests {
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].cost, None);
         assert_eq!(keys[0].unpriced_requests, 2);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn metrics_window_rolls_up_only_the_requested_local_days() {
+        let root = std::env::temp_dir().join(format!(
+            "cc-gw2-observability-window-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let db_path = root.join("gateway.db");
+        initialize_database(&db_path).expect("init database");
+        let now = chrono::Utc::now().timestamp_millis();
+        let day = 24 * 60 * 60 * 1000;
+
+        let insert = |timestamp: i64| {
+            insert_request_log(
+                &db_path,
+                &RequestLogInput {
+                    timestamp,
+                    session_id: None,
+                    source_ip: None,
+                    client_kind: None,
+                    user_agent: None,
+                    endpoint: "openai".to_string(),
+                    provider: "mock".to_string(),
+                    model: "claude-sonnet-4-5".to_string(),
+                    client_model: None,
+                    stream: false,
+                    api_key_id: None,
+                    api_key_name: None,
+                    api_key_value: None,
+                },
+            )
+            .expect("insert request log")
+        };
+        let finalize = |id: i64, status: i64, input: i64| {
+            finalize_request_log(
+                &db_path,
+                id,
+                &RequestLogUpdate {
+                    latency_ms: Some(120),
+                    status_code: Some(status),
+                    input_tokens: Some(input),
+                    output_tokens: Some(10),
+                    cache_read_tokens: Some(40),
+                    ..RequestLogUpdate::default()
+                },
+            )
+            .expect("finalize request log")
+        };
+
+        let recent_ok = insert(now);
+        finalize(recent_ok, 200, 100);
+        let recent_limited = insert(now);
+        finalize(recent_limited, 429, 20);
+        // Outside a 1-day window, still part of the all-time totals.
+        let old_ok = insert(now - 3 * day);
+        finalize(old_ok, 200, 500);
+
+        let pricing = test_pricing();
+        let window = get_metrics_window(&db_path, 1, None, &pricing).expect("query window");
+        assert_eq!(window.requests, 2);
+        assert_eq!(window.ok_requests, 1);
+        assert_eq!(window.rate_limited_requests, 1);
+        assert_eq!(window.failed_requests, 0);
+        assert_eq!(window.success_rate, Some(0.5));
+        assert_eq!(window.input_tokens, 120);
+        assert_eq!(window.cache_read_tokens, 80);
+        assert!(window.cost.expect("priced rows produce a cost") > 0.0);
+
+        let weekly = get_metrics_window(&db_path, 7, None, &pricing).expect("query weekly window");
+        assert_eq!(weekly.requests, 3);
+
+        let overview = get_metrics_overview(&db_path, None, &pricing).expect("query overview");
+        assert!(overview.window.is_none());
+        assert_eq!(overview.totals.requests, 3);
 
         let _ = std::fs::remove_dir_all(root);
     }

@@ -17,6 +17,30 @@ export interface DimensionUsageMetric {
 }
 
 export const statsApi = {
+  /** All-time/today/yesterday overview; `days` adds the rolling window section. */
+  overviewRequest({ days, endpoint }: { days?: number; endpoint?: string } = {}) {
+    return {
+      url: '/api/stats/overview',
+      method: 'GET' as const,
+      params: {
+        ...(days ? { days } : {}),
+        ...(endpoint && endpoint !== 'all' ? { endpoint } : {})
+      }
+    } satisfies AxiosRequestConfig
+  },
+
+  /** Per-day request/token/cost rows (local-day aligned), ascending by date. */
+  dailyRequest({ days = 7, endpoint }: { days?: number; endpoint?: string } = {}) {
+    return {
+      url: '/api/stats/daily',
+      method: 'GET' as const,
+      params: {
+        days,
+        ...(endpoint && endpoint !== 'all' ? { endpoint } : {})
+      }
+    } satisfies AxiosRequestConfig
+  },
+
   /** Per (provider, model) usage rows — bare array of `ModelUsageMetric`. */
   modelRequest({ days = 7, limit = 50 }: { days?: number; limit?: number } = {}) {
     return {

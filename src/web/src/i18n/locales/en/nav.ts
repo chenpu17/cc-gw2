@@ -2,6 +2,7 @@ export default {
   dashboard: 'Dashboard',
   logs: 'Logs',
   events: 'Events',
+  usage: 'Usage',
   models: 'Models',
   providers: 'Providers',
   routing: 'Routing',

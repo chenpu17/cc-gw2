@@ -155,6 +155,24 @@ test('@data sessions with seeded conversations', async ({ page }) => {
   await expectPageSnapshot(page, 'data-sessions.png', { fullPage: true })
 })
 
+test('@data usage with populated traffic', async ({ page }) => {
+  const settled = page
+    .waitForResponse((response) => new URL(response.url()).pathname === '/api/stats/overview', {
+      timeout: 15_000
+    })
+    .catch(() => null)
+  await gotoPage(page, '/ui/usage')
+  await settled
+  await expect(page.getByTestId('usage-kpis')).toContainText('19')
+  await expect(page.getByTestId('usage-model-table')).toContainText('gpt-6.2-astra')
+  // The cost chart animates its bars in; wait past the default animation so
+  // the baseline captures the resting frame.
+  await page.waitForTimeout(1200)
+  await hideVolatileVisualValues(page)
+  await expectPageSnapshot(page, 'data-usage-viewport.png')
+  await expectPageSnapshot(page, 'data-usage.png', { fullPage: true })
+})
+
 test('@data events with seeded entries', async ({ page, request }) => {
   // Traffic requests only record *request logs*; gateway events come from
   // system actions. Without this seed the page renders its empty state, so

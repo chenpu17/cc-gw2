@@ -9,6 +9,9 @@ export interface OverviewStats {
   totals: OverviewStatsSection
   today: OverviewStatsSection
   yesterday?: OverviewStatsSection
+  /** Rolling local-day window returned when the request carried `?days=`. */
+  window?: OverviewStatsSection
+  windowDays?: number
   /** Display currency of all cost fields ("CNY" | "USD"). */
   costCurrency?: string
 }
@@ -62,6 +65,9 @@ export interface ModelUsageMetric {
   requests: number
   inputTokens: number
   outputTokens: number
+  /** Cache split per model (v0.18 Usage workspace); absent on older gateways. */
+  cacheReadTokens?: number
+  cacheCreationTokens?: number
   avgLatencyMs: number
   avgTtftMs: number | null
   avgTpotMs: number | null

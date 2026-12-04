@@ -3036,10 +3036,25 @@ pub(super) async fn api_stats_overview(
         .map(|value| value.as_str())
         .filter(|v| !v.is_empty());
     let endpoint = endpoint.map(ToString::to_string);
+    // Optional rolling window for the Usage workspace: `?days=1|7|30`.
+    let days = query
+        .get("days")
+        .and_then(|value| value.parse::<i64>().ok())
+        .map(|value| value.clamp(1, 90));
     let db_path = state.paths.db_path.clone();
     let pricing = pricing_engine(&state);
     stats_response(&state, "api_stats_overview", move || {
-        get_metrics_overview(&db_path, endpoint.as_deref(), &pricing)
+        let mut overview = get_metrics_overview(&db_path, endpoint.as_deref(), &pricing)?;
+        if let Some(days) = days {
+            overview.window = Some(get_metrics_window(
+                &db_path,
+                days,
+                endpoint.as_deref(),
+                &pricing,
+            )?);
+            overview.window_days = Some(days);
+        }
+        Ok(overview)
     })
     .await
 }

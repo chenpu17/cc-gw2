@@ -19,6 +19,8 @@ export const queryKeys = {
   },
   stats: {
     overview: (endpoint = 'all') => ['stats', 'overview', endpoint] as const,
+    overviewWindow: (days: number, endpoint = 'all') =>
+      ['stats', 'overview-window', days, endpoint] as const,
     daily: (days: number, endpoint = 'all') => ['stats', 'daily', days, endpoint] as const,
     model: (days: number, limit: number, endpoint = 'all') => ['stats', 'model', days, limit, endpoint] as const,
     usageDimension: (dimension: string, days: number, limit: number, endpoint = 'all') =>

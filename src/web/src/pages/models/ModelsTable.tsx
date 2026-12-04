@@ -57,7 +57,12 @@ export function ModelsTable({
         ) : rows.length === 0 ? (
           <div className="p-4">{emptyState}</div>
         ) : (
-          <Table data-testid="models-table" className="min-w-[880px]">
+          // Below `md` the table keeps a readable minimum and scrolls
+          // horizontally with the model column pinned. From `md` up the
+          // intrinsic (nowrap) column widths already hold their minimum, so
+          // forcing 880px would add a pointless horizontal scroll — on the
+          // 1440px workbench it pushed the cost column out of the card.
+          <Table data-testid="models-table" className="min-w-[880px] md:min-w-0">
             <TableHeader>
               <TableRow className="hover:bg-transparent">
                 <TableHead className="sticky left-0 z-20 h-9 whitespace-nowrap bg-card">

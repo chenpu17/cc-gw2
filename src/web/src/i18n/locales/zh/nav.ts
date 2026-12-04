@@ -2,6 +2,7 @@ export default {
   dashboard: '仪表盘',
   logs: '请求日志',
   events: '事件',
+  usage: '用量',
   models: '模型',
   providers: '提供商',
   routing: '路由',

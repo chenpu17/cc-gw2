@@ -1254,7 +1254,14 @@ export function RecentRequestsTable({
                         {item.error ? <span className="truncate text-destructive">{item.error}</span> : null}
                       </div>
                     </TableCell>
-                    <TableCell className="text-right font-medium"><span data-visual-volatile="true">{formatLatencyValue(item.latency_ms, t('common.units.ms'))}</span></TableCell>
+                    <TableCell className="text-right font-medium">
+                      {/* Fixed width: the latency text is masked in visual runs
+                          but still sizes the auto table layout; measured values
+                          differ between runs and would shift every column. */}
+                      <span className="inline-flex w-20 justify-end">
+                        <span data-visual-volatile="true">{formatLatencyValue(item.latency_ms, t('common.units.ms'))}</span>
+                      </span>
+                    </TableCell>
                     <TableCell>
                       <Badge variant={itemStatus.variant} className="min-w-14 justify-center">
                         {itemStatus.label}
@@ -1298,7 +1305,7 @@ function InlineChart({
   )
 }
 
-function ChartCard({
+export function ChartCard({
   description,
   empty,
   emptyText,

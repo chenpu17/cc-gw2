@@ -2,11 +2,12 @@ import { lazy } from 'react'
 import type { LazyExoticComponent, ComponentType } from 'react'
 import { Navigate, useSearchParams } from 'react-router-dom'
 import type { LucideIcon } from 'lucide-react'
-import { Boxes, AlertTriangle, BarChart3, Cog, FileText, Key, Layers, LifeBuoy, Route, Settings } from 'lucide-react'
+import { Boxes, AlertTriangle, BarChart3, Cog, FileText, Key, Layers, LifeBuoy, Route, Settings, Wallet } from 'lucide-react'
 
 const DashboardPage = lazy(() => import('@/pages/Dashboard'))
 const LogsPage = lazy(() => import('@/pages/Logs'))
 const EventsPage = lazy(() => import('@/pages/Events'))
+const UsagePage = lazy(() => import('@/pages/UsagePage'))
 const ModelsPage = lazy(() => import('@/pages/ModelsPage'))
 const ProvidersPage = lazy(() => import('@/pages/ProvidersPage'))
 const RoutingPage = lazy(() => import('@/pages/RoutingPage'))
@@ -68,6 +69,16 @@ export const protectedAppRoutes: AppRouteDefinition[] = [
       labelKey: 'nav.logs',
       titleKey: 'logs.title',
       descriptionKey: 'logs.description'
+    }
+  },
+  {
+    path: '/usage',
+    element: UsagePage,
+    nav: {
+      icon: Wallet,
+      labelKey: 'nav.usage',
+      titleKey: 'usage.title',
+      descriptionKey: 'usage.description'
     }
   },
   {
@@ -180,7 +191,7 @@ export interface NavGroupDef {
  * discoverable entry at all.
  */
 export const navGroups: NavGroupDef[] = [
-  { labelKey: 'nav.group.overview', paths: ['/', '/logs', '/events'] },
+  { labelKey: 'nav.group.overview', paths: ['/', '/logs', '/events', '/usage'] },
   { labelKey: 'nav.group.configure', paths: ['/models', '/providers', '/routing', '/api-keys'] },
   { labelKey: 'nav.group.system', paths: ['/settings', '/help', '/about'] }
 ]

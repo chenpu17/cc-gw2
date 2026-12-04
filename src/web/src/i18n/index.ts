@@ -21,6 +21,7 @@ import zhApiKeys from './locales/zh/apiKeys'
 import zhEndpoints from './locales/zh/endpoints'
 import zhWorkbench from './locales/zh/workbench'
 import zhSetup from './locales/zh/setup'
+import zhUsage from './locales/zh/usage'
 
 import enApp from './locales/en/app'
 import enNav from './locales/en/nav'
@@ -41,6 +42,7 @@ import enApiKeys from './locales/en/apiKeys'
 import enEndpoints from './locales/en/endpoints'
 import enWorkbench from './locales/en/workbench'
 import enSetup from './locales/en/setup'
+import enUsage from './locales/en/usage'
 
 const resources = {
   zh: {
@@ -63,7 +65,8 @@ const resources = {
       apiKeys: zhApiKeys,
       endpoints: zhEndpoints,
       workbench: zhWorkbench,
-      setup: zhSetup
+      setup: zhSetup,
+      usage: zhUsage
     }
   },
   en: {
@@ -86,7 +89,8 @@ const resources = {
       apiKeys: enApiKeys,
       endpoints: enEndpoints,
       workbench: enWorkbench,
-      setup: enSetup
+      setup: enSetup,
+      usage: enUsage
     }
   }
 }
