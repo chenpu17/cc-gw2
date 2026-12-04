@@ -121,6 +121,15 @@ test('logs web ui supports filters, columns, detail modal and export', async ({ 
 
   const detailDialog = page.getByRole('dialog', { name: '日志详情' })
   await expect(detailDialog).toBeVisible()
+  // Desktop details are a right-side inspector, not a centered full-screen
+  // modal: the log list stays in view and payloads get the full inspector width.
+  const inspectorBox = await page.getByTestId('log-details-inspector').boundingBox()
+  const viewport = page.viewportSize()
+  expect(inspectorBox).not.toBeNull()
+  expect(viewport).not.toBeNull()
+  expect(inspectorBox!.width).toBeLessThan(viewport!.width * 0.65)
+  expect(inspectorBox!.x).toBeGreaterThan(viewport!.width * 0.35)
+  expect(inspectorBox!.height).toBeGreaterThanOrEqual(viewport!.height * 0.9)
   await expect(detailDialog.getByRole('tab', { name: '客户端请求体' })).toBeVisible()
   await expect(detailDialog.getByRole('tab', { name: '客户端响应体' })).toBeVisible()
   await detailDialog.getByTestId('log-payload-client-request').getByRole('button', { name: '复制' }).click()

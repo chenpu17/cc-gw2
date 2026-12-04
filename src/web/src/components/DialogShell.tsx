@@ -5,10 +5,11 @@ import { cn } from '@/lib/utils'
 export function AppDialogContent({
   children,
   className,
+  side,
   ...props
 }: ComponentPropsWithoutRef<typeof DialogContent>) {
   return (
-    <DialogContent className={cn('gap-0 overflow-hidden p-0', className)} {...props}>
+    <DialogContent side={side} className={cn('gap-0 overflow-hidden p-0', className)} {...props}>
       {children}
     </DialogContent>
   )

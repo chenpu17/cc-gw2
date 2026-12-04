@@ -6,6 +6,7 @@ import { AppDialogBody, AppDialogContent, AppDialogHeader } from '@/components/D
 import { PageLoadingState, PageState } from '@/components/PageState'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Disclosure } from '@/components/ui/disclosure'
 import {
   Dialog,
   DialogDescription,
@@ -101,7 +102,13 @@ export function LogDetailsDrawer({
 
   return (
     <Dialog open={open} onOpenChange={(nextOpen) => { if (!nextOpen) onClose() }}>
-      <AppDialogContent className="w-[min(96vw,1200px)] max-w-[1200px]">
+      {/* Desktop: a right-side inspector keeps the log list visible. Narrow
+          screens fall back to a full-width sheet (the list is behind it). */}
+      <AppDialogContent
+        side="right"
+        data-testid="log-details-inspector"
+        className="sm:w-[min(92vw,760px)]"
+      >
         <AppDialogHeader className="pr-14">
           <DialogTitle>{t('logs.detail.title')}</DialogTitle>
           <DialogDescription>
@@ -109,7 +116,7 @@ export function LogDetailsDrawer({
           </DialogDescription>
         </AppDialogHeader>
 
-        <AppDialogBody className="max-h-[78vh]">
+        <AppDialogBody className="min-h-0 flex-1 px-5 py-4">
           {isPending ? (
             <PageLoadingState compact className="min-h-[240px]" label={t('common.loading')} />
           ) : isError ? (
@@ -133,7 +140,35 @@ export function LogDetailsDrawer({
               description={t('common.noData')}
             />
           ) : (
-            <div className="space-y-6 text-sm">
+            <div className="space-y-4 text-sm">
+              {(() => {
+                const parsed = parseErrorDetail(record)
+                if (!record.error && !parsed) return null
+                return (
+                  <section
+                    data-testid="log-error-summary"
+                    className="space-y-2 rounded-lg border border-destructive/40 bg-destructive/10 p-4"
+                  >
+                    <h3 className="text-xs font-semibold uppercase tracking-wide text-destructive">
+                      {t('logs.detail.info.error')}
+                    </h3>
+                    {record.error ? (
+                      <p className="whitespace-pre-wrap break-all text-sm font-medium text-destructive">
+                        {record.error}
+                      </p>
+                    ) : null}
+                    {parsed ? (
+                      'raw' in parsed ? (
+                        <pre className="m-0 max-h-[180px] overflow-auto whitespace-pre-wrap rounded-lg border border-destructive/30 bg-card/60 p-3 font-mono text-[11px] leading-[1.6] text-foreground">
+                          {parsed.raw}
+                        </pre>
+                      ) : (
+                        <ErrorDetailBlock detail={parsed} />
+                      )
+                    ) : null}
+                  </section>
+                )
+              })()}
               <section className="space-y-4 rounded-lg border bg-card p-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="space-y-2">
@@ -161,7 +196,7 @@ export function LogDetailsDrawer({
 
                 {/* Status and stream live in the badges above; this row is
                     latency + why-it-failed, so it does not repeat them. */}
-                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
                   <DetailStatCard label={t('logs.detail.info.latency')} value={formatLatency(record.latency_ms, t('common.units.ms'))} />
                   <DetailStatCard label={t('logs.detail.info.ttft')} value={formatLatency(record.ttft_ms, t('common.units.ms'))} />
                   <DetailStatCard label={t('logs.detail.info.tpot')} value={formatLatency(record.tpot_ms, t('common.units.msPerToken'))} />
@@ -179,7 +214,7 @@ export function LogDetailsDrawer({
                   <DetailItem label={t('logs.detail.info.model')} value={record.model} />
                 </dl>
 
-                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
                   <DetailStatCard label={t('logs.detail.info.inputTokens')} value={formatNumber(record.input_tokens)} />
                   <DetailStatCard label={t('logs.detail.info.cacheReadTokens')} value={formatNumber(record.cache_read_tokens)} />
                   <DetailStatCard label={t('logs.detail.info.cacheCreationTokens')} value={formatNumber(record.cache_creation_tokens)} />
@@ -208,7 +243,7 @@ export function LogDetailsDrawer({
                     the display currency. Unpriced → the four components would
                     all be dashes, so show the total alone and let the hint
                     below explain why. */}
-                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5" data-testid="log-cost-breakdown">
+                <div className="grid grid-cols-2 gap-3 xl:grid-cols-5" data-testid="log-cost-breakdown">
                   <DetailStatCard
                     label={t('logs.detail.cost.title')}
                     value={formatCost(record.cost, record.cost_currency)}
@@ -252,38 +287,65 @@ export function LogDetailsDrawer({
                 {hasMissingUsage(record) ? (
                   <p className="text-xs text-muted-foreground/70">{t('logs.detail.tokensNoUsageHint')}</p>
                 ) : null}
-
-                {record.error ? (
-                  <div className="space-y-1">
-                    <p className="text-xs text-muted-foreground">{t('logs.detail.info.error')}</p>
-                    <p className="rounded-xl border border-destructive/50 bg-destructive/10 p-3 text-xs text-destructive">
-                      {record.error}
-                    </p>
-                  </div>
-                ) : null}
-
-                {(() => {
-                  const parsed = parseErrorDetail(record)
-                  if (!parsed) return null
-                  if ('raw' in parsed) {
-                    return (
-                      <div className="space-y-1">
-                        <p className="text-xs text-muted-foreground">{t('logs.detail.errorDetail.title')}</p>
-                        <pre className="m-0 max-h-[180px] overflow-auto whitespace-pre-wrap rounded-xl border border-border bg-secondary/50 p-3 font-mono text-[11px] leading-[1.6] text-muted-foreground">
-                          {parsed.raw}
-                        </pre>
-                      </div>
-                    )
-                  }
-                  return <ErrorDetailBlock detail={parsed} />
-                })()}
               </section>
 
-              <div className="grid gap-6 xl:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]">
-                <section className="space-y-3 rounded-lg border bg-card p-4">
+              {/* Payloads are the reason this inspector exists; give them the
+                  full width and keep key metadata collapsed below. */}
+              <section
+                data-testid="log-payload-inspector"
+                className="space-y-4 rounded-lg border bg-card p-4"
+              >
+                <div className="space-y-1">
                   <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                    {t('logs.detail.apiKey.title')}
+                    {t('logs.detail.payload.title')}
                   </h3>
+                  <p className="text-xs text-muted-foreground">
+                    {record.payload?.upstream_request || record.payload?.upstream_response
+                      ? t('logs.detail.payload.helperWithUpstream')
+                      : t('logs.detail.payload.helperClientOnly')}
+                  </p>
+                </div>
+                <Tabs defaultValue={payloadSections[0]?.key}>
+                  <TabsList className="w-full justify-start overflow-x-auto">
+                    {payloadSections.map((section) => (
+                      <TabsTrigger key={section.key} value={section.key}>
+                        {section.title}
+                      </TabsTrigger>
+                    ))}
+                  </TabsList>
+                  {payloadSections.map((section) => (
+                    <TabsContent key={section.key} value={section.key}>
+                      <PayloadPanel
+                        title={section.title}
+                        display={section.display}
+                        onCopy={() => handleCopy(section.title, section.value, section.copyToast)}
+                        onDownload={() => handleDownloadPayload(section.title, section.value)}
+                        panelKey={section.key}
+                        t={t}
+                      />
+                    </TabsContent>
+                  ))}
+                </Tabs>
+              </section>
+
+              <Disclosure
+                className="rounded-lg border bg-card px-4 py-3"
+                summary={
+                  <span className="flex flex-wrap items-baseline gap-2">
+                    <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                      {t('logs.detail.apiKey.title')}
+                    </span>
+                    <span className="text-xs text-muted-foreground">
+                      {record.api_key_id == null && !record.api_key_name
+                        ? t('logs.detail.apiKey.missing')
+                        : apiKeyMeta?.isWildcard
+                          ? t('apiKeys.wildcard')
+                          : apiKeyMeta?.name ?? record.api_key_name ?? t('logs.detail.apiKey.missing')}
+                    </span>
+                  </span>
+                }
+              >
+                <div className="space-y-3 pt-3">
                   <dl className="grid gap-x-4 gap-y-3 sm:grid-cols-2">
                     <DetailItem
                       label={t('logs.detail.apiKey.name')}
@@ -320,42 +382,8 @@ export function LogDetailsDrawer({
                       {t('logs.detail.apiKey.rawMaskedHint')}
                     </p>
                   </div>
-                </section>
-
-                <section className="space-y-4 rounded-lg border bg-card p-4">
-                  <div className="space-y-1">
-                    <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                      {t('logs.detail.payload.title')}
-                    </h3>
-                    <p className="text-xs text-muted-foreground">
-                      {record.payload?.upstream_request || record.payload?.upstream_response
-                        ? t('logs.detail.payload.helperWithUpstream')
-                        : t('logs.detail.payload.helperClientOnly')}
-                    </p>
-                  </div>
-                  <Tabs defaultValue={payloadSections[0]?.key}>
-                    <TabsList className="w-full justify-start overflow-x-auto">
-                      {payloadSections.map((section) => (
-                        <TabsTrigger key={section.key} value={section.key}>
-                          {section.title}
-                        </TabsTrigger>
-                      ))}
-                    </TabsList>
-                    {payloadSections.map((section) => (
-                      <TabsContent key={section.key} value={section.key}>
-                        <PayloadPanel
-                          title={section.title}
-                          display={section.display}
-                          onCopy={() => handleCopy(section.title, section.value, section.copyToast)}
-                          onDownload={() => handleDownloadPayload(section.title, section.value)}
-                          panelKey={section.key}
-                          t={t}
-                        />
-                      </TabsContent>
-                    ))}
-                  </Tabs>
-                </section>
-              </div>
+                </div>
+              </Disclosure>
             </div>
           )}
         </AppDialogBody>
@@ -424,7 +452,7 @@ function PayloadPanel({
           })}
         </p>
       ) : null}
-      <pre className="max-h-72 overflow-auto whitespace-pre rounded-lg border bg-secondary p-3 text-xs">
+      <pre className="max-h-[50vh] overflow-auto whitespace-pre rounded-lg border bg-secondary p-3 text-xs">
         {display.text}
       </pre>
     </div>
