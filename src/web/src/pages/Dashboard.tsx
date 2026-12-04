@@ -101,42 +101,43 @@ export default function DashboardPage() {
 
           {/* Cold-start guide: visible until provider + route + API key + first
               request are all done. Once real traffic exists the full guide
-              collapses (default closed) and the progress strip stays slim. */}
+              collapses to a single line — no progress strip below it, so the
+              first screen belongs to today's KPIs. */}
           {!state.setupComplete ? (
-            <div className="space-y-3">
-              {hasTraffic ? (
-                <Disclosure
-                  variant="card"
-                  summaryClassName="px-4 py-3"
-                  contentClassName="border-t border-border px-4 py-4"
-                  summary={
-                    <span className="text-sm font-medium text-foreground">
-                      {t('dashboard.guide.collapsedSummary')}
-                    </span>
-                  }
-                  badge={
-                    <span className="text-xs tabular-nums text-muted-foreground">
-                      {t('dashboard.setupProgress.label', {
-                        done: state.setupDoneCount,
-                        total: SETUP_TOTAL_STEPS
-                      })}
-                    </span>
-                  }
-                >
-                  <DashboardGettingStarted
-                    endpointCount={state.customEndpoints.length}
-                    providerCount={state.status?.providers ?? 0}
-                    embedded
-                  />
-                </Disclosure>
-              ) : (
+            hasTraffic ? (
+              <Disclosure
+                variant="card"
+                summaryClassName="px-4 py-3"
+                contentClassName="border-t border-border px-4 py-4"
+                summary={
+                  <span className="text-sm font-medium text-foreground">
+                    {t('dashboard.guide.collapsedSummary')}
+                  </span>
+                }
+                badge={
+                  <span className="text-xs tabular-nums text-muted-foreground">
+                    {t('dashboard.setupProgress.label', {
+                      done: state.setupDoneCount,
+                      total: SETUP_TOTAL_STEPS
+                    })}
+                  </span>
+                }
+              >
+                <DashboardGettingStarted
+                  endpointCount={state.customEndpoints.length}
+                  providerCount={state.status?.providers ?? 0}
+                  embedded
+                />
+              </Disclosure>
+            ) : (
+              <div className="space-y-3">
                 <DashboardGettingStarted
                   endpointCount={state.customEndpoints.length}
                   providerCount={state.status?.providers ?? 0}
                 />
-              )}
-              <SetupProgressStrip doneCount={state.setupDoneCount} total={SETUP_TOTAL_STEPS} />
-            </div>
+                <SetupProgressStrip doneCount={state.setupDoneCount} total={SETUP_TOTAL_STEPS} />
+              </div>
+            )
           ) : null}
 
           {/* 1 — today's KPIs (cost first), explicitly scoped to "today" so it
@@ -159,18 +160,28 @@ export default function DashboardPage() {
             <AttentionAllClear connected={state.liveConnected} failed={state.liveFailed} />
           )}
 
-          {/* 3 — 14-day trend (defaults to tokens mode) */}
-          <TrendChart
-            empty={!state.daily.length}
-            loading={state.summaryPending}
-            option={state.trendOption}
-            mode={state.trendMode}
-            onModeChange={state.setTrendMode}
-            tokensTotal={state.trendTokensTotal}
-          />
+          {/* 3 — desktop pairs the 14-day trend (2/3) with recent upstream
+              observations (1/3) so trend + status share the first screen.
+              Narrow screens stack them; the anomaly band above already comes
+              before the long chart. */}
+          <div
+            className={cn(
+              'grid items-start gap-4',
+              state.recentLogs.length > 0 && 'xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]'
+            )}
+          >
+            <TrendChart
+              empty={!state.daily.length}
+              loading={state.summaryPending}
+              option={state.trendOption}
+              mode={state.trendMode}
+              onModeChange={state.setTrendMode}
+              tokensTotal={state.trendTokensTotal}
+            />
 
-          {/* 4 — recent upstream observations (request samples, not health) */}
-          <ProviderObservations records={state.recentLogs} />
+            {/* 4 — recent upstream observations (request samples, not health) */}
+            <ProviderObservations records={state.recentLogs} />
+          </div>
 
           {/* 5 — live status */}
           <StatusBand status={state.status} recentThroughput={state.recentThroughput} />

@@ -1337,7 +1337,7 @@ function ChartCard({
           />
         ) : (
           <div className="pt-2">
-            <EChart echarts={echarts} option={option} className="h-[36vh] min-h-[260px] max-h-[400px]" notMerge lazyUpdate />
+            <EChart echarts={echarts} option={option} className="h-[30vh] min-h-[220px] max-h-[340px]" notMerge lazyUpdate />
           </div>
         )}
       </CardContent>

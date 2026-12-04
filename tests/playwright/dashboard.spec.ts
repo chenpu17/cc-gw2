@@ -120,6 +120,18 @@ test('dashboard supports refresh, endpoint filters, compaction, and recent reque
   // 已有真实流量但引导未完成（缺路由规则）时，引导折叠成一条进度条，不再占满首屏
   await expect(page.getByText('完成初始化引导')).toBeVisible()
   await expect(page.getByText('先走通这三步')).toBeHidden()
+  // 折叠后不再额外渲染第二条进度条，首屏高度留给 KPI 与趋势。
+  await expect(page.getByTestId('dashboard-setup-progress')).toHaveCount(0)
+
+  // 桌面宽屏把 14 日趋势和上游观测并排（趋势 2/3、观测 1/3），首屏同时可见。
+  const [trendAnchorBox, observedBox] = await Promise.all([
+    page.getByTestId('dashboard-trend-mode-tokens').boundingBox(),
+    page.getByTestId('dashboard-provider-observed').boundingBox()
+  ])
+  expect(trendAnchorBox).not.toBeNull()
+  expect(observedBox).not.toBeNull()
+  expect(Math.abs(trendAnchorBox!.y - observedBox!.y)).toBeLessThan(120)
+  expect(observedBox!.x).toBeGreaterThan(trendAnchorBox!.x)
 
   // 趋势期洞察 4 卡：有数据时常驻；最高频模型 = stub-model（两条请求都打到它）
   const insights = page.getByTestId('dashboard-insights-grid')
