@@ -18,7 +18,11 @@ import { cn } from '@/lib/utils'
 import type { ProviderConfig } from '@/types/providers'
 import { PROVIDER_TYPE_OPTIONS, providerTypeLabel } from './ProviderDrawerSteps'
 import { ProviderDetailPanel } from './ProviderDetailPanel'
-import { summarizeProviderAuth } from './shared'
+import {
+  ENDPOINT_PROTOCOL_SHORT,
+  providerProtocolSurfaces,
+  summarizeProviderAuth
+} from './shared'
 import type { ProvidersState } from './useProvidersState'
 
 interface ProvidersMasterDetailProps {
@@ -117,21 +121,27 @@ export function ProvidersMasterDetail({
     (item) => item.id === selectedProviderId
   ) ?? null
 
-  const renderRailRowMeta = (provider: ProviderConfig) => {
-    const parts: string[] = []
-    const modelCount = provider.models?.length ?? 0
-    parts.push(t('providers.masterDetail.modelsMeta', { count: modelCount }))
+  const renderRailAuthLabel = (provider: ProviderConfig) => {
     const auth = summarizeProviderAuth(provider)
-    if (auth.kind !== 'aggregate') {
-      parts.push(
-        auth.kind === 'named'
-          ? t('providers.masterDetail.keysMeta', { count: auth.namedKeys })
-          : auth.kind === 'single'
-            ? t('providers.masterDetail.singleKeyMeta')
-            : t('providers.masterDetail.noKeysMeta')
-      )
+    if (auth.kind === 'aggregate') return t('providers.masterDetail.authNotRequired')
+    if (auth.kind === 'named') return t('providers.masterDetail.keysMeta', { count: auth.namedKeys })
+    if (auth.kind === 'single') return t('providers.masterDetail.singleKeyMeta')
+    return t('providers.masterDetail.noKeysMeta')
+  }
+
+  const renderRailObservation = (provider: ProviderConfig) => {
+    const observation = providers.providerTraffic[provider.id] ?? {
+      state: 'unknown' as const,
+      requests: 0,
+      failures: 0
     }
-    return parts.join(' · ')
+    const label =
+      observation.state === 'success'
+        ? t('providers.masterDetail.observationSuccess', { count: observation.requests })
+        : observation.state === 'failure'
+          ? t('providers.masterDetail.observationFailure', { count: observation.requests })
+          : t('providers.masterDetail.observationUnknown')
+    return { observation, label }
   }
 
   return (
@@ -211,6 +221,8 @@ export function ProvidersMasterDetail({
                     ? `${t('providers.masterDetail.testFailedShort')}: ${testResult.message}`
                     : t('providers.masterDetail.testFailedShort')
                   : undefined
+                const surfaces = providerProtocolSurfaces(provider)
+                const { observation, label: observationLabel } = renderRailObservation(provider)
                 return (
                   <li key={provider.id}>
                     <button
@@ -241,7 +253,30 @@ export function ProvidersMasterDetail({
                         </Badge>
                       </span>
                       <span className="mt-0.5 block truncate text-xs text-muted-foreground">
-                        {provider.id} · {renderRailRowMeta(provider)}
+                        <span className="font-mono">{provider.id}</span>
+                        {surfaces.length > 0 ? (
+                          <span> · {surfaces.map((protocol) => ENDPOINT_PROTOCOL_SHORT[protocol]).join(' / ')}</span>
+                        ) : null}
+                      </span>
+                      <span className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                        <span className="min-w-0 truncate">
+                          {t('providers.masterDetail.modelsMeta', {
+                            count: provider.models?.length ?? 0
+                          })}
+                          {' · '}
+                          {renderRailAuthLabel(provider)}
+                        </span>
+                        <span
+                          data-testid="provider-rail-observation"
+                          data-observation-state={observation.state}
+                          title={t('providers.masterDetail.observationHint')}
+                          className={cn(
+                            'shrink-0',
+                            observation.state === 'failure' ? 'text-warning' : 'text-muted-foreground'
+                          )}
+                        >
+                          {observationLabel}
+                        </span>
                       </span>
                     </button>
                   </li>
@@ -277,6 +312,13 @@ export function ProvidersMasterDetail({
             provider={selectedProvider}
             allProviders={providers.providers}
             testResult={providers.testResults[selectedProvider.id] ?? null}
+            traffic={
+              providers.providerTraffic[selectedProvider.id] ?? {
+                state: 'unknown',
+                requests: 0,
+                failures: 0
+              }
+            }
             testing={providers.testingProviderId === selectedProvider.id}
             onTest={onTest}
             onRequestDelete={onRequestDelete}

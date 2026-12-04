@@ -408,7 +408,14 @@ export default {
     unsavedBody: '详情面板有未保存的修改，切换后将丢失。',
     unsavedConfirm: '放弃修改并离开',
     testOkShort: '已连通',
-    testFailedShort: '连接失败'
+    testFailedShort: '连接失败',
+    testBadgeHint: '连接测试结果（当次凭证与网络）；不代表持续可用，也不等同于真实请求观测。',
+    authNotRequired: '聚合模型无需上游认证',
+    observationSuccess_other: '近 7 天 {{count}} 次请求',
+    observationFailure_other: '近 7 天有失败 · {{count}} 次请求',
+    observationUnknown: '暂无请求观测',
+    observationHint: '来自近 7 天真实转发的请求统计；已配置密钥和连接测试都不等于持续可用。',
+    moreActions: '更多操作'
   },
   profile: {
     edit: '编辑',
@@ -427,7 +434,9 @@ export default {
     defaultTag: '默认',
     noModelsHint: '尚未配置模型。点击「编辑」添加模型，或用「探测导入」从上游拉取。',
     copy: '复制',
-    typeFootnote: '厂商类型：{{type}}'
+    typeFootnote: '厂商类型：{{type}}',
+    trafficObservation: '真实请求观测',
+    observationNote: '只统计实际转发；连接测试仅验证当次凭证。'
   },
   presets: {
     title: '新增提供商',

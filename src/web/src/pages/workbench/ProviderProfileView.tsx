@@ -10,16 +10,9 @@ import { copyToClipboard } from '@/utils/clipboard'
 import { balanceApi } from '@/services/providers'
 import { queryKeys } from '@/services/queryKeys'
 import { cn } from '@/lib/utils'
-import type { ProviderConfig, ProviderEndpointProtocol } from '@/types/providers'
+import type { ProviderConfig } from '@/types/providers'
 import { describeAuthMode, providerTypeLabel } from './ProviderDrawerSteps'
-import { summarizeProviderAuth } from './shared'
-
-const ENDPOINT_PROTOCOL_SHORT: Record<ProviderEndpointProtocol, string> = {
-  anthropic: 'Anthropic',
-  openai: 'OpenAI Chat',
-  'openai-responses': 'Responses',
-  gemini: 'Gemini'
-}
+import { ENDPOINT_PROTOCOL_SHORT, summarizeProviderAuth, type ProviderTrafficObservation } from './shared'
 
 /** One definition row: muted label left, value right. */
 function ProfileRow({
@@ -79,11 +72,25 @@ function CopyableValue({ value }: { value: string }) {
  * 是什么" at a glance: connection surfaces, auth, models. All editing lives
  * behind the panel's explicit edit mode.
  */
-export function ProviderProfileView({ provider }: { provider: ProviderConfig }) {
+export function ProviderProfileView({
+  provider,
+  traffic
+}: {
+  provider: ProviderConfig
+  /** Real forwarded-request observation over the stats window. */
+  traffic?: ProviderTrafficObservation
+}) {
   const { t } = useTranslation()
   const isAggregate = provider.type === 'aggregate'
 
   const auth = useMemo(() => summarizeProviderAuth(provider), [provider])
+  const observation = traffic ?? { state: 'unknown' as const, requests: 0, failures: 0 }
+  const observationLabel =
+    observation.state === 'success'
+      ? t('providers.masterDetail.observationSuccess', { count: observation.requests })
+      : observation.state === 'failure'
+        ? t('providers.masterDetail.observationFailure', { count: observation.requests })
+        : t('providers.masterDetail.observationUnknown')
   const keyState =
     auth.kind === 'named'
       ? t('providers.profile.namedKeys', {
@@ -171,6 +178,25 @@ export function ProviderProfileView({ provider }: { provider: ProviderConfig }) 
                 </span>
               </span>
             </ProfileRow>
+            {isAggregate ? null : (
+              <ProfileRow label={t('providers.profile.trafficObservation')}>
+                <span className="flex min-w-0 flex-wrap items-center gap-2">
+                  <span
+                    data-testid="provider-traffic-observation"
+                    data-observation-state={observation.state}
+                    title={t('providers.masterDetail.observationHint')}
+                    className={cn(
+                      observation.state === 'failure' ? 'text-warning' : 'text-foreground'
+                    )}
+                  >
+                    {observationLabel}
+                  </span>
+                  <span className="text-[11px] text-muted-foreground">
+                    {t('providers.profile.observationNote')}
+                  </span>
+                </span>
+              </ProfileRow>
+            )}
             {provider.balanceAdapter ? (
               <ProfileRow label={t('providers.balance.title')}>
                 <span className="flex flex-wrap items-center gap-2">

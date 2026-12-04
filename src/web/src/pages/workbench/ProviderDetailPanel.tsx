@@ -1,34 +1,40 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { MoreHorizontal, Trash2 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger
+} from '@/components/ui/dropdown-menu'
 import { ConfirmDialog } from '@/components/ConfirmDialog'
 import { cn } from '@/lib/utils'
-import type { ProviderConfig, ProviderEndpointProtocol } from '@/types/providers'
+import type { ProviderConfig } from '@/types/providers'
 import { BasicsStep, ModelsStep, providerTypeLabel } from './ProviderDrawerSteps'
 import { AggregateModelsStep } from './AggregateModelsStep'
 import { ProbeModelsDialog } from './ProbeModelsDialog'
 import { ProviderBalanceSection } from './ProviderBalanceSection'
 import { ProviderProfileView } from './ProviderProfileView'
 import { ProviderSurfacesSection } from './ProviderSurfacesSection'
-import type { ProviderTestResult } from './shared'
+import {
+  ENDPOINT_PROTOCOL_SHORT,
+  providerProtocolSurfaces,
+  type ProviderTestResult,
+  type ProviderTrafficObservation
+} from './shared'
 import type { TargetOption } from './TargetCombobox'
 import { useProviderDetailState } from './useProviderDetailState'
-
-/** Compact protocol names for the header fact chips (brand names stay untranslated). */
-const ENDPOINT_PROTOCOL_SHORT: Record<ProviderEndpointProtocol, string> = {
-  anthropic: 'Anthropic',
-  openai: 'OpenAI Chat',
-  'openai-responses': 'Responses',
-  gemini: 'Gemini'
-}
 
 interface ProviderDetailPanelProps {
   provider: ProviderConfig
   /** Full provider list — aggregate member options + reference validation. */
   allProviders: ProviderConfig[]
   testResult: ProviderTestResult | null
+  /** Real forwarded-request observation over the stats window. */
+  traffic?: ProviderTrafficObservation
   testing: boolean
   /** Receives the unsaved draft, so tests respect in-progress edits. */
   onTest: (draft: ProviderConfig) => void
@@ -51,6 +57,7 @@ export function ProviderDetailPanel({
   provider,
   allProviders,
   testResult,
+  traffic,
   testing,
   onTest,
   onRequestDelete,
@@ -201,7 +208,11 @@ export function ProviderDetailPanel({
             </h2>
             {testResult ? (
               testResult.ok ? (
-                <Badge variant="success" className="shrink-0 text-[10px]">
+                <Badge
+                  variant="success"
+                  className="shrink-0 text-[10px]"
+                  title={t('providers.masterDetail.testBadgeHint')}
+                >
                   {testResult.durationMs !== undefined
                     ? `${t('providers.masterDetail.testOkShort')} · ${testResult.durationMs}ms`
                     : t('providers.masterDetail.testOkShort')}
@@ -210,7 +221,7 @@ export function ProviderDetailPanel({
                 <Badge
                   variant="destructive"
                   className="shrink-0 text-[10px]"
-                  title={testResult.message ?? undefined}
+                  title={testResult.message ?? t('providers.masterDetail.testBadgeHint')}
                 >
                   {t('providers.masterDetail.testFailedShort')}
                 </Badge>
@@ -227,13 +238,27 @@ export function ProviderDetailPanel({
             <Badge variant="secondary" className="text-[10px]">
               {providerTypeLabel(factType, t)}
             </Badge>
-            {factType === 'aggregate'
-              ? null
-              : factEndpoints.map((endpoint) => (
+            {factType === 'aggregate' ? null : (
+              <>
+                {(() => {
+                  const primary = providerProtocolSurfaces({
+                    ...provider,
+                    type: factType,
+                    endpoints: factEndpoints
+                  })[0]
+                  return primary ? (
+                    <Badge variant="outline" className="text-[10px]">
+                      {ENDPOINT_PROTOCOL_SHORT[primary]}
+                    </Badge>
+                  ) : null
+                })()}
+                {factEndpoints.map((endpoint) => (
                   <Badge key={endpoint.id} variant="outline" className="text-[10px]">
                     + {ENDPOINT_PROTOCOL_SHORT[endpoint.protocol]}
                   </Badge>
                 ))}
+              </>
+            )}
             <span className="text-[11px] text-muted-foreground">
               {t('providers.masterDetail.modelsMeta', { count: factModelCount })}
             </span>
@@ -269,16 +294,31 @@ export function ProviderDetailPanel({
               {t('providers.profile.edit')}
             </Button>
           )}
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="text-xs text-destructive hover:text-destructive"
-            onClick={() => onRequestDelete(provider)}
-            disabled={saving}
-          >
-            {t('providers.actions.delete')}
-          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="px-2"
+                aria-label={t('providers.masterDetail.moreActions')}
+                data-testid="provider-more-actions"
+                disabled={saving}
+              >
+                <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-44">
+              <DropdownMenuItem
+                className="text-destructive focus:text-destructive"
+                data-testid="provider-delete"
+                onSelect={() => onRequestDelete(provider)}
+              >
+                <Trash2 className="mr-2 h-4 w-4" aria-hidden="true" />
+                {t('providers.actions.delete')}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       </header>
 
@@ -306,7 +346,7 @@ export function ProviderDetailPanel({
             {isAggregate ? <AggregateModelsStep {...stepProps} /> : <ModelsStep {...stepProps} />}
           </div>
         ) : (
-          <ProviderProfileView provider={provider} />
+          <ProviderProfileView provider={provider} traffic={traffic} />
         )}
       </CardContent>
 

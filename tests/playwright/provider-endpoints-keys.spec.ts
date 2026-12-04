@@ -128,6 +128,11 @@ test('stored legacy key is write-only, kept on blank, and explicitly clearable',
   const panel = page.getByTestId('provider-detail-panel')
   await expect(panel).toBeVisible()
   await expect(panel.getByTestId('provider-auth-state')).toHaveText('已配置 API Key')
+  // The rail shows the actual surface and refuses to claim health before any
+  // real request was forwarded.
+  await expect(legacyRailRow).toContainText('OpenAI Chat')
+  await expect(legacyRailRow.getByTestId('provider-rail-observation')).toHaveText('暂无请求观测')
+  await expect(panel.getByTestId('provider-traffic-observation')).toHaveText('暂无请求观测')
   await panel.getByTestId('provider-edit').click()
 
   // Blank save keeps the stored key; the field shows an empty "configured" input.
@@ -147,6 +152,14 @@ test('stored legacy key is write-only, kept on blank, and explicitly clearable',
   expect(proxied.status()).toBe(200)
   const keptHits = (await stubRequests(request)).slice(beforeKeep)
   expect(keptHits.find((hit) => hit.model === 'stub-model')?.authorization).toBe('Bearer legacy-key')
+
+  // A real forwarded request is what flips "no samples" into an observation —
+  // the configured key alone never did.
+  await page.reload()
+  const renamedRow = page.getByTestId('provider-rail-row').filter({ hasText: 'Stub Provider Renamed' })
+  await expect(renamedRow.getByTestId('provider-rail-observation')).toHaveText(/近 7 天 .* 次请求/)
+  await renamedRow.click()
+  await expect(panel.getByTestId('provider-traffic-observation')).toHaveText(/近 7 天 .* 次请求/)
 
   // Explicit clear removes it on save.
   await panel.getByTestId('provider-edit').click()

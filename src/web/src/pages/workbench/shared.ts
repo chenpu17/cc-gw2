@@ -1,9 +1,11 @@
 import type { CustomEndpoint, EndpointProtocol } from '@/types/endpoints'
+import type { ModelUsageMetric } from '@/pages/dashboard/types'
 import type {
   DefaultsConfig,
   EndpointRoutingConfig,
   GatewayConfig,
   ProviderConfig,
+  ProviderEndpointProtocol,
   ProviderModelConfig,
   RoutingPreset
 } from '@/types/providers'
@@ -524,6 +526,75 @@ export function summarizeProviderAuth(provider: ProviderConfig): ProviderAuthSum
   }
   const singleKeyConfigured = provider.apiKeyConfigured ?? Boolean(provider.apiKey?.trim())
   return { kind: singleKeyConfigured ? 'single' : 'missing', namedKeys: 0 }
+}
+
+/** Compact brand labels for provider surfaces (brand names stay untranslated). */
+export const ENDPOINT_PROTOCOL_SHORT: Record<ProviderEndpointProtocol, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI Chat',
+  'openai-responses': 'Responses',
+  gemini: 'Gemini'
+}
+
+/**
+ * Protocol surfaces a provider actually speaks: its primary `type` plus any
+ * extra `endpoints[]`. The rail shows the surfaces, not the vendor preset —
+ * e.g. an OpenAI-compatible provider with a native Anthropic endpoint.
+ */
+export function providerProtocolSurfaces(provider: ProviderConfig): ProviderEndpointProtocol[] {
+  const surfaces: ProviderEndpointProtocol[] = []
+  const push = (protocol: ProviderEndpointProtocol) => {
+    if (!surfaces.includes(protocol)) surfaces.push(protocol)
+  }
+
+  switch (provider.type) {
+    case 'anthropic':
+      push('anthropic')
+      break
+    case 'openai-responses':
+      push('openai-responses')
+      break
+    case 'gemini':
+      push('gemini')
+      break
+    case 'aggregate':
+      break
+    default:
+      // openai / deepseek / kimi / huawei / custom / unset are all
+      // OpenAI-compatible upstreams.
+      push('openai')
+      break
+  }
+  for (const endpoint of provider.endpoints ?? []) push(endpoint.protocol)
+  return surfaces
+}
+
+export interface ProviderTrafficObservation {
+  /** `success` = at least one successful request in the window; `failure` =
+   * traffic exists but no success; `unknown` = no sampled requests. */
+  state: 'success' | 'failure' | 'unknown'
+  requests: number
+  failures: number
+}
+
+/**
+ * Real-request observation for one provider over the stats window. This is the
+ * only honest "it works" signal: configured credentials and a one-off
+ * connection test say nothing about sustained traffic.
+ */
+export function summarizeProviderTraffic(
+  providerId: string,
+  metrics: ModelUsageMetric[] | undefined
+): ProviderTrafficObservation {
+  const rows = (metrics ?? []).filter((metric) => metric.provider === providerId)
+  const requests = rows.reduce((sum, metric) => sum + metric.requests, 0)
+  const failures = rows.reduce(
+    (sum, metric) => sum + (metric.failedRequests ?? 0) + (metric.rateLimitedRequests ?? 0),
+    0
+  )
+  if (requests === 0) return { state: 'unknown', requests: 0, failures: 0 }
+  const ok = rows.reduce((sum, metric) => sum + (metric.okRequests ?? 0), 0)
+  return { state: ok > 0 ? 'success' : failures > 0 ? 'failure' : 'success', requests, failures }
 }
 
 export function routeTargetMatchesProvider(target: string, providerId: string): boolean {

@@ -416,7 +416,16 @@ export default {
     unsavedBody: 'The detail panel has unsaved changes that will be lost when you switch away.',
     unsavedConfirm: 'Discard and leave',
     testOkShort: 'Connected',
-    testFailedShort: 'Test failed'
+    testFailedShort: 'Test failed',
+    testBadgeHint: 'Result of the connection test (current credentials and network); not proof of sustained availability, and not real-request observation.',
+    authNotRequired: 'Aggregate — no upstream auth',
+    observationSuccess_one: '{{count}} request in 7d',
+    observationSuccess_other: '{{count}} requests in 7d',
+    observationFailure_one: 'Failures in 7d · {{count}} request',
+    observationFailure_other: 'Failures in 7d · {{count}} requests',
+    observationUnknown: 'No request samples',
+    observationHint: 'From real forwarded requests over the last 7 days; configured keys and connection tests are not proof of sustained availability.',
+    moreActions: 'More actions'
   },
   profile: {
     edit: 'Edit',
@@ -437,7 +446,9 @@ export default {
     defaultTag: 'Default',
     noModelsHint: 'No models yet. Click "Edit" to add some, or probe the upstream list.',
     copy: 'Copy',
-    typeFootnote: 'Vendor type: {{type}}'
+    typeFootnote: 'Vendor type: {{type}}',
+    trafficObservation: 'Real-request observation',
+    observationNote: 'Actual forwarded traffic only; a connection test proves one attempt, not sustained availability.'
   },
   presets: {
     title: 'Add provider',

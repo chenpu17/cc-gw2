@@ -2,6 +2,9 @@ import { useMemo, useState } from 'react'
 import { toApiError } from '@/services/api'
 import { gatewayApi } from '@/services/gateway'
 import { modelManagementApi } from '@/services/modelManagement'
+import { useApiQuery } from '@/hooks/useApiQuery'
+import { queryKeys } from '@/services/queryKeys'
+import type { ModelUsageMetric } from '@/pages/dashboard/types'
 import type {
   DefaultsConfig,
   EndpointRoutingConfig,
@@ -12,8 +15,10 @@ import type { WorkbenchConfigState } from './useWorkbenchConfig'
 import {
   resolveModelLabel,
   routeTargetMatchesProvider,
+  summarizeProviderTraffic,
   type AnthropicHeaderOption,
-  type ProviderTestResult
+  type ProviderTestResult,
+  type ProviderTrafficObservation
 } from './shared'
 
 /**
@@ -36,6 +41,22 @@ export function useProvidersState(base: WorkbenchConfigState) {
 
   const providers = config?.providers ?? []
   const providerCount = providers.length
+
+  // Real-request observation for the rail. Same query key/params as the models
+  // catalog, so both pages share one 7-day aggregate instead of re-querying.
+  const trafficQuery = useApiQuery<ModelUsageMetric[]>(
+    queryKeys.stats.model(7, 50),
+    { url: '/api/stats/model', method: 'GET', params: { days: 7, limit: 50 } },
+    { retry: false, refetchOnWindowFocus: false }
+  )
+  const providerTraffic = useMemo(() => {
+    const metrics = trafficQuery.data
+    const map: Record<string, ProviderTrafficObservation> = {}
+    for (const provider of providers) {
+      map[provider.id] = summarizeProviderTraffic(provider.id, metrics)
+    }
+    return map
+  }, [providers, trafficQuery.data])
 
   const filteredProviders = useMemo(() => {
     return providers.filter((provider) => {
@@ -434,6 +455,7 @@ export function useProvidersState(base: WorkbenchConfigState) {
     providerTypeFilter,
     setProviderTypeFilter,
     defaultLabels,
+    providerTraffic,
     testingProviderId,
     testResults,
     testDialogOpen,
