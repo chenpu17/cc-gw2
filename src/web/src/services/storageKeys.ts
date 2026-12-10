@@ -35,6 +35,9 @@ export const storageKeys = {
   modelManagement: {
     recentRouteTargets: 'cc-gw.model-management.recent-route-targets'
   },
+  access: {
+    baseUrl: 'cc-gw.access.base-url'
+  },
   workbench: {
     providerSelection: 'cc-gw.workbench.provider-selection'
   }
