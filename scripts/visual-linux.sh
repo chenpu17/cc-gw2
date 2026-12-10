@@ -5,8 +5,9 @@
 # produce the same Chromium build and font rendering as the amd64 runners.
 #
 # Usage:
-#   scripts/visual-linux.sh                        # verify (CI parity)
-#   scripts/visual-linux.sh --update-snapshots=all # regenerate baselines
+#   scripts/visual-linux.sh                           # verify (CI parity)
+#   scripts/visual-linux.sh --update-snapshots=changed # rewrite only real diffs
+#   scripts/visual-linux.sh --update-snapshots=all     # rewrite every baseline
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)

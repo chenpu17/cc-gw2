@@ -67,7 +67,18 @@ pnpm test:e2e:web:update-snapshots
 pnpm test:visual:linux:update
 ```
 
-Linux 脚本会把工作树复制到临时目录（排除 `node_modules`、`target`、`src/web/dist`），在容器内安装依赖、构建并运行视觉 spec，只把 `*-linux-*.png` 拷回仓库。验证而不更新：
+Linux 脚本会把工作树复制到临时目录（排除 `node_modules`、`target`、`src/web/dist`），在容器内安装依赖、构建并运行视觉 spec，只把 `*-linux-*.png` 拷回仓库。两条更新命令都用 `--update-snapshots=changed`：只重写真正超出容差的快照，不会把亚容差噪点也刷进基线，避免一次 UI 变更带出上百张无关图片的 diff。
+
+`changed` 的盲区：改动像素低于 0.2% 容差时（典型：头部多一个小图标、命令面板页脚一行 10px 提示文字），Playwright 判定「未变化」，**永远不会重写**——测试照样通过，基线却已陈旧。这类改动要用定向 `all` 重写，例如：
+
+```bash
+pnpm exec playwright test tests/playwright/visual.overlays.spec.ts --project=desktop-zh --update-snapshots=all
+# 容器内：SPECS=tests/playwright/visual.overlays.spec.ts scripts/visual-linux.sh --update-snapshots=all
+```
+
+（`-g` 过滤会跳过 overlay spec 的 serial setup，整份 spec 一起跑。）
+
+验证而不更新：
 
 ```bash
 pnpm test:visual:linux
