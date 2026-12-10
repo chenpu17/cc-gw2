@@ -11,6 +11,8 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 IMAGE=${PLAYWRIGHT_IMAGE:-mcr.microsoft.com/playwright:v1.58.2-noble}
+# Override to update a single suite, e.g. SPECS=tests/playwright/visual.data.spec.ts
+SPECS=${SPECS:-"tests/playwright/visual.spec.ts tests/playwright/visual.overlays.spec.ts tests/playwright/visual.data.spec.ts"}
 WORK=$(mktemp -d)
 cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT
@@ -22,6 +24,7 @@ rsync -a \
   --exclude target \
   --exclude .git \
   --exclude src/web/dist \
+  --exclude src/cli/dist \
   --exclude test-results \
   --exclude playwright-report \
   "$ROOT"/ "$WORK"/
@@ -43,10 +46,9 @@ docker run --rm --ipc=host --platform=linux/amd64 \
     pnpm install --frozen-lockfile
     cargo build --release -p cc-gw-server
     pnpm --filter @cc-gw/web build
+    pnpm --filter @cc-gw/cli build
     pnpm exec playwright test \
-      tests/playwright/visual.spec.ts \
-      tests/playwright/visual.overlays.spec.ts \
-      tests/playwright/visual.data.spec.ts \
+      $SPECS \
       $* \
       --reporter=line
   "

@@ -102,6 +102,25 @@ export async function seedHistoricalTraffic(harness: GatewayHarness): Promise<vo
 }
 
 /**
+ * Pins the measured timing columns to fixed values. Real measurements vary by a
+ * few milliseconds per run; in the narrow log cards those numbers share a
+ * `flex-wrap` row, so a wider value can flip the row onto an extra line and
+ * change the full-page height. Fixed numbers keep the whole layout stable while
+ * the fixture rows themselves stay real proxy traffic.
+ */
+export function stabilizeMeasuredMetrics(harness: GatewayHarness): void {
+  const dbPath = path.join(harness.tempHome, '.cc-gw', 'data', 'gateway.db')
+  execFileSync('sqlite3', [
+    dbPath,
+    `PRAGMA busy_timeout=5000;
+     UPDATE request_logs
+        SET latency_ms = 120,
+            ttft_ms = CASE WHEN ttft_ms IS NULL THEN NULL ELSE 40 END,
+            tpot_ms = CASE WHEN tpot_ms IS NULL THEN NULL ELSE 12 END;`
+  ])
+}
+
+/**
  * Appends the fixture providers/models/routes to the boot config through the
  * same optimistic-concurrency API the console uses.
  */

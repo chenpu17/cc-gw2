@@ -99,10 +99,13 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build server and web console
+      # The harness boots the gateway through the Node CLI, so the CLI bundle
+      # has to exist even though the Rust server is prebuilt.
+      - name: Build server, web console and CLI
         run: |
           cargo build --release -p cc-gw-server
           pnpm --filter @cc-gw/web build
+          pnpm --filter @cc-gw/cli build
 
       - name: Run visual regression
         run: |

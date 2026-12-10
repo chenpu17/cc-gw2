@@ -16,7 +16,7 @@
  */
 import type { Page } from '@playwright/test'
 import { createGatewayHarness } from './harness'
-import { seedCockpitConfig, seedCockpitTraffic, seedHistoricalTraffic } from './data-fixtures'
+import { seedCockpitConfig, seedCockpitTraffic, seedHistoricalTraffic, stabilizeMeasuredMetrics } from './data-fixtures'
 import {
   expect,
   visualTest as test,
@@ -32,6 +32,7 @@ test.beforeAll(async ({ request }) => {
   await seedCockpitConfig(request, harness)
   await seedCockpitTraffic(request, harness)
   await seedHistoricalTraffic(harness)
+  stabilizeMeasuredMetrics(harness)
 })
 
 test.afterAll(async () => {

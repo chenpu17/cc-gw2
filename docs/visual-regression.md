@@ -31,7 +31,7 @@ Playwright 项目（`playwright.config.ts`）：
 - 3 天前包含一个未知价格的 legacy 模型，费用列保持 `—`（`unpricedRequests > 0`）；
 - 5 天前包含一条 500，保证状态列不是全绿。
 
-时间戳、耗时、端口、id 等易变单元格通过 `data-visual-volatile` mask；布局、状态、费用与 token 列不 mask。`@data usage history spans local days with gaps` 用例单独断言 API 层确实返回多日与缺口，避免只靠截图“看起来对”。
+时间戳、耗时、端口、id 等易变单元格通过 `data-visual-volatile` mask；布局、状态、费用与 token 列不 mask。真实环境测得的 latency / TTFT / TPOT 会逐次抖动，而窄屏日志卡片里这些数字与费用共用一个 `flex-wrap` 行，宽度变化会让整行多折一行、改变整页高度，因此 `stabilizeMeasuredMetrics()` 在截图前把它们统一写成固定值（保留原有的“有/无该字段”差异）。`@data usage history spans local days with gaps` 用例单独断言 API 层确实返回多日与缺口，避免只靠截图“看起来对”。
 
 ## 平台分离
 
@@ -51,7 +51,7 @@ Chromium 的字体与渲染在不同平台存在像素级差异，用放宽容�
 `.github/workflows/ci.yml` 的 `visual` job 是独立必过门禁：
 
 - 运行在 `mcr.microsoft.com/playwright:v1.58.2-noble`（与项目 Playwright 1.58.2 对应，Linux 渲染环境固定）；
-- 构建 Rust release server 与 Web 控制台后运行三个视觉 spec；
+- 构建 Rust release server、Web 控制台与 CLI（harness 通过 Node CLI 启动网关）后运行三个视觉 spec；
 - 失败时上传 `visual-diff-<run_id>` artifact（`test-results` + `playwright-report`），包含实际截图、期望截图与 diff。
 - Core / Hardening 行为套件仍在 `verify` job 中保留，二者互不替代。
 
