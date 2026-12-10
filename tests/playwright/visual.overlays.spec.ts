@@ -99,8 +99,24 @@ test.describe.serial('@overlay-only overlay open states', () => {
     await page.goto(`${harness.baseUrl()}/ui/providers`)
     await page.getByTestId('command-palette-trigger').click()
     await expect(page.getByRole('dialog')).toBeVisible()
+    // The catalog is fetched when the palette opens; under an emulated CI
+    // container it can land after the dialog is visible. Snapshot only once a
+    // model row exists, otherwise the baseline bakes in the loading hint.
+    await expect(page.locator('[data-command-key^="model:"]').first()).toBeVisible()
     await page.waitForTimeout(200)
     await expectPageSnapshot(page, 'overlay-command-palette.png')
+  })
+
+  // Searching the seeded catalog: matched tokens are underlined, each row
+  // shows provider:model plus its action hint, and pages drop out of the way.
+  test('command palette — model search', async ({ page }) => {
+    await page.goto(`${harness.baseUrl()}/ui/providers`)
+    await page.getByTestId('command-palette-trigger').click()
+    await expect(page.getByRole('dialog')).toBeVisible()
+    await page.getByRole('combobox').fill('stub-model-overlay')
+    await expect(page.locator('[data-command-key$=":stub-model-overlay"]')).toBeVisible()
+    await page.waitForTimeout(200)
+    await expectPageSnapshot(page, 'overlay-command-palette-search.png')
   })
 
   test('provider create dialog — template closed', async ({ page }) => {
@@ -144,6 +160,10 @@ test.describe.serial('@overlay-only overlay open states', () => {
     await expect(advanced).toHaveScreenshot('overlay-provider-advanced.png', {
       animations: 'disabled',
       caret: 'hide',
+      // Element screenshots default to zero tolerance; text anti-aliasing can
+      // shift a couple of pixels between runs. Keep the same 0.2% budget the
+      // page snapshots use.
+      maxDiffPixelRatio: 0.002,
     })
   })
 
@@ -321,6 +341,9 @@ test('sampled: command palette (all locales)', async ({ page }) => {
   // narrow widths; Cmd+K on darwin, Ctrl+K elsewhere.
   await page.keyboard.press('ControlOrMeta+k')
   await expect(page.getByRole('dialog')).toBeVisible()
+  // Wait for the fetched catalog, not just the shell: the snapshot must show
+  // model rows, never the transient loading hint.
+  await expect(page.locator('[data-command-key^="model:"]').first()).toBeVisible()
   await page.waitForTimeout(200)
   await expectPageSnapshot(page, 'sample-command-palette.png')
 })

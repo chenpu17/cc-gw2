@@ -30,9 +30,17 @@ interface CommandDialogProps extends React.PropsWithChildren<{
   open: boolean
   onOpenChange: (open: boolean) => void
   title: string
+  /** Custom ranking; defaults to cmdk's fuzzy score. */
+  filter?: (value: string, search: string, keywords?: string[]) => number
 }> {}
 
-const CommandDialog = ({ open, onOpenChange, title, children }: CommandDialogProps) => (
+const CommandDialog = ({
+  open,
+  onOpenChange,
+  title,
+  filter,
+  children
+}: CommandDialogProps) => (
   <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
     <DialogPrimitive.Portal>
       <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-background/95 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=open]:fade-in-0 data-[state=closed]:fade-out-0" />
@@ -40,11 +48,15 @@ const CommandDialog = ({ open, onOpenChange, title, children }: CommandDialogPro
         aria-describedby={undefined}
         className={cn(
           'fixed left-[50%] top-[18%] z-50 flex max-h-[62vh] w-[calc(100%-2rem)] max-w-xl translate-x-[-50%] flex-col overflow-hidden rounded-lg border border-border bg-card/[var(--surface-alpha)] surface-blur shadow-[var(--surface-shadow-lg)]',
+          // Phones get a full-screen picker instead of a floating sheet: the
+          // keyboard covers most of a 390px-wide viewport.
+          'max-sm:inset-0 max-sm:top-0 max-sm:left-0 max-sm:h-[100dvh] max-sm:max-h-none max-sm:w-full max-sm:max-w-none max-sm:translate-x-0 max-sm:rounded-none',
           'data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=open]:fade-in-0 data-[state=closed]:fade-out-0 data-[state=open]:zoom-in-95 data-[state=closed]:zoom-out-95 data-[state=open]:slide-in-from-top-[12%] data-[state=closed]:slide-out-to-top-[12%]'
         )}
       >
         <DialogPrimitive.Title className="sr-only">{title}</DialogPrimitive.Title>
         <Command
+          filter={filter}
           className={cn(
             '[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-[10px] [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-wider [&_[cmdk-group-heading]]:text-muted-foreground',
             '[&_[cmdk-group]]:px-1.5 [&_[cmdk-group]:not([hidden])_~[cmdk-group]]:pt-0',
