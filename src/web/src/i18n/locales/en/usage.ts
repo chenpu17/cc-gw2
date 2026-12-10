@@ -45,10 +45,11 @@ export default {
   },
   models: {
     title: 'By model',
-    description: 'Sorted by cost; percentages are each row’s share of window requests and cost.',
-    total_one: '{{count}} model',
-    total_other: '{{count}} models',
+    description:
+      'Sorted by cost; percentages use full-window requests and cost. Aggregated over every model before the top 50 are shown.',
+    total: 'Showing {{shown}} of {{total}} models',
     empty: 'No model usage in this window',
+    error: 'Unable to load model usage',
     unpriced_one: '{{count}} request unpriced',
     unpriced_other: '{{count}} requests unpriced',
     columns: {
@@ -69,7 +70,9 @@ export default {
     provider: 'Provider',
     client: 'Client',
     endpoint: 'Endpoint',
+    total: 'Showing {{shown}} of {{total}}',
     empty: 'No data in this window',
+    error: 'Unable to load dimension usage',
     columns: {
       requests: 'Requests',
       tokens: 'Input / output',

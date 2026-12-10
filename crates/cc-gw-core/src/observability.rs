@@ -1045,6 +1045,12 @@ pub struct SessionQuery {
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
     pub session_id: String,
+    /// Downstream API key that owns the session. `None` covers rows recorded
+    /// before the column existed (and the wildcard key). Together with
+    /// `session_id` this is the identity: two named keys that happen to send
+    /// the same client session id are different conversations.
+    pub api_key_id: Option<i64>,
+    pub api_key_name: Option<String>,
     pub requests: i64,
     pub failures: i64,
     pub input_tokens: Option<i64>,
@@ -1070,7 +1076,11 @@ pub struct SessionListResult {
     pub items: Vec<SessionSummary>,
 }
 
-fn build_session_filters(query: &SessionQuery) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
+/// SQL conditions shared by every pass of the session rollup. The same
+/// predicates must apply to the page-selection query and the aggregation
+/// query, otherwise a session admitted by its in-window activity would drag
+/// its out-of-window turns back into the rollup.
+fn build_session_conditions(query: &SessionQuery) -> (Vec<String>, Vec<Box<dyn rusqlite::ToSql>>) {
     let mut conditions = vec![
         "session_id IS NOT NULL".to_string(),
         "session_id <> ''".to_string(),
@@ -1111,8 +1121,23 @@ fn build_session_filters(query: &SessionQuery) -> (String, Vec<Box<dyn rusqlite:
         params.push(Box::new(format!("%{escaped}%")));
     }
 
+    (conditions, params)
+}
+
+fn build_session_filters(query: &SessionQuery) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
+    let (conditions, params) = build_session_conditions(query);
     (format!(" WHERE {}", conditions.join(" AND ")), params)
 }
+
+/// Composite identity. Named API keys keep independent sessions even when a
+/// client reuses the same session header; rows without a key (legacy, or the
+/// shared wildcard) use 0 so they stay comparable in SQL.
+type SessionIdentity = (i64, String);
+
+fn session_identity_token(api_key_id: i64, session_id: &str) -> String {
+    format!("{api_key_id}\u{1f}{session_id}")
+}
+
 
 fn add_optional_sum(target: &mut Option<i64>, value: Option<i64>) {
     if let Some(value) = value {
@@ -1138,8 +1163,16 @@ pub fn query_sessions(
     let offset = query.offset.max(0);
 
     let (where_clause, params) = build_session_filters(query);
+    // Distinct *pairs*: the same client session id under two named keys is
+    // two conversations, so counting DISTINCT session_id alone undercounts.
     let total: i64 = conn.query_row(
-        &format!("SELECT COUNT(DISTINCT session_id) FROM request_logs {where_clause}"),
+        &format!(
+            "SELECT COUNT(*) FROM (
+                 SELECT session_id, COALESCE(api_key_id, 0)
+                 FROM request_logs {where_clause}
+                 GROUP BY session_id, COALESCE(api_key_id, 0)
+             )"
+        ),
         rusqlite::params_from_iter(params.iter().map(|value| value.as_ref())),
         |row| row.get(0),
     )?;
@@ -1148,17 +1181,17 @@ pub fn query_sessions(
     page_params.push(Box::new(limit));
     page_params.push(Box::new(offset));
     let mut ids_stmt = conn.prepare(&format!(
-        "SELECT session_id, MAX(timestamp) AS last_seen
+        "SELECT session_id, COALESCE(api_key_id, 0) AS key_id, MAX(timestamp) AS last_seen
          FROM request_logs
          {where_clause}
-         GROUP BY session_id
-         ORDER BY last_seen DESC
+         GROUP BY session_id, COALESCE(api_key_id, 0)
+         ORDER BY last_seen DESC, session_id ASC, key_id ASC
          LIMIT ? OFFSET ?"
     ))?;
-    let ids: Vec<String> = ids_stmt
+    let ids: Vec<SessionIdentity> = ids_stmt
         .query_map(
             rusqlite::params_from_iter(page_params.iter().map(|value| value.as_ref())),
-            |row| row.get(0),
+            |row| Ok((row.get(1)?, row.get(0)?)),
         )?
         .collect::<rusqlite::Result<_>>()?;
 
@@ -1169,12 +1202,17 @@ pub fn query_sessions(
         });
     }
 
-    let placeholders = std::iter::repeat("?")
+    // Re-apply the same window/endpoint/client filters to the aggregation
+    // pass, then restrict to the page's composite identities. Without the
+    // first half a session seen today would contribute its older turns too.
+    let identity_rows = std::iter::repeat("(?, ?)")
         .take(ids.len())
         .collect::<Vec<_>>()
         .join(",");
+    let (filter_conditions, filter_params) = build_session_conditions(query);
     let sql = format!(
-        "SELECT session_id, model, provider, endpoint, client_kind,
+        "SELECT session_id, COALESCE(api_key_id, 0), MAX(api_key_name),
+                model, provider, endpoint, client_kind,
                 COUNT(*),
                 SUM(CASE WHEN status_code IS NOT NULL AND status_code >= 400 THEN 1 ELSE 0 END),
                 SUM(input_tokens), SUM(output_tokens), SUM(cached_tokens),
@@ -1186,16 +1224,18 @@ pub fn query_sessions(
                 {},
                 MIN(timestamp), MAX(timestamp)
          FROM request_logs
-         WHERE session_id IN ({placeholders})
-         GROUP BY session_id, model, provider, endpoint, client_kind",
+         WHERE {} AND (COALESCE(api_key_id, 0), session_id) IN (VALUES {identity_rows})
+         GROUP BY session_id, COALESCE(api_key_id, 0), model, provider, endpoint, client_kind",
         crate::billing::BILLABLE_INPUT_SUM_SQL,
-        crate::billing::LEGACY_WRITE_SUM_SQL
+        crate::billing::LEGACY_WRITE_SUM_SQL,
+        filter_conditions.join(" AND ")
     );
     let mut stmt = conn.prepare(&sql)?;
-    let group_params: Vec<Box<dyn rusqlite::ToSql>> = ids
-        .iter()
-        .map(|id| Box::new(id.clone()) as Box<dyn rusqlite::ToSql>)
-        .collect();
+    let mut group_params: Vec<Box<dyn rusqlite::ToSql>> = filter_params;
+    for (key_id, session_id) in &ids {
+        group_params.push(Box::new(*key_id));
+        group_params.push(Box::new(session_id.clone()));
+    }
     let mut rows = stmt.query(rusqlite::params_from_iter(
         group_params.iter().map(|value| value.as_ref()),
     ))?;
@@ -1204,20 +1244,25 @@ pub fn query_sessions(
     let mut folds: HashMap<String, CostFold> = HashMap::new();
     while let Some(row) = rows.next()? {
         let session_id: String = row.get(0)?;
-        let model: String = row.get(1)?;
-        let provider: String = row.get(2)?;
-        let endpoint: String = row.get(3)?;
-        let client_kind: Option<String> = row.get(4)?;
-        let requests: i64 = row.get(5)?;
-        let failures: i64 = row.get(6)?;
-        let unknown_usage: i64 = row.get(15)?;
-        let first_seen: i64 = row.get(18)?;
-        let last_seen: i64 = row.get(19)?;
+        let api_key_id: i64 = row.get(1)?;
+        let api_key_name: Option<String> = row.get(2)?;
+        let model: String = row.get(3)?;
+        let provider: String = row.get(4)?;
+        let endpoint: String = row.get(5)?;
+        let client_kind: Option<String> = row.get(6)?;
+        let requests: i64 = row.get(7)?;
+        let failures: i64 = row.get(8)?;
+        let unknown_usage: i64 = row.get(17)?;
+        let first_seen: i64 = row.get(20)?;
+        let last_seen: i64 = row.get(21)?;
 
+        let identity = session_identity_token(api_key_id, &session_id);
         let summary = sessions
-            .entry(session_id.clone())
+            .entry(identity.clone())
             .or_insert_with(|| SessionSummary {
                 session_id: session_id.clone(),
+                api_key_id: (api_key_id != 0).then_some(api_key_id),
+                api_key_name: api_key_name.clone().filter(|value| !value.is_empty()),
                 requests: 0,
                 failures: 0,
                 input_tokens: None,
@@ -1235,6 +1280,9 @@ pub fn query_sessions(
                 cost: None,
                 unpriced_requests: 0,
             });
+        if summary.api_key_name.is_none() {
+            summary.api_key_name = api_key_name.filter(|value| !value.is_empty());
+        }
         summary.requests += requests;
         summary.failures += failures;
         summary.first_seen = summary.first_seen.min(first_seen);
@@ -1252,14 +1300,14 @@ pub fn query_sessions(
         }
 
         let usage = UsageTotals {
-            input: row.get(7)?,
-            output: row.get(8)?,
-            cache_read: row.get(10)?,
-            cache_creation: row.get(11)?,
-            cache_write_30m: row.get(12)?,
-            cache_write_12h: row.get(13)?,
-            legacy_write: row.get(17)?,
-            billable_input: row.get(16)?,
+            input: row.get(9)?,
+            output: row.get(10)?,
+            cache_read: row.get(12)?,
+            cache_creation: row.get(13)?,
+            cache_write_30m: row.get(14)?,
+            cache_write_12h: row.get(15)?,
+            legacy_write: row.get(19)?,
+            billable_input: row.get(18)?,
         };
         add_optional_sum(&mut summary.input_tokens, usage.input);
         add_optional_sum(&mut summary.output_tokens, usage.output);
@@ -1267,24 +1315,25 @@ pub fn query_sessions(
         add_optional_sum(&mut summary.cache_creation_tokens, usage.cache_creation);
         add_optional_sum(&mut summary.cache_write_30m_tokens, usage.cache_write_30m);
         add_optional_sum(&mut summary.cache_write_12h_tokens, usage.cache_write_12h);
-        add_optional_sum(&mut summary.reasoning_tokens, row.get(14)?);
+        add_optional_sum(&mut summary.reasoning_tokens, row.get(16)?);
 
         let breakdown = pricing.compute(&model, Some(&provider), &usage);
         folds
-            .entry(session_id)
+            .entry(identity)
             .or_default()
             .add(breakdown, requests, unknown_usage);
     }
 
     let mut items = Vec::with_capacity(ids.len());
-    for id in ids {
-        let Some(mut summary) = sessions.remove(&id) else {
+    for (key_id, session_id) in ids {
+        let identity = session_identity_token(key_id, &session_id);
+        let Some(mut summary) = sessions.remove(&identity) else {
             continue;
         };
         summary.clients.sort();
         summary.models.sort();
         summary.endpoints.sort();
-        if let Some(fold) = folds.remove(&id) {
+        if let Some(fold) = folds.remove(&identity) {
             let (cost, unpriced_requests) = fold.finish();
             summary.cost = cost;
             summary.unpriced_requests = unpriced_requests;
@@ -1838,10 +1887,132 @@ fn daily_cost_by_date(
         .collect())
 }
 
+/// Sort key for the Usage page's top-N tables. The server always aggregates
+/// every group in the window first — truncating by request count before cost
+/// is known would drop low-volume/high-price models from a cost ranking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageSort {
+    Requests,
+    Cost,
+    InputTokens,
+    OutputTokens,
+    CacheReadTokens,
+}
+
+impl UsageSort {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("cost") => Self::Cost,
+            Some("input") | Some("inputtokens") => Self::InputTokens,
+            Some("output") | Some("outputtokens") => Self::OutputTokens,
+            Some("cacheread") | Some("cache") => Self::CacheReadTokens,
+            _ => Self::Requests,
+        }
+    }
+}
+
+fn cost_desc(a: &Option<f64>, b: &Option<f64>) -> std::cmp::Ordering {
+    // Priced rows first (descending), unpriced last; ties fall through to the
+    // caller's request-count ordering.
+    match (a, b) {
+        (Some(x), Some(y)) => y.partial_cmp(x).unwrap_or(std::cmp::Ordering::Equal),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+/// Window-wide totals for the group tables. `total_cost` is `None` only when
+/// nothing in the window could be priced, so the UI never presents an unknown
+/// window as free.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTotalsSummary {
+    pub total_group_count: i64,
+    pub total_requests: i64,
+    pub total_input_tokens: i64,
+    pub total_output_tokens: i64,
+    pub total_cache_read_tokens: i64,
+    pub total_cost: Option<f64>,
+    pub unpriced_requests: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsagePage {
+    pub items: Vec<ModelUsageMetric>,
+    pub totals: UsageTotalsSummary,
+}
+
+pub fn get_model_usage_page(
+    db_path: &Path,
+    days: i64,
+    limit: i64,
+    endpoint: Option<&str>,
+    pricing: &PricingEngine,
+    sort: UsageSort,
+) -> Result<ModelUsagePage> {
+    let mut rows = query_model_usage_rows(db_path, days, endpoint, pricing)?;
+    let totals = summarize_model_usage(&rows);
+    sort_model_usage(&mut rows, sort);
+    rows.truncate(limit.clamp(1, 500) as usize);
+    Ok(ModelUsagePage { items: rows, totals })
+}
+
 pub fn get_model_usage_metrics(
     db_path: &Path,
     days: i64,
     limit: i64,
+    endpoint: Option<&str>,
+    pricing: &PricingEngine,
+) -> Result<Vec<ModelUsageMetric>> {
+    let mut rows = query_model_usage_rows(db_path, days, endpoint, pricing)?;
+    sort_model_usage(&mut rows, UsageSort::Requests);
+    rows.truncate(limit.clamp(1, 500) as usize);
+    Ok(rows)
+}
+
+fn sort_model_usage(rows: &mut [ModelUsageMetric], sort: UsageSort) {
+    rows.sort_by(|a, b| {
+        let primary = match sort {
+            UsageSort::Requests => b.requests.cmp(&a.requests),
+            UsageSort::Cost => cost_desc(&a.cost, &b.cost),
+            UsageSort::InputTokens => b.input_tokens.cmp(&a.input_tokens),
+            UsageSort::OutputTokens => b.output_tokens.cmp(&a.output_tokens),
+            UsageSort::CacheReadTokens => b.cache_read_tokens.cmp(&a.cache_read_tokens),
+        };
+        primary
+            .then_with(|| b.requests.cmp(&a.requests))
+            .then_with(|| a.provider.cmp(&b.provider))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+}
+
+fn summarize_model_usage(rows: &[ModelUsageMetric]) -> UsageTotalsSummary {
+    let mut totals = UsageTotalsSummary {
+        total_group_count: rows.len() as i64,
+        ..UsageTotalsSummary::default()
+    };
+    let mut priced_cost = 0.0;
+    let mut has_cost = false;
+    for row in rows {
+        totals.total_requests += row.requests;
+        totals.total_input_tokens += row.input_tokens;
+        totals.total_output_tokens += row.output_tokens;
+        totals.total_cache_read_tokens += row.cache_read_tokens;
+        totals.unpriced_requests += row.unpriced_requests;
+        if let Some(cost) = row.cost {
+            has_cost = true;
+            priced_cost += cost;
+        }
+    }
+    totals.total_cost = has_cost.then_some(priced_cost);
+    totals
+}
+
+fn query_model_usage_rows(
+    db_path: &Path,
+    days: i64,
     endpoint: Option<&str>,
     pricing: &PricingEngine,
 ) -> Result<Vec<ModelUsageMetric>> {
@@ -1875,23 +2046,21 @@ pub fn get_model_usage_metrics(
             "{columns}
          WHERE timestamp >= ?1 AND endpoint = ?2
          GROUP BY provider, model
-         ORDER BY COUNT(*) DESC
-         LIMIT ?3"
+         ORDER BY COUNT(*) DESC"
         )
     } else {
         format!(
             "{columns}
          WHERE timestamp >= ?1
          GROUP BY provider, model
-         ORDER BY COUNT(*) DESC
-         LIMIT ?2"
+         ORDER BY COUNT(*) DESC"
         )
     };
     let mut stmt = conn.prepare(sql.as_str())?;
     let mut rows = if let Some(endpoint) = endpoint {
-        stmt.query(params![since, endpoint, limit])?
+        stmt.query(params![since, endpoint])?
     } else {
-        stmt.query(params![since, limit])?
+        stmt.query(params![since])?
     };
     let mut items = Vec::new();
     while let Some(row) = rows.next()? {
@@ -1986,11 +2155,84 @@ pub struct DimensionUsageMetric {
 /// Usage grouped by provider / endpoint / client kind over the last `days`
 /// days — the data behind the dashboard's usage-distribution tabs. Same shape
 /// as the model metrics table so the frontend renders one component per tab.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DimensionUsagePage {
+    pub items: Vec<DimensionUsageMetric>,
+    pub totals: UsageTotalsSummary,
+}
+
+pub fn get_dimension_usage_page(
+    db_path: &Path,
+    dimension: UsageDimension,
+    days: i64,
+    limit: i64,
+    endpoint: Option<&str>,
+    pricing: &PricingEngine,
+    sort: UsageSort,
+) -> Result<DimensionUsagePage> {
+    let mut rows = query_dimension_usage_rows(db_path, dimension, days, endpoint, pricing)?;
+    let totals = summarize_dimension_usage(&rows);
+    sort_dimension_usage(&mut rows, sort);
+    rows.truncate(limit.clamp(1, 500) as usize);
+    Ok(DimensionUsagePage { items: rows, totals })
+}
+
 pub fn get_dimension_usage_metrics(
     db_path: &Path,
     dimension: UsageDimension,
     days: i64,
     limit: i64,
+    endpoint: Option<&str>,
+    pricing: &PricingEngine,
+) -> Result<Vec<DimensionUsageMetric>> {
+    let mut rows = query_dimension_usage_rows(db_path, dimension, days, endpoint, pricing)?;
+    sort_dimension_usage(&mut rows, UsageSort::Requests);
+    rows.truncate(limit.clamp(1, 500) as usize);
+    Ok(rows)
+}
+
+fn sort_dimension_usage(rows: &mut [DimensionUsageMetric], sort: UsageSort) {
+    rows.sort_by(|a, b| {
+        let primary = match sort {
+            UsageSort::Requests => b.requests.cmp(&a.requests),
+            UsageSort::Cost => cost_desc(&a.cost, &b.cost),
+            UsageSort::InputTokens => b.input_tokens.cmp(&a.input_tokens),
+            UsageSort::OutputTokens => b.output_tokens.cmp(&a.output_tokens),
+            UsageSort::CacheReadTokens => b.cache_read_tokens.cmp(&a.cache_read_tokens),
+        };
+        primary
+            .then_with(|| b.requests.cmp(&a.requests))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+}
+
+fn summarize_dimension_usage(rows: &[DimensionUsageMetric]) -> UsageTotalsSummary {
+    let mut totals = UsageTotalsSummary {
+        total_group_count: rows.len() as i64,
+        ..UsageTotalsSummary::default()
+    };
+    let mut priced_cost = 0.0;
+    let mut has_cost = false;
+    for row in rows {
+        totals.total_requests += row.requests;
+        totals.total_input_tokens += row.input_tokens;
+        totals.total_output_tokens += row.output_tokens;
+        totals.total_cache_read_tokens += row.cache_read_tokens;
+        totals.unpriced_requests += row.unpriced_requests;
+        if let Some(cost) = row.cost {
+            has_cost = true;
+            priced_cost += cost;
+        }
+    }
+    totals.total_cost = has_cost.then_some(priced_cost);
+    totals
+}
+
+fn query_dimension_usage_rows(
+    db_path: &Path,
+    dimension: UsageDimension,
+    days: i64,
     endpoint: Option<&str>,
     pricing: &PricingEngine,
 ) -> Result<Vec<DimensionUsageMetric>> {
@@ -2007,8 +2249,7 @@ pub fn get_dimension_usage_metrics(
              FROM request_logs
              WHERE timestamp >= ?1 AND endpoint = ?2
              GROUP BY {group}
-             ORDER BY COUNT(*) DESC
-             LIMIT ?3"
+             ORDER BY COUNT(*) DESC"
         )
     } else {
         format!(
@@ -2018,15 +2259,14 @@ pub fn get_dimension_usage_metrics(
              FROM request_logs
              WHERE timestamp >= ?1
              GROUP BY {group}
-             ORDER BY COUNT(*) DESC
-             LIMIT ?2"
+             ORDER BY COUNT(*) DESC"
         )
     };
     let mut stmt = conn.prepare(sql.as_str())?;
     let mut rows = if let Some(endpoint) = endpoint {
-        stmt.query(params![since, endpoint, limit.clamp(1, 50)])?
+        stmt.query(params![since, endpoint])?
     } else {
-        stmt.query(params![since, limit.clamp(1, 50)])?
+        stmt.query(params![since])?
     };
     let mut items = Vec::new();
     while let Some(row) = rows.next()? {
@@ -2563,6 +2803,192 @@ mod tests {
         .expect("filtered query");
         assert_eq!(recent.total, 1);
         assert_eq!(recent.items[0].session_id, "session-beta");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn query_sessions_applies_window_to_aggregates_and_scopes_by_key() {
+        let root = std::env::temp_dir().join(format!(
+            "cc-gw2-observability-sessions-scope-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let db_path = root.join("gateway.db");
+        initialize_database(&db_path).expect("init database");
+        let now = chrono::Utc::now().timestamp_millis();
+
+        let insert = |session: &str, key_id: i64, key_name: &str, timestamp: i64, input: i64| {
+            let id = insert_request_log(
+                &db_path,
+                &RequestLogInput {
+                    timestamp,
+                    session_id: Some(session.to_string()),
+                    source_ip: None,
+                    client_kind: Some("claude-code".to_string()),
+                    user_agent: None,
+                    endpoint: "anthropic".to_string(),
+                    provider: "mock".to_string(),
+                    model: "claude-sonnet-4-5".to_string(),
+                    client_model: None,
+                    stream: false,
+                    api_key_id: Some(key_id),
+                    api_key_name: Some(key_name.to_string()),
+                    api_key_value: None,
+                },
+            )
+            .expect("insert request log");
+            finalize_request_log(
+                &db_path,
+                id,
+                &RequestLogUpdate {
+                    status_code: Some(200),
+                    input_tokens: Some(input),
+                    output_tokens: Some(1),
+                    ..Default::default()
+                },
+            )
+            .expect("finalize row");
+        };
+
+        // Same client session id under two named keys: two conversations.
+        insert("shared-session", 1, "key-a", now - 500, 10);
+        insert("shared-session", 2, "key-b", now - 400, 20);
+        // A long conversation seen today, with an old turn outside the window.
+        insert("long-session", 1, "key-a", now - 10 * 24 * 60 * 60 * 1000, 1_000);
+        insert("long-session", 1, "key-a", now - 100, 5);
+
+        let all = query_sessions(
+            &db_path,
+            &SessionQuery {
+                limit: 20,
+                ..Default::default()
+            },
+            &test_pricing(),
+        )
+        .expect("query all sessions");
+        assert_eq!(all.total, 3, "same id under two keys counts twice");
+
+        let scoped = query_sessions(
+            &db_path,
+            &SessionQuery {
+                from: Some(now - 60_000),
+                limit: 20,
+                ..Default::default()
+            },
+            &test_pricing(),
+        )
+        .expect("query window");
+        assert_eq!(scoped.total, 3);
+        let shared: Vec<_> = scoped
+            .items
+            .iter()
+            .filter(|item| item.session_id == "shared-session")
+            .collect();
+        assert_eq!(shared.len(), 2);
+        assert_eq!(shared[0].api_key_id, Some(2));
+        assert_eq!(shared[0].api_key_name.as_deref(), Some("key-b"));
+        assert_eq!(shared[1].api_key_id, Some(1));
+        assert_eq!(shared[1].api_key_name.as_deref(), Some("key-a"));
+
+        let long = scoped
+            .items
+            .iter()
+            .find(|item| item.session_id == "long-session")
+            .expect("long session in window");
+        assert_eq!(long.requests, 1, "old turn must not leak into the window");
+        assert_eq!(
+            long.input_tokens,
+            Some(5),
+            "aggregation must reuse the window filter"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn model_usage_page_ranks_full_window_by_cost_before_truncating() {
+        let root = std::env::temp_dir().join(format!(
+            "cc-gw2-observability-usage-cost-rank-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let db_path = root.join("gateway.db");
+        initialize_database(&db_path).expect("init database");
+        let now = chrono::Utc::now().timestamp_millis();
+
+        let insert = |model: &str, input: i64| {
+            let id = insert_request_log(
+                &db_path,
+                &RequestLogInput {
+                    timestamp: now,
+                    session_id: None,
+                    source_ip: None,
+                    client_kind: None,
+                    user_agent: None,
+                    endpoint: "openai".to_string(),
+                    provider: "mock".to_string(),
+                    model: model.to_string(),
+                    client_model: None,
+                    stream: false,
+                    api_key_id: None,
+                    api_key_name: None,
+                    api_key_value: None,
+                },
+            )
+            .expect("insert request log");
+            finalize_request_log(
+                &db_path,
+                id,
+                &RequestLogUpdate {
+                    status_code: Some(200),
+                    input_tokens: Some(input),
+                    output_tokens: Some(1),
+                    ..Default::default()
+                },
+            )
+            .expect("finalize row");
+        };
+
+        // "cheap" wins on request count; "pricey" is rare but 1000x the cost.
+        for _ in 0..5 {
+            insert("cheap-model", 100);
+        }
+        insert("pricey-model", 100_000);
+
+        let mut billing = crate::config::BillingConfig::default();
+        for (model, input_price) in [("cheap-model", 1.0), ("pricey-model", 1_000.0)] {
+            billing.model_prices.insert(
+                model.to_string(),
+                crate::config::ModelPriceOverride {
+                    currency: "USD".to_string(),
+                    input: input_price,
+                    output: input_price,
+                    cache_read: 0.0,
+                    cache_creation: 0.0,
+                    ..Default::default()
+                },
+            );
+        }
+        let pricing = crate::billing::PricingEngine::from_config(&billing);
+
+        let page = get_model_usage_page(&db_path, 7, 1, None, &pricing, UsageSort::Cost)
+            .expect("query page");
+        assert_eq!(page.totals.total_group_count, 2);
+        assert_eq!(page.totals.total_requests, 6);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            page.items[0].model, "pricey-model",
+            "cost ranking must consider every model, not just the busiest 50"
+        );
+        assert!(
+            page.items[0].cost.unwrap_or_default() > 0.0,
+            "pricey model must be priced"
+        );
+
+        let by_requests = get_model_usage_metrics(&db_path, 7, 1, None, &pricing)
+            .expect("legacy request ranking");
+        assert_eq!(by_requests[0].model, "cheap-model");
 
         let _ = std::fs::remove_dir_all(&root);
     }

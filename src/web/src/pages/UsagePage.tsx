@@ -25,6 +25,7 @@ import { queryKeys } from '@/services/queryKeys'
 import {
   type DimensionUsageMetric,
   type UsageDimensionId,
+  type UsagePage,
   statsApi
 } from '@/services/stats'
 import { formatCost } from '@/utils/currency'
@@ -101,30 +102,29 @@ export default function UsagePage() {
     queryKeys.stats.daily(days),
     statsApi.dailyRequest({ days })
   )
-  const modelsQuery = useApiQuery<ModelUsageMetric[]>(
+  const modelsQuery = useApiQuery<UsagePage<ModelUsageMetric>>(
     queryKeys.stats.model(days, 50),
-    statsApi.modelRequest({ days, limit: 50 })
+    statsApi.modelRequest({ days, limit: 50, sort: 'cost', withTotals: true })
   )
-  const dimensionQuery = useApiQuery<DimensionUsageMetric[]>(
+  const dimensionQuery = useApiQuery<UsagePage<DimensionUsageMetric>>(
     queryKeys.stats.usageDimension(dimension, days, 50),
-    statsApi.dimensionRequest(dimension, days, 50)
+    statsApi.dimensionRequest(dimension, days, 50, undefined, {
+      sort: 'cost',
+      withTotals: true
+    })
   )
 
   const windowStats = overviewQuery.data?.window
   const currency = overviewQuery.data?.costCurrency
   const daily = useMemo(() => dailyQuery.data ?? [], [dailyQuery.data])
 
-  const models = useMemo(
-    () =>
-      [...(modelsQuery.data ?? [])].sort(
-        (a, b) => (b.cost ?? -1) - (a.cost ?? -1) || b.requests - a.requests
-      ),
-    [modelsQuery.data]
-  )
-  const totalModelRequests = useMemo(
-    () => models.reduce((sum, item) => sum + item.requests, 0),
-    [models]
-  )
+  // The server aggregates the whole window before Top-N truncation; keep its
+  // cost ordering (unpriced rows last) instead of re-sorting a truncated slice.
+  const models = useMemo(() => modelsQuery.data?.items ?? [], [modelsQuery.data])
+  const modelTotals = modelsQuery.data?.totals
+  const totalModelRequests = modelTotals?.totalRequests ?? 0
+  const totalModelGroups = modelTotals?.totalGroupCount ?? models.length
+  const modelCostDenominator = modelTotals?.totalCost ?? windowStats?.cost ?? null
 
   const trendOption = useMemo<EChartOption>(() => {
     const costLabel = t('usage.trend.seriesCost')
@@ -237,8 +237,10 @@ export default function UsagePage() {
   const failed = windowStats?.failedRequests ?? 0
   const rateLimited = windowStats?.rateLimitedRequests ?? 0
   const windowCost = windowStats?.cost ?? null
-  const dimensionRows = dimensionQuery.data ?? []
-  const dimensionTotalRequests = dimensionRows.reduce((sum, row) => sum + row.requests, 0)
+  const dimensionRows = dimensionQuery.data?.items ?? []
+  const dimensionTotals = dimensionQuery.data?.totals
+  const dimensionTotalRequests = dimensionTotals?.totalRequests ?? 0
+  const dimensionTotalGroups = dimensionTotals?.totalGroupCount ?? dimensionRows.length
 
   return (
     <div className="flex flex-col gap-4">
@@ -375,12 +377,27 @@ export default function UsagePage() {
                   </p>
                 </div>
                 <span className="text-[11px] text-muted-foreground">
-                  {t('usage.models.total', { count: models.length })}
+                  {t('usage.models.total', {
+                    shown: models.length,
+                    total: totalModelGroups
+                  })}
                 </span>
               </div>
 
               {modelsQuery.isPending ? (
                 <PageLoadingState compact label={t('common.loadingShort')} />
+              ) : modelsQuery.isError ? (
+                <PageState
+                  inline
+                  icon={<RefreshCw className="h-4 w-4" />}
+                  title={t('usage.models.error')}
+                  description={modelsQuery.error?.message}
+                  action={
+                    <Button variant="outline" size="sm" onClick={() => void modelsQuery.refetch()}>
+                      {t('common.actions.retry')}
+                    </Button>
+                  }
+                />
               ) : models.length === 0 ? (
                 <PageState inline title={t('usage.models.empty')} />
               ) : (
@@ -409,8 +426,10 @@ export default function UsagePage() {
                           const requestShare =
                             totalModelRequests > 0 ? item.requests / totalModelRequests : null
                           const costShare =
-                            item.cost != null && windowCost != null && windowCost > 0
-                              ? item.cost / windowCost
+                            item.cost != null &&
+                            modelCostDenominator != null &&
+                            modelCostDenominator > 0
+                              ? item.cost / modelCostDenominator
                               : null
                           return (
                             <TableRow key={`${item.provider}/${item.model}`}>
@@ -508,20 +527,44 @@ export default function UsagePage() {
                     {t('usage.dimensions.description')}
                   </p>
                 </div>
-                <SegmentedControl<UsageDimensionId>
-                  value={dimension}
-                  onChange={setDimension}
-                  aria-label={t('usage.dimensions.label')}
-                  options={[
-                    { value: 'providers', label: t('usage.dimensions.providers') },
-                    { value: 'clients', label: t('usage.dimensions.clients') },
-                    { value: 'endpoints', label: t('usage.dimensions.endpoints') }
-                  ]}
-                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] text-muted-foreground">
+                    {t('usage.dimensions.total', {
+                      shown: dimensionRows.length,
+                      total: dimensionTotalGroups
+                    })}
+                  </span>
+                  <SegmentedControl<UsageDimensionId>
+                    value={dimension}
+                    onChange={setDimension}
+                    aria-label={t('usage.dimensions.label')}
+                    options={[
+                      { value: 'providers', label: t('usage.dimensions.providers') },
+                      { value: 'clients', label: t('usage.dimensions.clients') },
+                      { value: 'endpoints', label: t('usage.dimensions.endpoints') }
+                    ]}
+                  />
+                </div>
               </div>
 
               {dimensionQuery.isPending ? (
                 <PageLoadingState compact label={t('common.loadingShort')} />
+              ) : dimensionQuery.isError ? (
+                <PageState
+                  inline
+                  icon={<RefreshCw className="h-4 w-4" />}
+                  title={t('usage.dimensions.error')}
+                  description={dimensionQuery.error?.message}
+                  action={
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void dimensionQuery.refetch()}
+                    >
+                      {t('common.actions.retry')}
+                    </Button>
+                  }
+                />
               ) : dimensionRows.length === 0 ? (
                 <PageState inline title={t('usage.dimensions.empty')} />
               ) : (

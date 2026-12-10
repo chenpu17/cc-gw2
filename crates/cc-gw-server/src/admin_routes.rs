@@ -3099,11 +3099,33 @@ pub(super) async fn api_stats_model(
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(10)
         .clamp(1, 50);
+    let sort = UsageSort::parse(query.get("sort").map(String::as_str));
+    let with_totals = query
+        .get("withTotals")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let endpoint = endpoint.map(ToString::to_string);
     let db_path = state.paths.db_path.clone();
     let pricing = pricing_engine(&state);
     stats_response(&state, "api_stats_model", move || {
-        get_model_usage_metrics(&db_path, days, limit, endpoint.as_deref(), &pricing)
+        if with_totals {
+            Ok(serde_json::to_value(get_model_usage_page(
+                &db_path,
+                days,
+                limit,
+                endpoint.as_deref(),
+                &pricing,
+                sort,
+            )?)?)
+        } else {
+            Ok(serde_json::to_value(get_model_usage_metrics(
+                &db_path,
+                days,
+                limit,
+                endpoint.as_deref(),
+                &pricing,
+            )?)?)
+        }
     })
     .await
 }
@@ -3130,22 +3152,38 @@ fn dimension_stats_params(query: &HashMap<String, String>) -> (i64, i64, Option<
 async fn dimension_stats_response(
     state: &AppState,
     dimension: UsageDimension,
-    days: i64,
-    limit: i64,
-    endpoint: Option<&str>,
+    query: &HashMap<String, String>,
 ) -> Response {
+    let (days, limit, endpoint) = dimension_stats_params(query);
+    let sort = UsageSort::parse(query.get("sort").map(String::as_str));
+    let with_totals = query
+        .get("withTotals")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let pricing = pricing_engine(state);
     let db_path = state.paths.db_path.clone();
     let endpoint = endpoint.map(ToString::to_string);
     stats_response(state, "api_stats_dimension", move || {
-        get_dimension_usage_metrics(
-            &db_path,
-            dimension,
-            days,
-            limit,
-            endpoint.as_deref(),
-            &pricing,
-        )
+        if with_totals {
+            Ok(serde_json::to_value(get_dimension_usage_page(
+                &db_path,
+                dimension,
+                days,
+                limit,
+                endpoint.as_deref(),
+                &pricing,
+                sort,
+            )?)?)
+        } else {
+            Ok(serde_json::to_value(get_dimension_usage_metrics(
+                &db_path,
+                dimension,
+                days,
+                limit,
+                endpoint.as_deref(),
+                &pricing,
+            )?)?)
+        }
     })
     .await
 }
@@ -3154,24 +3192,21 @@ pub(super) async fn api_stats_providers(
     State(state): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let (days, limit, endpoint) = dimension_stats_params(&query);
-    dimension_stats_response(&state, UsageDimension::Provider, days, limit, endpoint).await
+    dimension_stats_response(&state, UsageDimension::Provider, &query).await
 }
 
 pub(super) async fn api_stats_endpoints(
     State(state): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let (days, limit, endpoint) = dimension_stats_params(&query);
-    dimension_stats_response(&state, UsageDimension::Endpoint, days, limit, endpoint).await
+    dimension_stats_response(&state, UsageDimension::Endpoint, &query).await
 }
 
 pub(super) async fn api_stats_clients(
     State(state): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let (days, limit, endpoint) = dimension_stats_params(&query);
-    dimension_stats_response(&state, UsageDimension::ClientKind, days, limit, endpoint).await
+    dimension_stats_response(&state, UsageDimension::ClientKind, &query).await
 }
 
 /// `GET /api/billing/prices` — 内置价格表 + 用户覆盖的合并只读视图，

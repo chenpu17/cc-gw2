@@ -35,6 +35,20 @@ const RANGE_MS: Record<RangeKey, number> = {
 
 const PAGE_SIZE_OPTIONS = [20, 50] as const
 
+function sessionRowKey(session: SessionSummary): string {
+  return `${session.apiKeyId ?? 0}:${session.sessionId}`
+}
+
+/** Drill-down carries the owning key too: the same client session id can
+ * exist under two named keys, and the log filter must not merge them. */
+function sessionHref(session: SessionSummary): string {
+  const params = new URLSearchParams({ session: session.sessionId })
+  if (session.apiKeyId != null) {
+    params.set('apiKeys', String(session.apiKeyId))
+  }
+  return `/logs?${params.toString()}`
+}
+
 function SessionBadges({ clients }: { clients: string[] }) {
   if (clients.length === 0) {
     return <span className="text-muted-foreground">—</span>
@@ -254,21 +268,24 @@ export function SessionsPanel() {
                 </thead>
                 <tbody>
                   {items.map((session) => {
-                    const tone = getSessionRowTone(session.sessionId)
+                    const tone = getSessionRowTone(sessionRowKey(session))
                     return (
                       <tr
-                        key={session.sessionId}
-                        data-session-row={session.sessionId}
+                        key={sessionRowKey(session)}
+                        data-session-row={sessionRowKey(session)}
                         className="border-t border-border/50 transition-colors hover:bg-muted/40"
                       >
                         <td className="max-w-[220px] px-4 py-2.5" style={tone?.accentStyle}>
                           <Link
-                            to={`/logs?session=${encodeURIComponent(session.sessionId)}`}
+                            to={sessionHref(session)}
                             className="block truncate font-mono text-[11.5px] text-foreground underline-offset-4 hover:underline"
                             title={session.sessionId}
                           >
                             {session.sessionId}
                           </Link>
+                          <span className="block truncate text-[10.5px] text-muted-foreground">
+                            {session.apiKeyName ?? t('apiKeys.wildcard')}
+                          </span>
                         </td>
                         <td className="whitespace-nowrap px-4 py-2.5 text-xs text-muted-foreground">
                           {/* Fixed width: the masked relative timestamp changes
@@ -309,7 +326,7 @@ export function SessionsPanel() {
                         </td>
                         <td className="px-3 py-2.5 text-right">
                           <Link
-                            to={`/logs?session=${encodeURIComponent(session.sessionId)}`}
+                            to={sessionHref(session)}
                             className="inline-flex items-center gap-1 whitespace-nowrap text-[11px] text-muted-foreground hover:text-foreground"
                           >
                             {t('logs.sessions.table.viewRequests')}
@@ -325,18 +342,26 @@ export function SessionsPanel() {
 
             <div className="divide-y divide-border/50 md:hidden">
               {items.map((session) => {
-                const tone = getSessionRowTone(session.sessionId)
+                const tone = getSessionRowTone(sessionRowKey(session))
                 return (
                   <Link
-                    key={session.sessionId}
-                    to={`/logs?session=${encodeURIComponent(session.sessionId)}`}
-                    data-session-row={session.sessionId}
+                    key={sessionRowKey(session)}
+                    to={sessionHref(session)}
+                    data-session-row={sessionRowKey(session)}
                     className="block space-y-2 px-4 py-3 transition-colors hover:bg-muted/40"
                     style={tone?.accentStyle}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate font-mono text-[11.5px]" title={session.sessionId}>
-                        {session.sessionId}
+                      <span className="min-w-0">
+                        <span
+                          className="block truncate font-mono text-[11.5px]"
+                          title={session.sessionId}
+                        >
+                          {session.sessionId}
+                        </span>
+                        <span className="block truncate text-[10.5px] text-muted-foreground">
+                          {session.apiKeyName ?? t('apiKeys.wildcard')}
+                        </span>
                       </span>
                       <Badge variant="secondary" className="shrink-0 text-[10.5px]">
                         <span data-visual-volatile="true">

@@ -75,6 +75,32 @@ test('stats overview exposes a rolling window without double-counting cache', as
   expect(body.totals.requests).toBe(4)
 })
 
+test('usage page ranks over the full window and shows totals', async ({ page, request }) => {
+  // withTotals asks the server for full-window denominators, so a Top-N page
+  // never reports shares against the truncated sum.
+  const models = await (
+    await request.get(
+      `${harness.baseUrl()}/api/stats/model?days=7&limit=1&sort=cost&withTotals=1`
+    )
+  ).json()
+  expect(models.totals).toMatchObject({
+    totalGroupCount: 1,
+    totalRequests: 4,
+    totalCost: null,
+    unpricedRequests: 4
+  })
+  expect(models.items).toHaveLength(1)
+
+  const providers = await (
+    await request.get(`${harness.baseUrl()}/api/stats/providers?days=7&limit=1&withTotals=1`)
+  ).json()
+  expect(providers.totals.totalRequests).toBe(4)
+
+  await page.goto(`${harness.baseUrl()}/ui/usage`)
+  await expect(page.getByText('显示 1 / 1 个模型')).toBeVisible()
+  await expect(page.getByText('显示 1 / 1 项')).toBeVisible()
+})
+
 test('usage workspace renders the window KPIs and model split', async ({ page }) => {
   await page.goto(`${harness.baseUrl()}/ui/usage`)
   await expect(page.getByRole('heading', { name: '用量', level: 1 })).toBeVisible()

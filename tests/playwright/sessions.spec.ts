@@ -93,7 +93,7 @@ test('sessions view lists conversations and links back to filtered requests', as
   await expect(page.getByRole('heading', { name: '会话', level: 1 })).toBeVisible()
   await expect(page.getByTestId('sessions-summary')).toContainText('会话数')
 
-  const alphaRow = page.locator(`[data-session-row="${ALPHA}"]`).first()
+  const alphaRow = page.locator(`[data-session-row$=":${ALPHA}"]`).first()
   await expect(alphaRow).toBeVisible()
   await expect(alphaRow).toContainText(ALPHA)
   await expect(alphaRow).toContainText('claude-code')
@@ -125,4 +125,69 @@ test('sessions API filters by time window', async ({ request }) => {
   const body = await response.json()
   expect(body.total).toBe(0)
   expect(body.items).toEqual([])
+})
+
+test('same session id under two keys stays scoped and deep-links one conversation', async ({
+  request,
+  page
+}) => {
+  const baseUrl = harness.baseUrl()
+  const sharedSession = 'e2e-shared-session'
+
+  const keyA = await createKey('Session Key A')
+  const keyB = await createKey('Session Key B')
+  await sendWithKey('共享会话 A', sharedSession, keyA.key)
+  await sendWithKey('共享会话 B', sharedSession, keyB.key)
+
+  const body = await pollShared(request, sharedSession)
+  expect(body.total).toBe(2)
+  const a = body.items.find((item: { apiKeyId: number }) => item.apiKeyId === keyA.id)
+  const b = body.items.find((item: { apiKeyId: number }) => item.apiKeyId === keyB.id)
+  expect(a.sessionId).toBe(sharedSession)
+  expect(a.apiKeyName).toBe('Session Key A')
+  expect(b.apiKeyName).toBe('Session Key B')
+
+  await page.goto(`${baseUrl}/ui/logs?view=sessions`)
+  const rowA = page.locator(`[data-session-row="${keyA.id}:${sharedSession}"]`).first()
+  const rowB = page.locator(`[data-session-row="${keyB.id}:${sharedSession}"]`).first()
+  await expect(rowA).toContainText('Session Key A')
+  await expect(rowB).toContainText('Session Key B')
+
+  // The drill-down carries the key scope, so each conversation opens only its
+  // own request instead of both keys' traffic.
+  await rowA.getByRole('link', { name: '查看请求' }).click()
+  await expect(page).toHaveURL(/\/ui\/logs$/)
+  await expect(page.locator('tbody tr[data-log-id]')).toHaveCount(1)
+
+  async function createKey(name: string) {
+    const response = await request.post(`${baseUrl}/api/keys`, { data: { name } })
+    expect(response.status()).toBe(200)
+    return (await response.json()) as { id: number; key: string }
+  }
+
+  async function sendWithKey(text: string, session: string, key: string) {
+    const response = await request.post(`${baseUrl}/v1/chat/completions`, {
+      data: payload(text, session),
+      headers: { 'content-type': 'application/json', 'x-api-key': key }
+    })
+    expect(response.status()).toBe(200)
+  }
+
+  async function pollShared(
+    api: import('@playwright/test').APIRequestContext,
+    session: string
+  ) {
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const response = await api.get(
+        `${baseUrl}/api/sessions?limit=10&q=${encodeURIComponent(session)}`
+      )
+      expect(response.status()).toBe(200)
+      const body = await response.json()
+      if ((body.total ?? 0) >= 2) {
+        return body
+      }
+      await delay(250)
+    }
+    throw new Error('key-scoped session rollup did not settle in time')
+  }
 })

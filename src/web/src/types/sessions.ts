@@ -1,6 +1,9 @@
 /** Aggregate contract for `GET /api/sessions` (camelCase serde). */
 export interface SessionSummary {
   sessionId: string
+  /** Downstream key that owns the session; null = legacy row / wildcard. */
+  apiKeyId: number | null
+  apiKeyName: string | null
   requests: number
   failures: number
   inputTokens: number | null

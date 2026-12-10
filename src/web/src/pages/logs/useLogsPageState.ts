@@ -154,7 +154,7 @@ export function useLogsPageState() {
   const urlFiltersAppliedRef = useRef(false)
   useEffect(() => {
     if (urlFiltersAppliedRef.current) return
-    const keys = ['status', 'endpoint', 'provider', 'model', 'clientKind', 'session', 'from', 'to', 'q'] as const
+    const keys = ['status', 'endpoint', 'provider', 'model', 'clientKind', 'session', 'apiKeys', 'from', 'to', 'q'] as const
     if (!keys.some((key) => searchParams.has(key))) return
     urlFiltersAppliedRef.current = true
 
@@ -186,6 +186,14 @@ export function useLogsPageState() {
     if (clientKind) setClientKindFilter(clientKind)
     const session = searchParams.get('session')
     if (session) setSessionFilter(session)
+    const apiKeys = searchParams.get('apiKeys')
+    if (apiKeys) {
+      const ids = apiKeys
+        .split(',')
+        .map((value) => Number(value))
+        .filter((value) => Number.isInteger(value) && value > 0)
+      if (ids.length > 0) setSelectedApiKeys(ids)
+    }
     const from = searchParams.get('from')
     if (from) setFromDate(from)
     const to = searchParams.get('to')

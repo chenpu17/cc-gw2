@@ -42,9 +42,10 @@ export default {
   },
   models: {
     title: '按模型',
-    description: '按费用降序；百分比为窗口内请求与费用占比。',
-    total: '共 {{count}} 个模型',
+    description: '按费用降序；百分比为完整窗口内请求与费用占比，先全量聚合再取前 50。',
+    total: '显示 {{shown}} / {{total}} 个模型',
     empty: '所选窗口内还没有模型用量',
+    error: '模型用量加载失败',
     unpriced: '{{count}} 条请求未计价',
     columns: {
       model: '模型',
@@ -64,7 +65,9 @@ export default {
     provider: '提供商',
     client: '客户端',
     endpoint: '端点',
+    total: '显示 {{shown}} / {{total}} 项',
     empty: '所选窗口内还没有数据',
+    error: '维度用量加载失败',
     columns: {
       requests: '请求',
       tokens: '输入 / 输出',
