@@ -1,8 +1,76 @@
-import { test as base, expect, type Locator, type Page, type TestInfo } from '@playwright/test'
+import { test as base, expect, type Locator, type Page, type Route, type TestInfo } from '@playwright/test'
 
 export { expect }
 
 export type VisualLocale = 'zh' | 'en'
+
+/**
+ * Anchor for normalized stats dates (see `pinStatsCalendar`).
+ *
+ * The daily-trend charts label their x axis with the server's local dates
+ * (`MM-DD`), and the fixture seeds history relative to *today*. A baseline
+ * captured on the 10th therefore disagrees with a run on the 11th: every label
+ * shifts by a day and the gate fails until someone regenerates it. Rewriting
+ * the stats payloads to a fixed calendar keeps the relative shape (gaps, day
+ * count, in-window totals) while making the rendered labels stable forever.
+ * The anchor is deliberately a date in the past so a stale baseline is
+ * recognizable as fixture data, not mistaken for real traffic.
+ */
+const FIXED_STATS_TODAY = '2026-06-15'
+
+function localToday(): string {
+  const now = new Date()
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
+    now.getDate()
+  ).padStart(2, '0')}`
+}
+
+/** Shift one `YYYY-MM-DD` value by the same number of days the run's date
+ *  differs from the fixed anchor, so every response lands on one calendar. */
+function shiftStatsDate(value: string, today: string): string {
+  const [year, month, day] = value.split('-').map(Number)
+  const [refYear, refMonth, refDay] = today.split('-').map(Number)
+  const [anchorYear, anchorMonth, anchorDay] = FIXED_STATS_TODAY.split('-').map(Number)
+  const offset = Date.UTC(year, month - 1, day) - Date.UTC(refYear, refMonth - 1, refDay)
+  const shifted = new Date(Date.UTC(anchorYear, anchorMonth - 1, anchorDay) + offset)
+  return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, '0')}-${String(
+    shifted.getUTCDate()
+  ).padStart(2, '0')}`
+}
+
+function shiftStatsDates(node: unknown, today: string): void {
+  if (Array.isArray(node)) {
+    for (const item of node) shiftStatsDates(item, today)
+    return
+  }
+  if (!node || typeof node !== 'object') return
+  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+    if (key === 'date' && typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
+      ;(node as Record<string, unknown>)[key] = shiftStatsDate(value, today)
+    } else {
+      shiftStatsDates(value, today)
+    }
+  }
+}
+
+/** Rewrite the `date` fields of a stats response onto `FIXED_STATS_TODAY`. */
+async function pinStatsCalendar(route: Route): Promise<void> {
+  const response = await route.fetch()
+  if (!response.ok()) {
+    await route.fulfill({ response })
+    return
+  }
+  const today = localToday()
+  let json: unknown
+  try {
+    json = await response.json()
+  } catch {
+    await route.fulfill({ response })
+    return
+  }
+  shiftStatsDates(json, today)
+  await route.fulfill({ response, json })
+}
 
 /**
  * Visual-regression `test` controller.
@@ -29,10 +97,18 @@ export type VisualLocale = 'zh' | 'en'
  * load re-inits the app against the pinned values — deterministic. (zh +
  * light + minimal are also the app defaults, so for them the reload merely
  * re-renders the same thing; the pin is insurance, not a behavior change.)
+ *
+ * The same fixture also pins the stats calendar (`pinStatsCalendar`), so the
+ * daily-trend axis cannot shift when the suite runs on a different day than
+ * the baselines were captured.
  */
 export const visualTest = base.extend<{ page: Page }>({
   page: async ({ page }, use, testInfo) => {
     const locale = currentLocale(testInfo)
+    // The two endpoints that surface server-computed dates in the UI: the
+    // dashboard summary (14-day trend + busiest day) and the usage trend.
+    await page.route('**/api/dashboard/summary**', pinStatsCalendar)
+    await page.route('**/api/stats/daily**', pinStatsCalendar)
     const realGoto = page.goto.bind(page) as Page['goto']
     const pinnedGoto: Page['goto'] = async (url, options) => {
       const response = await realGoto(url, options)
@@ -168,16 +244,24 @@ export async function expectPageSnapshot(page: Page, name: string, options: Snap
 /**
  * Mask elements flagged `data-visual-volatile` (timestamps, ids, ports…).
  *
- * `"true"` hides the element outright — right for a text node, which has no box
- * styling of its own to lose. `"text"` only makes the glyphs transparent and
- * keeps the element's border/fill in frame: use it for `<input>` values, where
- * hiding the element would punch a hole in the card *and* drop the input's own
- * rendering out of the regression net.
+ * `"true"` hides the element outright and removes its text from layout — right
+ * for a text node, which has no box styling of its own to lose. `"text"` only
+ * makes the glyphs transparent and keeps the element's border/fill in frame:
+ * use it for `<input>` values, where hiding the element would punch a hole in
+ * the card *and* drop the input's own rendering out of the regression net.
+ *
+ * `font-size: 0` matters as much as `visibility`: hidden text still occupies
+ * glyph widths, and volatile values differ in length between runs. An English
+ * `toLocaleString()` timestamp is `12/10/2026, 9:29:15 PM` at one hour and
+ * `12/10/2026, 11:22:10 PM` at another; the wider one tipped a `flex-wrap` row
+ * on the dashboard into an extra line and shifted everything below it. Zeroing
+ * the font (and line box) keeps the masked value from influencing wrapping,
+ * column widths or line counts, which is the whole point of masking it.
  */
 export async function hideVolatileVisualValues(page: Page): Promise<void> {
   await page.addStyleTag({
     content: [
-      '[data-visual-volatile="true"] { visibility: hidden !important; }',
+      '[data-visual-volatile="true"] { visibility: hidden !important; font-size: 0 !important; line-height: 0 !important; }',
       '[data-visual-volatile="text"] { color: transparent !important; }',
     ].join('\n'),
   })
