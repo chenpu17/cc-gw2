@@ -16,7 +16,7 @@
  */
 import type { Page } from '@playwright/test'
 import { createGatewayHarness } from './harness'
-import { seedCockpitConfig, seedCockpitTraffic } from './data-fixtures'
+import { seedCockpitConfig, seedCockpitTraffic, seedHistoricalTraffic } from './data-fixtures'
 import {
   expect,
   visualTest as test,
@@ -31,6 +31,7 @@ test.beforeAll(async ({ request }) => {
   await harness.start()
   await seedCockpitConfig(request, harness)
   await seedCockpitTraffic(request, harness)
+  await seedHistoricalTraffic(harness)
 })
 
 test.afterAll(async () => {
@@ -122,6 +123,14 @@ test('@data dashboard at 1280x800 desktop first screen', async ({ page }, testIn
   await expectPageSnapshot(page, 'data-dashboard-1280.png')
 })
 
+test('@data dashboard at 1440x900 desktop first screen', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name.startsWith('narrow'), 'desktop first-screen capture')
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await openDashboard(page)
+  await hideVolatileVisualValues(page)
+  await expectPageSnapshot(page, 'data-dashboard-1440.png')
+})
+
 test('@data models with populated traffic', async ({ page }) => {
   await openModels(page)
   await hideVolatileVisualValues(page)
@@ -155,6 +164,33 @@ test('@data sessions with seeded conversations', async ({ page }) => {
   await expectPageSnapshot(page, 'data-sessions.png', { fullPage: true })
 })
 
+test('@data usage history spans local days with gaps', async ({ request }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop-zh', 'one API assertion per matrix is enough')
+
+  const daily = await (
+    await request.get(`${harness.baseUrl()}/api/stats/daily?days=7`)
+  ).json()
+  const dates = new Set(daily.map((entry: { date: string }) => entry.date))
+  const localDate = (daysAgo: number) => {
+    const date = new Date()
+    date.setDate(date.getDate() - daysAgo)
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(
+      date.getDate()
+    ).padStart(2, '0')}`
+  }
+
+  expect(dates.has(localDate(1))).toBe(true)
+  expect(dates.has(localDate(3))).toBe(true)
+  expect(dates.has(localDate(5))).toBe(true)
+  // Deliberate gaps keep the trend chart honest about empty days.
+  expect(dates.has(localDate(2))).toBe(false)
+  expect(dates.has(localDate(4))).toBe(false)
+
+  // The backdated legacy model never prices, so its day still reports —.
+  const legacyDay = daily.find((entry: { date: string }) => entry.date === localDate(3))
+  expect(legacyDay?.unpricedRequests).toBeGreaterThan(0)
+})
+
 test('@data usage with populated traffic', async ({ page }) => {
   const settled = page
     .waitForResponse((response) => new URL(response.url()).pathname === '/api/stats/overview', {
@@ -163,7 +199,8 @@ test('@data usage with populated traffic', async ({ page }) => {
     .catch(() => null)
   await gotoPage(page, '/ui/usage')
   await settled
-  await expect(page.getByTestId('usage-kpis')).toContainText('19')
+  // 19 live requests + 6 backdated rows seeded by `seedHistoricalTraffic`.
+  await expect(page.getByTestId('usage-kpis')).toContainText('25')
   await expect(page.getByTestId('usage-model-table')).toContainText('gpt-6.2-astra')
   // The cost chart animates its bars in; wait past the default animation so
   // the baseline captures the resting frame.

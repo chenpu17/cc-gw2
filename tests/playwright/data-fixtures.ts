@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process'
+import path from 'node:path'
 import { expect, type APIRequestContext } from '@playwright/test'
 import type { GatewayHarness } from './harness'
 
@@ -47,6 +49,56 @@ function lab(
 interface CockpitTrafficOptions {
   /** Prefix for the prompt marker that selects the upstream usage fixture. */
   marker?: string
+}
+
+/**
+ * Backdates a deterministic slice of traffic so daily trends cover several
+ * local days plus deliberate gaps (`-2` and `-4` have no rows). The gateway
+ * timestamps live traffic at `now`, and the stats API aggregates `request_logs`
+ * per local day, so the rows go straight into the isolated fixture DB — no API
+ * can create history, and no real upstream is touched.
+ */
+export async function seedHistoricalTraffic(harness: GatewayHarness): Promise<void> {
+  const dbPath = path.join(harness.tempHome, '.cc-gw', 'data', 'gateway.db')
+  const daysAgo = (days: number, hour = 12) => {
+    const date = new Date()
+    date.setDate(date.getDate() - days)
+    date.setHours(hour, 0, 0, 0)
+    return date.getTime()
+  }
+  const row = (
+    days: number,
+    hour: number,
+    provider: string,
+    model: string,
+    input: number,
+    output: number,
+    cacheRead: number,
+    cacheWrite: number,
+    status = 200
+  ) =>
+    `(${daysAgo(days, hour)},'openai','${provider}','${model}',${status},${input},${output},${cacheRead},${cacheWrite},'codex-cli/1.2',0,140)`
+
+  const rows = [
+    // Yesterday: priced flagship + cache split.
+    row(1, 9, 'openai-lab', 'gpt-6.2-astra', 4_000, 640, 1_200, 256),
+    row(1, 15, 'anthropic-lab', 'claude-sonnet-4-5', 2_400, 320, 600, 128),
+    // Three days ago: an unpriced legacy model keeps its cost unknown (—).
+    row(3, 11, 'legacy-lab', 'internal-legacy-lora-v3-2024-12-01', 1_800, 200, 0, 0),
+    row(3, 18, 'openai-lab', 'gpt-5.1', 900, 120, 0, 0),
+    // Five days ago: a failure row so the day is not all green.
+    row(5, 10, 'anthropic-lab', 'claude-opus-4-5', 3_200, 480, 800, 96),
+    row(5, 16, 'openai-lab', 'gpt-6.2-sol', 1_100, 180, 0, 0, 500)
+  ]
+
+  execFileSync('sqlite3', [
+    dbPath,
+    `PRAGMA busy_timeout=5000;
+     INSERT INTO request_logs
+       (timestamp, endpoint, provider, model, status_code, input_tokens, output_tokens,
+        cache_read_tokens, cache_creation_tokens, client_kind, stream, latency_ms)
+     VALUES ${rows.join(',\n')};`
+  ])
 }
 
 /**

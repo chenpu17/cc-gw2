@@ -48,6 +48,8 @@
     "test:e2e:web:visual": "pnpm build && playwright test tests/playwright/visual.spec.ts tests/playwright/visual.overlays.spec.ts tests/playwright/visual.data.spec.ts --reporter=line",
     "test:e2e:web:hardening": "pnpm build && playwright test tests/playwright/hardening.spec.ts --reporter=line",
     "test:e2e:web:update-snapshots": "pnpm build && playwright test tests/playwright/visual.spec.ts tests/playwright/visual.overlays.spec.ts tests/playwright/visual.data.spec.ts --update-snapshots=all --reporter=line",
+    "test:visual:linux": "scripts/visual-linux.sh",
+    "test:visual:linux:update": "scripts/visual-linux.sh --update-snapshots=all",
     "typecheck": "pnpm --filter @cc-gw/cli exec tsc --noEmit && pnpm --filter @cc-gw/web exec tsc --noEmit",
     "prepack": "pnpm run build:package"
   },

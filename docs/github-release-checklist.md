@@ -40,11 +40,12 @@ pnpm docs:readme-screenshots
 - 根包 tarball 大小：`466900 bytes`
 - 已确认根包包含 `src/cli/dist`、`src/web/dist`、`README.md`、`LICENSE`
 
-如本轮修改涉及页面结构、主题或信息层级，再额外执行：
+如本轮修改涉及页面结构、主题或信息层级，再额外执行（基线按平台分离，CI 的 `visual` job 使用 Linux 基线）：
 
 ```bash
-pnpm test:e2e:web:update-snapshots
-git diff -- tests/playwright/visual.spec.ts-snapshots
+pnpm test:e2e:web:update-snapshots   # darwin 基线
+pnpm test:visual:linux:update        # linux 基线（固定 Playwright 容器）
+git diff -- tests/playwright
 ```
 
 如果本轮修改涉及 landing 官网、分享图或产品定位，再额外执行：

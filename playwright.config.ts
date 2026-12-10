@@ -17,9 +17,11 @@ const NARROW_VIEWPORT = { width: 390, height: 844 }
  * shell-only matrix to bound runtime, and the dark `@data` captures skip
  * themselves outside the canonical project.
  *
- * `snapshotPathTemplate` drops the platform suffix (visual baselines are
- * darwin-only local artifacts — CI never runs them) and encodes the project
- * name instead, e.g. `dashboard-page-desktop-zh.png`.
+ * `snapshotPathTemplate` encodes both the default platform and the project
+ * name, e.g. `dashboard-page-darwin-desktop-zh.png`. Baselines are captured
+ * inside one pinned Playwright container for Linux CI and regenerated on
+ * developers' machines for the local platform, so font/render differences
+ * never get hidden behind a loose diff tolerance.
  */
 export default defineConfig({
   testDir: './tests/playwright',
@@ -29,7 +31,8 @@ export default defineConfig({
   },
   fullyParallel: false,
   workers: 1,
-  snapshotPathTemplate: '{snapshotDir}/{testFileDir}/{testFileName}-snapshots/{arg}-{projectName}.png',
+  snapshotPathTemplate:
+    '{snapshotDir}/{testFileDir}/{testFileName}-snapshots/{arg}-{platform}-{projectName}.png',
   use: {
     headless: true,
     trace: 'retain-on-failure',

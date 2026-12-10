@@ -29,9 +29,11 @@ Web has **no unit test runner** — all frontend coverage is Playwright E2E.
 ```bash
 pnpm test:e2e:web:core                             # behavior suites (needs pnpm build first; scripts do it)
 pnpm test:e2e:web:hardening                        # low-frequency/dangerous-path suite
-pnpm test:e2e:web:visual                           # visual regression (darwin-local baselines)
+pnpm test:e2e:web:visual                           # visual regression (local platform baselines)
 pnpm exec playwright test tests/playwright/dashboard.spec.ts    # one spec file
-pnpm test:e2e:web:update-snapshots                 # refresh visual baselines (only for intentional UI changes)
+pnpm test:e2e:web:update-snapshots                 # refresh darwin baselines (intentional UI changes)
+pnpm test:visual:linux                             # verify linux baselines in the pinned CI container
+pnpm test:visual:linux:update                      # refresh linux baselines in the pinned CI container
 pnpm smoke:cli                                     # packaged CLI smoke flow
 pnpm pack:dry-run                                  # verify npm packaging
 ```
@@ -77,8 +79,8 @@ First E2E run needs `pnpm exec playwright install --with-deps chromium`.
 ### E2E Test Architecture
 
 - `tests/playwright/harness.ts` spawns the **built Rust binary** (`target/release` → `target/debug`) with an isolated temp `CC_GW_HOME`, a free port, and a built-in stub upstream provider — tests never touch the developer's real `~/.cc-gw`.
-- Playwright projects: `desktop-zh` is canonical and runs every spec; `desktop-en`/`narrow-zh`/`narrow-en` only match `visual*.spec.ts`. Tags `@overlay-only` and `@data` run exclusively under `desktop-zh`.
-- Visual baselines are darwin-local artifacts (CI never compares them); snapshot filenames encode the project name. Every visual `goto` pins `cc-gw-theme: light` + `cc-gw-skin: minimal` (plus locale) via the `visual-helpers.ts` fixture — baselines always render the default family regardless of storage pollution.
+- Playwright projects: `desktop-zh` is canonical and runs every spec; `desktop-en`/`narrow-zh`/`narrow-en` only match `visual*.spec.ts`. `@overlay-only` runs exclusively under `desktop-zh`; `@data` runs under `desktop-zh`, `desktop-en` and `narrow-zh` (`narrow-en` stays shell-only).
+- Visual baselines are platform-specific: `*-darwin-*` for local macOS runs, `*-linux-*` for the `visual` CI job, which runs in the pinned `mcr.microsoft.com/playwright:v1.58.2-noble` container (fonts/rendering fixed by the image, 0.2% per-pixel tolerance). Snapshot filenames encode platform + project. Refresh each set separately (`pnpm test:e2e:web:update-snapshots` / `pnpm test:visual:linux:update`) and never widen tolerance to absorb cross-platform drift. Every visual `goto` pins `cc-gw-theme: light` + `cc-gw-skin: minimal` (plus locale) via the `visual-helpers.ts` fixture — baselines always render the default family regardless of storage pollution.
 
 ### Database Tables (core)
 

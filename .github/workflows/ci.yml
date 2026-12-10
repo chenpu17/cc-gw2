@@ -74,6 +74,54 @@ jobs:
       - name: Verify npm pack contents
         run: pnpm pack:dry-run
 
+  # Visual regression runs in the exact Playwright container whose Linux
+  # baselines are committed (`*-linux-*.png`). Fonts/rendering are pinned by
+  # the image, so the 0.2% per-pixel tolerance is never widened to absorb
+  # environment drift. Local macOS runs use their own `*-darwin-*.png` set.
+  visual:
+    name: Visual regression (pinned Playwright container)
+    runs-on: ubuntu-24.04
+    container:
+      image: mcr.microsoft.com/playwright:v1.58.2-noble
+      options: --ipc=host
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust and pnpm
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential pkg-config curl sqlite3
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          npm install -g pnpm@9.0.0
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build server and web console
+        run: |
+          cargo build --release -p cc-gw-server
+          pnpm --filter @cc-gw/web build
+
+      - name: Run visual regression
+        run: |
+          pnpm exec playwright test \
+            tests/playwright/visual.spec.ts \
+            tests/playwright/visual.overlays.spec.ts \
+            tests/playwright/visual.data.spec.ts \
+            --reporter=line
+
+      - name: Upload visual diffs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-diff-${{ github.run_id }}
+          path: |
+            test-results
+            playwright-report
+          if-no-files-found: ignore
+
   # The self-upgrade path has Windows-only process handling (detached helpers,
   # stop-before-install). Build it and run the server tests on the same runner
   # the release pipeline uses, instead of discovering breakage at release time.
