@@ -149,7 +149,7 @@ test('logs web ui supports filters, columns, detail modal and export', async ({ 
   expect(download.suggestedFilename()).toMatch(/cc-gw-logs-.*\.zip$/)
 })
 
-test('logs deep links seed status and client filters then clear the query string', async ({ page, request }) => {
+test('logs deep links keep status and client filters in the address', async ({ page, request }) => {
   const baseUrl = harness.baseUrl()
   const valid = await request.post(`${baseUrl}/v1/messages`, {
     data: messagePayload,
@@ -158,15 +158,16 @@ test('logs deep links seed status and client filters then clear the query string
   expect(valid.status()).toBe(200)
   await pollForAnyLog(request, baseUrl)
 
-  // 仪表盘错误率卡片 / 客户端卡片下钻都走这条路径：URL 只负责播种，
-  // 之后由持久化过滤器接管，地址栏不残留参数。
+  // 仪表盘错误率卡片 / 客户端卡片下钻都走这条路径：scope 留在地址里，
+  // 复制、刷新、后退都能回到同一次下钻。
   await page.goto(`${baseUrl}/ui/logs?status=error&clientKind=anthropic-compatible`)
   await expect(page.getByRole('heading', { name: '请求日志', level: 1 })).toBeVisible()
   await expect(page.getByText('状态: 失败')).toBeVisible()
   await expect(page.getByText('客户端: Anthropic 兼容客户端')).toBeVisible()
-  await expect(page).toHaveURL(/\/ui\/logs$/)
+  await expect(page).toHaveURL(/\/ui\/logs\?.*status=error/)
+  await expect(page).toHaveURL(/\/ui\/logs\?.*clientKind=anthropic-compatible/)
 
-  // 深链播种的是持久化状态，刷新后仍然生效
+  // 深链写入的就是当前视图，刷新后原样恢复
   await page.reload()
   await expect(page.getByText('状态: 失败')).toBeVisible()
   await expect(page.getByText('客户端: Anthropic 兼容客户端')).toBeVisible()
@@ -181,12 +182,12 @@ test('logs compact search sends q, shows a chip, and clears from a deep link see
   expect(valid.status()).toBe(200)
   await pollForAnyLog(request, baseUrl)
 
-  // 深链播种 q，随后地址栏参数被清理（与其它筛选深链一致）
+  // 深链把 q 写进地址；清空 chip 后地址同步恢复为无参数的列表
   await page.goto(`${baseUrl}/ui/logs?q=no-such-log-entry`)
   await expect(page.getByRole('heading', { name: '请求日志', level: 1 })).toBeVisible()
   await expect(page.getByTestId('logs-search-input')).toHaveValue('no-such-log-entry')
   await expect(page.getByText('搜索: no-such-log-entry')).toBeVisible()
-  await expect(page).toHaveURL(/\/ui\/logs$/)
+  await expect(page).toHaveURL(/\/ui\/logs\?q=no-such-log-entry$/)
 
   // 输入触发带 q 的列表请求；清空 chip 后恢复完整列表
   const searchResponse = page.waitForResponse((response) => {
@@ -240,16 +241,16 @@ test('logs compact search sends q, shows a chip, and clears from a deep link see
   await expect(fromDateInput).toBeFocused()
 })
 
-test('logs last-24h preset re-anchors a stale persisted window on load', async ({ page }) => {
+test('logs last-24h deep link re-anchors an old window on load', async ({ page }) => {
   const baseUrl = harness.baseUrl()
-  // Simulate a tab that selected "last 24 hours" days ago: the persisted date
-  // scope is an absolute timestamp, so a naive reload would keep showing the
-  // old window while the selector still claims "last 24 hours".
-  const staleFrom = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString()
-  await page.addInitScript((value) => {
-    window.localStorage.setItem('cc-gw.logs.from-date', JSON.stringify(value))
-    window.localStorage.setItem('cc-gw.logs.to-date', JSON.stringify(''))
-  }, staleFrom)
+  // A copied address can carry a "last 24 hours" timestamp that is already
+  // days old. The selector must claim 近 24 小时 and the window must roll
+  // forward instead of silently showing the stale range.
+  const stale = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000)
+  const pad = (value: number) => String(value).padStart(2, '0')
+  const staleFrom = `${stale.getFullYear()}-${pad(stale.getMonth() + 1)}-${pad(
+    stale.getDate()
+  )}T${pad(stale.getHours())}:${pad(stale.getMinutes())}:${pad(stale.getSeconds())}`
 
   // The first request may still carry the stale scope (the roll effect runs
   // after mount); wait for the re-anchored one.
@@ -262,10 +263,13 @@ test('logs last-24h preset re-anchors a stale persisted window on load', async (
     return ageHours > 23.5 && ageHours < 24.5
   })
 
-  await page.goto(`${baseUrl}/ui/logs`)
+  await page.goto(`${baseUrl}/ui/logs?from=${encodeURIComponent(staleFrom)}`)
   await expect(page.getByRole('heading', { name: '请求日志', level: 1 })).toBeVisible()
   await expect(page.getByRole('combobox', { name: '时间范围' })).toContainText('近 24 小时')
   await reanchored
+  // The re-anchored window is written back into the address, so the link the
+  // user copies next is the window they are actually looking at.
+  await expect.poll(() => new URL(page.url()).searchParams.get('from')).not.toBe(staleFrom)
 })
 
 test('logs keeps an explicit all-columns selection after a reload', async ({ page }) => {
@@ -560,4 +564,50 @@ test('logs table assigns the same color marker to rows from the same session', a
   const sessionBColor = await sessionBRows.first().getAttribute('data-session-color')
   expect(sessionBColor).toBeTruthy()
   expect(sessionBColor).not.toBe(sessionAColor)
+})
+
+test('log inspector is addressable and follows browser history', async ({ page, request }) => {
+  const baseUrl = harness.baseUrl()
+  const created = await request.post(`${baseUrl}/v1/messages`, {
+    data: messagePayload,
+    headers: { 'content-type': 'application/json' }
+  })
+  expect(created.status()).toBe(200)
+  await pollForAnyLog(request, baseUrl)
+
+  const scopedUrl = `${baseUrl}/ui/logs?provider=stub&model=stub-model`
+  await page.goto(scopedUrl)
+  const firstRow = page.locator('tbody tr[data-log-id]').first()
+  await expect(firstRow).toBeVisible()
+  await expect(page.getByText('提供商: Stub Provider')).toBeVisible()
+  const logId = await firstRow.getAttribute('data-log-id')
+  expect(logId).toBeTruthy()
+
+  // Opening the inspector is a navigation: the address carries the request ID.
+  await page.getByRole('button', { name: '详情' }).first().click()
+  await expect(page).toHaveURL(new RegExp(`/ui/logs\\?.*requestId=${logId}`))
+  const dialog = page.getByRole('dialog', { name: '日志详情' })
+  await expect(dialog).toBeVisible()
+
+  // Browser back closes the inspector but keeps the list scope.
+  await page.goBack()
+  await expect(dialog).toHaveCount(0)
+  await expect(page.getByText('提供商: Stub Provider')).toBeVisible()
+  await expect(page).toHaveURL(scopedUrl)
+
+  // Forward reopens the same request.
+  await page.goForward()
+  await expect(dialog).toBeVisible()
+
+  // Escape closes it and replaces the entry, so the copied address is the list.
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await expect(page).toHaveURL(scopedUrl)
+  await page.reload()
+  await expect(dialog).toHaveCount(0)
+
+  // An ID that no longer exists reports the miss instead of inventing content.
+  await page.goto(`${baseUrl}/ui/logs?requestId=999999`)
+  await expect(dialog).toBeVisible()
+  await expect(dialog).toContainText('Not found')
 })

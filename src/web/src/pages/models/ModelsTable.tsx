@@ -117,9 +117,16 @@ export function ModelsTable({
                     )}
                   >
                     <TableCell className="sticky left-0 z-10 bg-card py-2 group-hover:bg-muted/50 group-data-[state=selected]:bg-muted">
-                      <div className="flex min-w-0 flex-col gap-0.5">
+                      {/* Cap the identity column so a 40+ character model id
+                          cannot push TTFT/TPOT/cost out of the 1280 workbench;
+                          the full id stays available via title and the detail
+                          panel's copy action. */}
+                      <div className="flex min-w-0 max-w-[220px] flex-col gap-0.5">
                         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                          <span className="truncate font-mono text-[13px] font-medium text-foreground">
+                          <span
+                            className="truncate font-mono text-[13px] font-medium text-foreground"
+                            title={row.modelId}
+                          >
                             {row.modelId}
                           </span>
                           {row.isDefault ? (

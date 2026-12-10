@@ -1,9 +1,11 @@
 import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router-dom'
-import { FileText, Layers, X } from 'lucide-react'
+import { Copy, FileText, Layers, X } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
+import { copyToClipboard } from '@/utils/clipboard'
+import { logsScopeHref } from '@/utils/workspaceLinks'
 import type { CustomEndpoint } from '@/types/endpoints'
 import type { GatewayConfig, ProviderConfig } from '@/types/providers'
 import { ModelDetailConfiguration } from './ModelDetailConfiguration'
@@ -55,9 +57,23 @@ export function ModelDetailPanel({
         <header className="flex items-start justify-between gap-2">
           <div className="min-w-0 space-y-0.5">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-              <span className="truncate font-mono text-sm font-semibold text-foreground">
+              <span
+                className="truncate font-mono text-sm font-semibold text-foreground"
+                title={row.modelId}
+              >
                 {row.modelId}
               </span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-6 w-6 shrink-0"
+                onClick={() => void copyToClipboard(row.modelId)}
+                aria-label={t('models.detail.copyId')}
+                title={t('models.detail.copyId')}
+              >
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+              </Button>
               {row.isDefault ? (
                 <Badge variant="secondary" className="text-[10px]">
                   {t('models.table.defaultTag')}
@@ -106,7 +122,7 @@ export function ModelDetailPanel({
           <div className="flex flex-col gap-1.5">
             <Button asChild variant="outline" size="sm" className="w-full justify-start">
               <Link
-                to={`/logs?provider=${encodeURIComponent(row.providerId)}&model=${encodeURIComponent(row.modelId)}`}
+                to={logsScopeHref({ provider: row.providerId, model: row.modelId })}
               >
                 <FileText aria-hidden="true" />
                 {t('models.detail.requests.viewLogs')}

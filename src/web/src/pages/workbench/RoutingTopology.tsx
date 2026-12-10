@@ -5,6 +5,7 @@ import { ArrowRight, ChevronDown, ChevronRight } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent } from '@/components/ui/card'
 import type { GatewayConfig } from '@/types/providers'
+import { logsScopeHref, modelDetailHref } from '@/utils/workspaceLinks'
 import { resolveRouteTarget, type ModelRouteEntry } from './shared'
 import type { RoutingState } from './useRoutingState'
 
@@ -302,14 +303,14 @@ function ResolvedTargets({ target, config }: { target: string; config: GatewayCo
             {item.missingProvider ? null : (
               <div className="flex items-center gap-2 text-[10.5px] sm:ml-auto">
                 <Link
-                  to={`/models?provider=${encodeURIComponent(item.providerId)}&model=${encodeURIComponent(item.modelId)}`}
+                  to={modelDetailHref(item.providerId, item.modelId)}
                   aria-label={t('workbench.topology.openModelAria', { target: label })}
                   className="text-muted-foreground underline-offset-2 transition-colors hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                 >
                   {t('workbench.topology.openModel')}
                 </Link>
                 <Link
-                  to={`/logs?provider=${encodeURIComponent(item.providerId)}&model=${encodeURIComponent(item.modelId)}`}
+                  to={logsScopeHref({ provider: item.providerId, model: item.modelId })}
                   aria-label={t('workbench.topology.openLogsAria', { target: label })}
                   className="text-muted-foreground underline-offset-2 transition-colors hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                 >

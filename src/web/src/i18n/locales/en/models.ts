@@ -71,9 +71,15 @@ export default {
     noModels: 'Providers are configured but have no models yet.',
     noModelsHint: 'Add models on the Providers page, or reference model IDs directly in routing rules.'
   },
+  deepLink: {
+    missing: 'The model in this address no longer exists.',
+    missingHint: 'It may have been deleted or renamed. You can keep browsing the catalog.',
+    dismiss: 'Show catalog'
+  },
   detail: {
     empty: 'Select a model to inspect its connection, routing references and observations.',
     close: 'Close details',
+    copyId: 'Copy model ID',
     connection: {
       title: 'Connection',
       provider: 'Provider',

@@ -3,6 +3,7 @@ import { PageState } from '@/components/PageState'
 import { PageToolbar } from '@/components/PageToolbar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { cn } from '@/lib/utils'
 import { useWorkbenchConfig } from './workbench/useWorkbenchConfig'
 import { ModelsFilters } from './models/ModelsFilters'
 import { ModelsTable } from './models/ModelsTable'
@@ -89,7 +90,30 @@ export default function ModelsPage() {
             onReset={state.resetFilters}
           />
 
-          <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">
+          {state.missingSelection ? (
+            <PageState
+              inline
+              title={t('models.deepLink.missing')}
+              description={t('models.deepLink.missingHint')}
+              action={
+                <Button variant="outline" size="sm" onClick={() => state.selectRow(null)}>
+                  {t('models.deepLink.dismiss')}
+                </Button>
+              }
+            />
+          ) : null}
+
+          {/* Full width until a row is selected: reserving the 360px detail
+              column while nothing is selected squeezed TTFT/TPOT/cost out of
+              the 1280–1440 workbench. */}
+          <div
+            data-testid="models-workspace-grid"
+            data-detail-open={state.selectedRow ? 'true' : 'false'}
+            className={cn(
+              'grid items-start gap-4',
+              state.selectedRow && 'lg:grid-cols-[minmax(0,1fr)_360px]'
+            )}
+          >
             <ModelsTable
               rows={state.filteredRows}
               loading={state.configPending && !state.config}
@@ -102,20 +126,22 @@ export default function ModelsPage() {
               registerRow={state.registerRow}
             />
 
-            {/* Below lg the detail sits under the list; an empty placeholder
-                would just consume the mobile viewport, so keep it desktop-only. */}
-            <div className={state.selectedRow ? 'min-w-0' : 'hidden min-w-0 lg:block'}>
-              <ModelDetailPanel
-                row={state.selectedRow}
-                provider={state.selectedProvider}
-                config={state.config}
-                references={state.references}
-                aggregateMemberships={state.aggregateMemberships}
-                customEndpoints={state.customEndpoints}
-                costCurrency={state.costCurrency}
-                onClose={() => state.selectRow(null)}
-              />
-            </div>
+            {/* Below lg the detail sits under the list. Nothing renders while
+                no row is selected, so the catalog owns the full width. */}
+            {state.selectedRow ? (
+              <div className="min-w-0" data-testid="models-detail-column">
+                <ModelDetailPanel
+                  row={state.selectedRow}
+                  provider={state.selectedProvider}
+                  config={state.config}
+                  references={state.references}
+                  aggregateMemberships={state.aggregateMemberships}
+                  customEndpoints={state.customEndpoints}
+                  costCurrency={state.costCurrency}
+                  onClose={() => state.selectRow(null)}
+                />
+              </div>
+            ) : null}
           </div>
         </>
       )}

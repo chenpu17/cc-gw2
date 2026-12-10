@@ -57,35 +57,49 @@ export function useModelsPageState(base: WorkbenchConfigState) {
 
   const resetFilters = useCallback(() => setFilters(EMPTY_FILTERS), [])
 
-  // `/models?provider=<id>&model=<id>` selects a row once and then strips the
-  // params, so a later manual selection is not overridden by the URL.
+  // `/models?provider=<id>&model=<id>` is the shareable address of a model
+  // detail: every query change (row click, copy, reload, back/forward)
+  // selects the same row, and an id that no longer exists clears the panel
+  // instead of silently showing an unrelated model.
   const appliedParamRef = useRef<string | null>(null)
   useEffect(() => {
+    if (!base.config) return
     const signature = `${providerParam ?? ''}\u0000${modelParam ?? ''}`
+    if (appliedParamRef.current === signature) return
+    appliedParamRef.current = signature
+
     if (!providerParam && !modelParam) {
-      appliedParamRef.current = signature
+      setSelectedKey(null)
       return
     }
-    if (!base.config || appliedParamRef.current === signature) return
-
-    appliedParamRef.current = signature
     const match = rows.find(
       (row) =>
         (!providerParam || row.providerId === providerParam) &&
         (!modelParam || row.modelId === modelParam)
     )
-    if (match) setSelectedKey(match.key)
+    setSelectedKey(match?.key ?? null)
+  }, [base.config, modelParam, providerParam, rows])
 
-    setSearchParams(
-      (previous) => {
-        const next = new URLSearchParams(previous)
-        next.delete('provider')
-        next.delete('model')
-        return next
-      },
-      { replace: true }
-    )
-  }, [base.config, modelParam, providerParam, rows, setSearchParams])
+  const setSelection = useCallback(
+    (key: string | null, options?: { replace?: boolean }) => {
+      setSelectedKey(key)
+      const row = key ? rows.find((candidate) => candidate.key === key) : null
+      setSearchParams(
+        (previous) => {
+          const next = new URLSearchParams(previous)
+          next.delete('provider')
+          next.delete('model')
+          if (row) {
+            next.set('provider', row.providerId)
+            next.set('model', row.modelId)
+          }
+          return next
+        },
+        { replace: options?.replace ?? false }
+      )
+    },
+    [rows, setSearchParams]
+  )
 
   // Drop a selection that disappeared after a config refetch.
   useEffect(() => {
@@ -167,7 +181,9 @@ export function useModelsPageState(base: WorkbenchConfigState) {
     selectedRow,
     selectedProvider,
     selectedKey,
-    selectRow: setSelectedKey,
+    selectRow: setSelection,
+    missingSelection:
+      Boolean(providerParam || modelParam) && rows.length > 0 && selectedKey === null,
     references,
     aggregateMemberships,
     registerRow

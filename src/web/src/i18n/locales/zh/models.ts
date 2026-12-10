@@ -68,9 +68,15 @@ export default {
     noModels: '提供商已配置，但还没有模型。',
     noModelsHint: '在「提供商」页为提供商添加模型，或直接在路由规则中引用模型 ID。'
   },
+  deepLink: {
+    missing: '地址中的模型已不存在。',
+    missingHint: '它可能已被删除或改名。可继续浏览模型目录。',
+    dismiss: '查看模型目录'
+  },
   detail: {
     empty: '选择左侧模型查看连接、路由引用与观测指标。',
     close: '关闭详情',
+    copyId: '复制模型 ID',
     connection: {
       title: '连接',
       provider: '提供商',

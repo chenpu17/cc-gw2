@@ -103,12 +103,15 @@ test('sessions view lists conversations and links back to filtered requests', as
   await expect(alphaRow.locator('td').nth(4)).toHaveText('2')
 
   await alphaRow.getByRole('link', { name: '查看请求' }).click()
-  // The logs page consumes deep-link filters once, seeds the persistent
-  // session filter, then strips the query string.
-  await expect(page).toHaveURL(/\/ui\/logs$/)
+  // The drill-down writes the session scope into the address, so the link is
+  // shareable and a reload keeps the same conversation.
+  await expect(page).toHaveURL(/\/ui\/logs\?session=e2e-session-alpha(&apiKeys=\d+)?$/)
   await expect(page.getByTestId('logs-filters-card')).toBeVisible()
   await expect(page.locator('tbody tr[data-log-id]')).toHaveCount(2)
   await expect(page.getByRole('heading', { name: '请求日志', level: 1 })).toBeVisible()
+  await page.reload()
+  await expect(page.locator('tbody tr[data-log-id]')).toHaveCount(2)
+  await expect(page.getByText('会话 ID: e2e-session-alpha')).toBeVisible()
 
   // Switching back to the sessions tab keeps the URL state shareable.
   await page.goto(`${baseUrl}/ui/logs?view=sessions`)
@@ -156,7 +159,21 @@ test('same session id under two keys stays scoped and deep-links one conversatio
   // The drill-down carries the key scope, so each conversation opens only its
   // own request instead of both keys' traffic.
   await rowA.getByRole('link', { name: '查看请求' }).click()
-  await expect(page).toHaveURL(/\/ui\/logs$/)
+  await expect(page).toHaveURL(
+    new RegExp(`/ui/logs\\?session=e2e-shared-session&apiKeys=${keyA.id}$`)
+  )
+  await expect(page.locator('tbody tr[data-log-id]')).toHaveCount(1)
+
+  // Switching back to sessions and drilling into B in the same mount must not
+  // inherit A's key scope.
+  await page.getByRole('button', { name: '会话', exact: true }).click()
+  await expect(page.getByTestId('sessions-panel')).toBeVisible()
+  await page.locator(`[data-session-row="${keyB.id}:${sharedSession}"]`).first()
+    .getByRole('link', { name: '查看请求' })
+    .click()
+  await expect(page).toHaveURL(
+    new RegExp(`/ui/logs\\?session=e2e-shared-session&apiKeys=${keyB.id}$`)
+  )
   await expect(page.locator('tbody tr[data-log-id]')).toHaveCount(1)
 
   async function createKey(name: string) {

@@ -98,9 +98,10 @@ test('overview failure drill-down reaches the upstream error in two navigations'
 
   await viewErrors.click()
   await expect(page.getByRole('heading', { name: '请求日志', level: 1 })).toBeVisible()
-  // The deep link seeds the persistent status filter and strips the query.
+  // The deep link keeps the status scope in the address, so this drill-down
+  // survives a reload and can be shared.
   await expect(page.getByText('状态: 失败')).toBeVisible()
-  await expect(page).toHaveURL(/\/ui\/logs$/)
+  await expect(page).toHaveURL(/\/ui\/logs\?status=error$/)
 
   const rows = page.locator('tbody tr[data-log-id]')
   await expect(rows.first()).toBeVisible()

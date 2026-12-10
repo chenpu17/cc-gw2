@@ -1,18 +1,42 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
-import { MoreHorizontal, Search } from 'lucide-react'
+import { MoreHorizontal, PanelLeftClose, PanelLeftOpen, Search } from 'lucide-react'
 import { navGroups, navigationRoutes } from '@/app/routes'
 import { GO_SHORTCUTS, KeyboardShortcutsDialog } from '@/components/KeyboardShortcutsDialog'
 import { ThemeSwitcher } from '@/components/ThemeSwitcher'
 import { LanguageSwitcher } from '@/components/LanguageSwitcher'
 import { cn } from '@/lib/utils'
+import { paletteShortcutLabel } from '@/lib/platform'
+import { storageKeys } from '@/services/storageKeys'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { useAuth } from '@/providers/AuthProvider'
 import { BrandMark } from '@/components/BrandMark'
 import { CommandPalette } from '@/components/CommandPalette'
 import { useHeaderRpm } from '@/hooks/useHeaderRpm'
+
+/** `lg` breakpoint as live state: below it the rail is always compact. */
+function useWideViewport() {
+  const [wide, setWide] = useState(() =>
+    typeof window === 'undefined' ? true : window.matchMedia('(min-width: 1024px)').matches
+  )
+  useEffect(() => {
+    const query = window.matchMedia('(min-width: 1024px)')
+    const onChange = () => setWide(query.matches)
+    query.addEventListener('change', onChange)
+    return () => query.removeEventListener('change', onChange)
+  }, [])
+  return wide
+}
+
+function readRailCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(storageKeys.shell.navCollapsed) === '1'
+  } catch {
+    return false
+  }
+}
 
 function isNavigationItemActive(pathname: string, item: (typeof navigationRoutes)[number]) {
   const matchPaths = item.nav.matchPaths ?? [item.path]
@@ -121,7 +145,16 @@ function NavGroup({
   )
 }
 
-function SidebarContent({ compact, onNavigate }: { compact?: boolean; onNavigate?: () => void }) {
+function SidebarContent({
+  compact,
+  onToggle,
+  onNavigate
+}: {
+  compact?: boolean
+  /** Desktop rail toggle; omitted in the mobile drawer. */
+  onToggle?: () => void
+  onNavigate?: () => void
+}) {
   const { t } = useTranslation()
   const location = useLocation()
   const { authEnabled, username } = useAuth()
@@ -181,6 +214,44 @@ function SidebarContent({ compact, onNavigate }: { compact?: boolean; onNavigate
           </>
         )}
       </div>
+
+      {/* Rail toggle — lets wide-screen users reclaim the 236px column
+          instead of relying on a viewport breakpoint alone. */}
+      {onToggle ? (
+        <div className={cn('shrink-0 border-t border-border', compact ? 'p-2' : 'p-3')}>
+          {compact ? (
+            <TooltipProvider delayDuration={0}>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    data-testid="nav-collapse-toggle"
+                    onClick={onToggle}
+                    aria-label={t('app.navToggle.expand')}
+                    aria-expanded={false}
+                    className="flex w-full items-center justify-center rounded-lg p-2 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="right">{t('app.navToggle.expand')}</TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+          ) : (
+            <button
+              type="button"
+              data-testid="nav-collapse-toggle"
+              onClick={onToggle}
+              aria-label={t('app.navToggle.collapse')}
+              aria-expanded={true}
+              className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <PanelLeftClose className="h-4 w-4" aria-hidden="true" />
+              <span>{t('app.navToggle.collapse')}</span>
+            </button>
+          )}
+        </div>
+      ) : null}
 
       {/* User footer */}
       {authEnabled && username && !compact && (
@@ -254,6 +325,7 @@ export function AppLayout() {
   const location = useLocation()
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
+  const [paletteShortcut] = useState(() => paletteShortcutLabel())
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const navigate = useNavigate()
   const goSequenceRef = useRef<number | null>(null)
@@ -262,6 +334,18 @@ export function AppLayout() {
   const rpm = useHeaderRpm()
   const mobileMoreButtonRef = useRef<HTMLButtonElement>(null)
   const mobileNavRef = useRef<HTMLDivElement>(null)
+  const wideViewport = useWideViewport()
+  const [navCollapsed, setNavCollapsed] = useState(readRailCollapsed)
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(storageKeys.shell.navCollapsed, navCollapsed ? '1' : '0')
+    } catch {
+      // Private-mode storage failures must not break the shell.
+    }
+  }, [navCollapsed])
+
+  const compactSidebar = !wideViewport || navCollapsed
 
   useEffect(() => {
     setMobileNavOpen(false)
@@ -324,7 +408,14 @@ export function AppLayout() {
     const onKey = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault()
-        setPaletteOpen((open) => !open)
+        if (paletteOpen) {
+          setPaletteOpen(false)
+          return
+        }
+        // Another modal owns focus (provider editor, confirm dialog, …):
+        // stacking the palette over it would steal the user's keyboard.
+        if (document.querySelector('[role="dialog"]')) return
+        setPaletteOpen(true)
         return
       }
       if (event.metaKey || event.ctrlKey || event.altKey) return
@@ -362,7 +453,7 @@ export function AppLayout() {
 
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [navigate])
+  }, [navigate, paletteOpen])
 
   const handleLogout = async () => {
     if (loggingOut) return
@@ -379,14 +470,20 @@ export function AppLayout() {
         {t('app.skipToContent')}
       </a>
 
-      {/* Compact sidebar (md–lg) */}
-      <aside className="hidden w-14 shrink-0 flex-col border-r border-border bg-card/[var(--surface-alpha)] surface-blur md:flex lg:hidden">
-        <SidebarContent compact />
-      </aside>
-
-      {/* Full sidebar (lg+) — mockup width:236px */}
-      <aside className="hidden w-[236px] shrink-0 flex-col border-r border-border bg-card/[var(--surface-alpha)] surface-blur lg:flex">
-        <SidebarContent />
+      {/* Desktop sidebar: 236px, or a 56px icon rail that the user can pin.
+          The md–lg range is always compact (no toggle), mobile uses the tab bar. */}
+      <aside
+        data-testid="app-sidebar"
+        data-collapsed={compactSidebar ? 'true' : 'false'}
+        className={cn(
+          'hidden shrink-0 flex-col border-r border-border bg-card/[var(--surface-alpha)] surface-blur motion-surface md:flex',
+          compactSidebar ? 'w-14' : 'w-[236px]'
+        )}
+      >
+        <SidebarContent
+          compact={compactSidebar}
+          onToggle={wideViewport ? () => setNavCollapsed((previous) => !previous) : undefined}
+        />
       </aside>
 
       {/* Main area */}
@@ -398,6 +495,18 @@ export function AppLayout() {
               line below. Repeating it here was a third copy of the same fact. */}
           <div className="min-w-0 flex-1" />
 
+          {/* Phones hide the header pill and the tab bar has no search slot:
+              this icon is the only always-reachable palette entry there. */}
+          <button
+            type="button"
+            onClick={() => setPaletteOpen(true)}
+            data-testid="command-palette-trigger-mobile"
+            aria-label={t('app.commandPalette.trigger')}
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-border bg-secondary text-muted-foreground transition-colors hover:border-primary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:hidden"
+          >
+            <Search className="h-4 w-4" aria-hidden="true" />
+          </button>
+
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
@@ -407,7 +516,7 @@ export function AppLayout() {
           >
             <Search className="h-3.5 w-3.5" aria-hidden="true" />
             <span>{t('app.commandPalette.trigger')}</span>
-            <kbd className="rounded-[3px] border border-border bg-card px-1.5 py-px text-[10px] leading-none text-muted-foreground">⌘K</kbd>
+            <kbd className="rounded-[3px] border border-border bg-card px-1.5 py-px text-[10px] leading-none text-muted-foreground">{paletteShortcut}</kbd>
           </button>
 
           <div className="flex items-center gap-2">

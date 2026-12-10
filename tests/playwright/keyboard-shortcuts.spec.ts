@@ -44,7 +44,8 @@ test('keyboard help, g-sequence navigation, and typing guards', async ({ page })
   await search.fill('')
   await page.keyboard.type('gu?')
   await expect(search).toHaveValue('gu?')
-  await expect(page).toHaveURL(/\/ui\/logs$/)
+  // The search text itself is URL state now; only the path must stay on logs.
+  await expect(page).toHaveURL(/\/ui\/logs(\?.*)?$/)
   await expect(dialog).toBeHidden()
 })
 

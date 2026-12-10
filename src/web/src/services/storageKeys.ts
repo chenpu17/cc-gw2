@@ -13,15 +13,8 @@ export const storageKeys = {
     visibleColumns: 'cc-gw.logs.visible-columns-v3',
     density: 'cc-gw.logs.density',
     pageSize: 'cc-gw.logs.page-size',
-    providerFilter: 'cc-gw.logs.provider-filter',
-    endpointFilter: 'cc-gw.logs.endpoint-filter',
-    modelFilter: 'cc-gw.logs.model-filter',
-    clientKindFilter: 'cc-gw.logs.client-kind-filter',
-    sessionFilter: 'cc-gw.logs.session-filter',
-    statusFilter: 'cc-gw.logs.status-filter',
-    fromDate: 'cc-gw.logs.from-date',
-    toDate: 'cc-gw.logs.to-date',
-    selectedApiKeys: 'cc-gw.logs.selected-api-keys',
+    // Scope filters live in the URL (`/logs?provider=&session=&from=…`), so
+    // only view preferences are stored here.
     autoRefresh: 'cc-gw.logs.auto-refresh'
   },
   apiKeys: {
@@ -37,6 +30,14 @@ export const storageKeys = {
   },
   access: {
     baseUrl: 'cc-gw.access.base-url'
+  },
+  shell: {
+    // User-chosen desktop rail state; the md–lg breakpoint still collapses
+    // on its own regardless of this preference.
+    navCollapsed: 'cc-gw.shell.nav-collapsed',
+    // Recently opened palette targets (labels + routes only, never payloads
+    // or keys). Capped by the palette when it writes.
+    recentCommands: 'cc-gw.shell.recent-commands'
   },
   workbench: {
     providerSelection: 'cc-gw.workbench.provider-selection'

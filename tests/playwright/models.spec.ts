@@ -40,24 +40,87 @@ test('models catalog lists configured models and jumps to their requests', async
   await expect(detail.getByTestId('model-detail-performance')).toBeVisible()
 
   await detail.getByRole('link', { name: '查看匹配请求' }).click()
-  await expect(page).toHaveURL(/\/ui\/logs$/)
-  // The one-shot deep link seeds the logs filters and then strips the params.
+  await expect(page).toHaveURL(/\/ui\/logs\?provider=stub&model=stub-model$/)
+  await expect(page.getByText('提供商: Stub Provider')).toBeVisible()
+  await expect(page.getByText('模型 ID: stub-model')).toBeVisible()
+  // Scope is now in the address, so a reload keeps the same filtered list.
+  await page.reload()
   await expect(page.getByText('提供商: Stub Provider')).toBeVisible()
   await expect(page.getByText('模型 ID: stub-model')).toBeVisible()
 })
 
-test('models deep link selects the row once and strips its params', async ({ page }) => {
+test('models deep link selects the row and keeps a shareable address', async ({ page }) => {
   await page.goto(`${harness.baseUrl()}/ui/models?provider=stub&model=stub-model`)
-  await expect(page).toHaveURL(/\/ui\/models$/)
+  await expect(page).toHaveURL(/\/ui\/models\?provider=stub&model=stub-model$/)
   await expect(page.getByTestId('model-row-stub:stub-model')).toHaveAttribute(
     'aria-current',
     'true'
   )
   await expect(page.getByTestId('models-detail')).toContainText('stub-model')
 
-  // A later manual selection must not be overridden by a stale URL.
+  // Closing the panel drops the params, so the next reload does not resurrect
+  // the panel the user just dismissed.
   await page.getByRole('button', { name: '关闭详情' }).click()
-  await expect(page.getByTestId('models-detail')).toContainText('选择左侧模型')
+  await expect(page.getByTestId('models-detail')).toHaveCount(0)
+  await expect(page).toHaveURL(/\/ui\/models$/)
+  await page.reload()
+  await expect(page.getByTestId('models-detail')).toHaveCount(0)
+})
+
+test('models deep link to a missing model explains itself and clears cleanly', async ({
+  page
+}) => {
+  await page.goto(`${harness.baseUrl()}/ui/models?provider=stub&model=no-such-model`)
+  await expect(page.getByTestId('models-detail')).toHaveCount(0)
+  await expect(page.getByText('地址中的模型已不存在。')).toBeVisible()
+
+  await page.getByRole('button', { name: '查看模型目录' }).click()
+  await expect(page).toHaveURL(/\/ui\/models$/)
+  await expect(page.getByText('地址中的模型已不存在。')).toHaveCount(0)
+  await expect(page.getByTestId('model-row-stub:stub-model')).toBeVisible()
+})
+
+test('desktop catalog owns the full width until a row is selected', async ({ page }) => {
+  for (const width of [1280, 1440, 1920]) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto(`${aggregateHarness.baseUrl()}/ui/models`)
+    await expect(page.getByTestId('models-table')).toBeVisible()
+    await expect(page.getByTestId('models-workspace-grid')).toHaveAttribute(
+      'data-detail-open',
+      'false'
+    )
+    await expect(page.getByTestId('models-detail')).toHaveCount(0)
+
+    const overflow = await page.getByTestId('models-table').evaluate((table) => {
+      const container = table.parentElement as HTMLElement
+      return container.scrollWidth - container.clientWidth
+    })
+    expect(overflow, `catalog overflows at ${width}px`).toBeLessThanOrEqual(1)
+    await expect(page.getByRole('columnheader', { name: '成本' })).toBeInViewport()
+  }
+
+  await page.getByTestId('model-row-agg:agg-model').click()
+  await expect(page.getByTestId('models-detail-column')).toHaveCount(1)
+  await expect(page.getByTestId('models-detail')).toBeVisible()
+  await page.getByRole('button', { name: '关闭详情' }).click()
+  await expect(page.getByTestId('models-detail-column')).toHaveCount(0)
+  await expect(page.getByRole('columnheader', { name: '成本' })).toBeInViewport()
+})
+
+test('desktop navigation rail collapses on demand and remembers the choice', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(`${harness.baseUrl()}/ui/models`)
+  const sidebar = page.getByTestId('app-sidebar')
+  await expect(sidebar).toHaveAttribute('data-collapsed', 'false')
+
+  await page.getByTestId('nav-collapse-toggle').click()
+  await expect(sidebar).toHaveAttribute('data-collapsed', 'true')
+  await expect(sidebar).toHaveCSS('width', '56px')
+
+  await page.reload()
+  await expect(sidebar).toHaveAttribute('data-collapsed', 'true')
+  await page.getByTestId('nav-collapse-toggle').click()
+  await expect(sidebar).toHaveAttribute('data-collapsed', 'false')
 })
 
 test('models filters narrow the catalog and can be cleared', async ({ page }) => {
@@ -224,7 +287,7 @@ test('aggregate models show their member chain and reverse references', async ({
   await expect(membership).toBeVisible()
   await membership.click()
 
-  await expect(page).toHaveURL(/\/ui\/models$/)
+  await expect(page).toHaveURL(/\/ui\/models\?provider=agg&model=agg-model$/)
   await expect(page.getByTestId('model-row-agg:agg-model')).toHaveAttribute('aria-current', 'true')
   await expect(page.getByTestId('models-detail')).toContainText('agg-model')
 })
@@ -278,7 +341,7 @@ test('routing topology projects saved targets and links into the models workbenc
   await expect(page.getByTestId('simulator-protocol-mode')).toContainText('跨协议转换')
 
   await topology.getByRole('link', { name: /在模型页查看/ }).first().click()
-  await expect(page).toHaveURL(/\/ui\/models$/)
+  await expect(page).toHaveURL(/\/ui\/models\?provider=stub&model=stub-model$/)
   await expect(page.getByTestId('model-row-stub:stub-model')).toHaveAttribute(
     'aria-current',
     'true'
