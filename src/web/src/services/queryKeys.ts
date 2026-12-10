@@ -22,7 +22,15 @@ export const queryKeys = {
     overviewWindow: (days: number, endpoint = 'all') =>
       ['stats', 'overview-window', days, endpoint] as const,
     daily: (days: number, endpoint = 'all') => ['stats', 'daily', days, endpoint] as const,
-    model: (days: number, limit: number, endpoint = 'all') => ['stats', 'model', days, limit, endpoint] as const,
+    // `variant` separates the bare array (catalog/providers) from the ranked
+    // page-with-totals (usage): same endpoint, different response shape, so
+    // they must never share a cache entry.
+    model: (
+      days: number,
+      limit: number,
+      endpoint = 'all',
+      variant: 'bare' | 'ranked' = 'bare'
+    ) => ['stats', 'model', days, limit, endpoint, variant] as const,
     usageDimension: (dimension: string, days: number, limit: number, endpoint = 'all') =>
       ['stats', 'usage', dimension, days, limit, endpoint] as const
   },

@@ -29,10 +29,17 @@ export default {
   },
   trend: {
     title: 'Daily trend',
-    costDescription: 'Priced cost per day (bars) and requests (line); unpriced days stay empty.',
+    costDescription:
+      'Priced cost (accent bars) and requests (neutral line, right axis); unpriced or missing days stay blank and are never smoothed.',
     tokensDescription:
-      'Input/output tokens per day; input already includes cache reads and writes, never double-counted.',
+      'Input (solid line, circle markers) and output (dashed line, triangle markers) tokens; input already includes cache reads and writes.',
     empty: 'No requests in this window yet',
+    emptyCost: 'Requests exist in this window but none are priced; unpriced requests stay separate instead of showing 0.',
+    sparseOneDay:
+      'Only one day with data: the bar and data point stay visible until a second day arrives.',
+    summary:
+      'Data days: {{days}} ({{gaps}} missing, left blank), requests: {{requests}}, cost: {{cost}}.',
+    summaryNoGaps: 'Data days: {{days}}, requests: {{requests}}, cost: {{cost}}.',
     modeLabel: 'Trend mode',
     modeCost: 'Cost',
     modeTokens: 'Tokens',
@@ -43,6 +50,19 @@ export default {
     axisCost: 'Cost',
     axisTokens: 'Tokens'
   },
+  insight: {
+    title: 'Cost sources',
+    description: 'Priced cost by model; shares use the full window as the denominator.',
+    empty: 'No priced cost in this window',
+    emptyHint: 'Cost sources appear here once requests match a configured price.',
+    unpricedOnly_one: '{{count}} request is unpriced, so nothing can be ranked yet.',
+    unpricedOnly_other: '{{count}} requests are unpriced, so nothing can be ranked yet.',
+    other_one: 'Other {{count}} model',
+    other_other: 'Other {{count}} models',
+    unpriced_one: '{{count}} request unpriced, excluded from shares.',
+    unpriced_other: '{{count}} requests unpriced, excluded from shares.',
+    error: 'Unable to load cost sources'
+  },
   models: {
     title: 'By model',
     description:
@@ -52,6 +72,8 @@ export default {
     error: 'Unable to load model usage',
     unpriced_one: '{{count}} request unpriced',
     unpriced_other: '{{count}} requests unpriced',
+    viewRequests: 'View requests',
+    modelDetail: 'Model details',
     columns: {
       model: 'Model',
       requests: 'Requests',
@@ -73,6 +95,7 @@ export default {
     total: 'Showing {{shown}} of {{total}}',
     empty: 'No data in this window',
     error: 'Unable to load dimension usage',
+    viewRequests: 'View requests',
     columns: {
       requests: 'Requests',
       tokens: 'Input / output',

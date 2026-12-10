@@ -27,9 +27,14 @@ export default {
   },
   trend: {
     title: '每日趋势',
-    costDescription: '每日已计价费用（柱）与请求数（线）；未计价日期留空。',
-    tokensDescription: '每日输入/输出 Token；输入已包含缓存读写，不重复相加。',
+    costDescription: '费用（强调色柱）与请求（中性线，右轴）；未计价或缺失日期留空，不做平滑。',
+    tokensDescription: '输入（实线圆点）与输出（虚线三角）Token；输入已包含缓存读写，不重复相加。',
     empty: '所选窗口内还没有请求',
+    emptyCost: '窗口内有请求，但没有已计价费用；未计价请求单列，不用 0 代替。',
+    sparseOneDay: '仅 1 天有数据：保留当日数据点，出现第 2 天数据后自动展开趋势。',
+    summary:
+      '数据日期 {{days}} 天（缺失 {{gaps}} 天留空），请求 {{requests}} 次，费用 {{cost}}。',
+    summaryNoGaps: '数据日期 {{days}} 天，请求 {{requests}} 次，费用 {{cost}}。',
     modeLabel: '趋势模式',
     modeCost: '费用',
     modeTokens: 'Token',
@@ -40,6 +45,16 @@ export default {
     axisCost: '费用',
     axisTokens: 'Token'
   },
+  insight: {
+    title: '费用来源',
+    description: '按模型聚合的已计价费用，占比以完整窗口为分母。',
+    empty: '窗口内暂无已计价费用',
+    emptyHint: '请求命中价格后，这里会列出主要费用来源。',
+    unpricedOnly: '{{count}} 条请求未计价，暂时无法排名。',
+    other: '其他 {{count}} 个模型',
+    unpriced: '{{count}} 条请求未计价，未计入占比。',
+    error: '费用来源加载失败'
+  },
   models: {
     title: '按模型',
     description: '按费用降序；百分比为完整窗口内请求与费用占比，先全量聚合再取前 50。',
@@ -47,6 +62,8 @@ export default {
     empty: '所选窗口内还没有模型用量',
     error: '模型用量加载失败',
     unpriced: '{{count}} 条请求未计价',
+    viewRequests: '查看请求',
+    modelDetail: '模型详情',
     columns: {
       model: '模型',
       requests: '请求',
@@ -68,6 +85,7 @@ export default {
     total: '显示 {{shown}} / {{total}} 项',
     empty: '所选窗口内还没有数据',
     error: '维度用量加载失败',
+    viewRequests: '查看请求',
     columns: {
       requests: '请求',
       tokens: '输入 / 输出',

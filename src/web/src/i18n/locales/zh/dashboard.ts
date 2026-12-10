@@ -96,7 +96,13 @@ export default {
     tpotEmpty: '暂无 TPOT 数据。',
     ttftAxis: 'TTFT (ms)',
     tpotAxis: 'TPOT (ms/Token)',
-    empty: '暂无数据'
+    empty: '暂无数据',
+    emptyCost: '窗口内有请求，但没有已计价费用',
+    sparseOneDay: '仅 1 天有数据：保留当日数据点，出现第 2 天数据后自动展开趋势。',
+    trendSummary:
+      '数据日期 {{days}} 天（缺失 {{gaps}} 天留空），请求 {{requests}} 次，费用 {{cost}}，输入 {{input}} Tokens，输出 {{output}} Tokens。',
+    trendSummaryNoGaps:
+      '数据日期 {{days}} 天，请求 {{requests}} 次，费用 {{cost}}，输入 {{input}} Tokens，输出 {{output}} Tokens。'
   },
   insights: {
     totalRequests: '趋势期总请求',

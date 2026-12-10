@@ -11,6 +11,19 @@ function cssVar(name: string, fallback: string): string {
 export interface ChartTheme {
   /** categorical series palette, wired to --chart-1..5 */
   palette: string[]
+  /**
+   * Semantic series mapping shared by Dashboard and Usage trends. `cost` and
+   * `input` use the accent; `requests`, `output` and `latency` use the neutral
+   * (`--chart-4` is a muted gray under every skin, never a near-accent blue).
+   * Line style + marker shape, not just hue, distinguishes the token series.
+   */
+  series: {
+    cost: string
+    requests: string
+    input: string
+    output: string
+    latency: string
+  }
   /** semantic colors */
   success: string
   warning: string
@@ -49,15 +62,23 @@ export function useChartTheme(): ChartTheme {
     const muted = cssVar('--muted-foreground', '#64656f')
     const border = cssVar('--border', '#e3e4ea')
     const card = cssVar('--card', '#ffffff')
+    const palette = [
+      cssVar('--chart-1', '#5e6ad2'),
+      cssVar('--chart-2', '#7b84dc'),
+      cssVar('--chart-3', '#a9aeea'),
+      cssVar('--chart-4', '#6b6d76'),
+      cssVar('--chart-5', '#a3a5ad')
+    ]
 
     return {
-      palette: [
-        cssVar('--chart-1', '#5e6ad2'),
-        cssVar('--chart-2', '#7b84dc'),
-        cssVar('--chart-3', '#a9aeea'),
-        cssVar('--chart-4', '#6b6d76'),
-        cssVar('--chart-5', '#a3a5ad')
-      ],
+      palette,
+      series: {
+        cost: palette[0],
+        requests: palette[3],
+        input: palette[0],
+        output: palette[3],
+        latency: palette[3]
+      },
       success: cssVar('--success', '#2f9e63'),
       warning: cssVar('--warning', '#b7791f'),
       error: cssVar('--error', '#e5484d'),

@@ -1,6 +1,13 @@
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { Link } from 'react-router-dom'
 import { RefreshCw } from 'lucide-react'
+import { ChartCard } from '@/components/ChartCard'
+import {
+  buildCostTrendOption,
+  buildTokenTrendOption,
+  buildTrendSeries
+} from '@/components/chartTrends'
 import { useChartTheme } from '@/components/chartTheme'
 import type { EChartOption } from '@/components/EChart'
 import { PageLoadingState, PageState } from '@/components/PageState'
@@ -18,7 +25,6 @@ import {
 } from '@/components/ui/table'
 import { useApiQuery } from '@/hooks/useApiQuery'
 import { cn } from '@/lib/utils'
-import { ChartCard } from '@/pages/dashboard/DashboardSections'
 import type { DailyMetric, ModelUsageMetric, OverviewStats } from '@/pages/dashboard/types'
 import { formatNumber } from '@/pages/logs/utils'
 import { queryKeys } from '@/services/queryKeys'
@@ -26,9 +32,11 @@ import {
   type DimensionUsageMetric,
   type UsageDimensionId,
   type UsagePage,
+  type UsageTotalsSummary,
   statsApi
 } from '@/services/stats'
 import { formatCost } from '@/utils/currency'
+import { logsScopeHref, modelDetailHref, usageWindowRange } from '@/utils/workspaceLinks'
 
 type WindowKey = '1d' | '7d' | '30d'
 
@@ -86,6 +94,144 @@ function ShareBar({ ratio }: { ratio: number | null }) {
   )
 }
 
+/**
+ * Top cost sources, ranked inside the same window and with the same
+ * full-window denominator as the model table. Rows link to logs with the
+ * window and entity already selected; the remainder is one auditable "Other"
+ * row rather than a second fake ranking.
+ */
+function CostSourcesPanel({
+  currency,
+  error,
+  loading,
+  models,
+  onRetry,
+  range,
+  totals
+}: {
+  currency?: string | null
+  error?: string | null
+  loading?: boolean
+  models: ModelUsageMetric[]
+  onRetry: () => void
+  range: { from: string; to: string }
+  totals?: UsageTotalsSummary
+}) {
+  const { t } = useTranslation()
+  const totalCost = totals?.totalCost ?? null
+  const top = models
+    .filter((item) => item.cost !== null && (item.cost ?? 0) > 0)
+    .slice(0, 5)
+  const shownCost = top.reduce((sum, item) => sum + (item.cost ?? 0), 0)
+  const otherCount = Math.max(0, (totals?.totalGroupCount ?? models.length) - top.length)
+  const otherCost = totalCost !== null ? Math.max(0, totalCost - shownCost) : null
+  const unpriced = totals?.unpricedRequests ?? 0
+  const shareOf = (cost: number | null) =>
+    cost !== null && totalCost !== null && totalCost > 0
+      ? Math.min(1, cost / totalCost)
+      : null
+
+  return (
+    <Card variant="solid" data-testid="usage-cost-sources" className="h-full">
+      <CardContent className="pt-5">
+        <div className="mb-3 flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <p className="text-sm font-semibold">{t('usage.insight.title')}</p>
+            <p className="mt-0.5 text-xs text-muted-foreground/70">
+              {t('usage.insight.description')}
+            </p>
+          </div>
+          {totalCost !== null && totalCost > 0 ? (
+            <span className="shrink-0 text-sm font-semibold tabular-nums">
+              {formatCost(totalCost, currency)}
+            </span>
+          ) : null}
+        </div>
+
+        {loading ? (
+          <PageLoadingState compact label={t('common.loadingShort')} />
+        ) : error ? (
+          <PageState
+            inline
+            icon={<RefreshCw className="h-4 w-4" />}
+            title={t('usage.insight.error')}
+            description={error}
+            action={
+              <Button variant="outline" size="sm" onClick={onRetry}>
+                {t('common.actions.retry')}
+              </Button>
+            }
+          />
+        ) : top.length === 0 ? (
+          <PageState
+            inline
+            title={t('usage.insight.empty')}
+            description={
+              unpriced > 0
+                ? t('usage.insight.unpricedOnly', { count: unpriced })
+                : t('usage.insight.emptyHint')
+            }
+          />
+        ) : (
+          <div className="divide-y divide-border/50">
+            {top.map((item) => {
+              const share = shareOf(item.cost)
+              return (
+                <Link
+                  key={`${item.provider}/${item.model}`}
+                  to={logsScopeHref({ provider: item.provider, model: item.model, ...range })}
+                  data-testid={`usage-cost-source-${item.provider}:${item.model}`}
+                  data-share={share !== null ? share.toFixed(4) : undefined}
+                  className="block rounded-sm py-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <div className="flex items-baseline justify-between gap-3">
+                    <span className="min-w-0 truncate text-sm font-medium text-foreground">
+                      {item.model}
+                    </span>
+                    <span className="shrink-0 text-sm font-semibold tabular-nums">
+                      {formatCost(item.cost, currency)}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 flex items-center justify-between gap-3 text-[11px] text-muted-foreground">
+                    <span className="min-w-0 truncate font-mono">{item.provider}</span>
+                    <span className="shrink-0 tabular-nums">{percent(share)}</span>
+                  </div>
+                  <ShareBar ratio={share} />
+                </Link>
+              )
+            })}
+            {otherCount > 0 && otherCost !== null && otherCost > 0 ? (
+              <div data-testid="usage-cost-source-other" className="py-2">
+                <div className="flex items-baseline justify-between gap-3">
+                  <span className="min-w-0 truncate text-sm text-muted-foreground">
+                    {t('usage.insight.other', { count: otherCount })}
+                  </span>
+                  <span className="shrink-0 text-sm font-semibold tabular-nums">
+                    {formatCost(otherCost, currency)}
+                  </span>
+                </div>
+                <div className="mt-0.5 text-[11px] tabular-nums text-muted-foreground">
+                  {percent(shareOf(otherCost))}
+                </div>
+                <ShareBar ratio={shareOf(otherCost)} />
+              </div>
+            ) : null}
+          </div>
+        )}
+
+        {unpriced > 0 && top.length > 0 ? (
+          <p
+            className="mt-2 text-[11px] leading-relaxed text-muted-foreground"
+            data-testid="usage-cost-sources-unpriced"
+          >
+            {t('usage.insight.unpriced', { count: unpriced })}
+          </p>
+        ) : null}
+      </CardContent>
+    </Card>
+  )
+}
+
 export default function UsagePage() {
   const { t } = useTranslation()
   const chart = useChartTheme()
@@ -93,6 +239,8 @@ export default function UsagePage() {
   const [trendMode, setTrendMode] = useState<TrendMode>('cost')
   const [dimension, setDimension] = useState<UsageDimensionId>('providers')
   const days = WINDOW_DAYS[windowKey]
+  // Drill-downs carry the same local-day window that produced the numbers.
+  const windowRange = usageWindowRange(days)
 
   const overviewQuery = useApiQuery<OverviewStats>(
     queryKeys.stats.overviewWindow(days),
@@ -103,7 +251,7 @@ export default function UsagePage() {
     statsApi.dailyRequest({ days })
   )
   const modelsQuery = useApiQuery<UsagePage<ModelUsageMetric>>(
-    queryKeys.stats.model(days, 50),
+    queryKeys.stats.model(days, 50, 'all', 'ranked'),
     statsApi.modelRequest({ days, limit: 50, sort: 'cost', withTotals: true })
   )
   const dimensionQuery = useApiQuery<UsagePage<DimensionUsageMetric>>(
@@ -126,99 +274,49 @@ export default function UsagePage() {
   const totalModelGroups = modelTotals?.totalGroupCount ?? models.length
   const modelCostDenominator = modelTotals?.totalCost ?? windowStats?.cost ?? null
 
+  const trend = useMemo(() => buildTrendSeries(daily), [daily])
+  const trendSparse = daily.length <= 1
+  // Cost mode with traffic but no matched price would draw an empty axis; say
+  // so explicitly instead of implying the window had no requests.
+  const costTrendEmpty =
+    trendMode === 'cost' && daily.length > 0 && daily.every((item) => item.cost === null)
+
   const trendOption = useMemo<EChartOption>(() => {
-    const costLabel = t('usage.trend.seriesCost')
-    const requestLabel = t('usage.trend.seriesRequests')
-    const inputLabel = t('usage.trend.seriesInput')
-    const outputLabel = t('usage.trend.seriesOutput')
-    const dates = daily.map((item) => item.date.slice(5))
-    const axisBase = {
-      axisLabel: { color: chart.axis },
-      axisLine: { lineStyle: { color: chart.splitLine } }
-    }
-
     if (trendMode === 'tokens') {
-      return {
-        ...chart.base,
-        color: chart.palette,
-        tooltip: { trigger: 'axis', ...chart.base.tooltip },
-        legend: { data: [inputLabel, outputLabel], ...chart.base.legend },
-        grid: chart.base.grid,
-        xAxis: { type: 'category', data: dates, ...axisBase },
-        yAxis: {
-          type: 'value',
-          name: t('usage.trend.axisTokens'),
-          nameTextStyle: { color: chart.axis },
-          axisLabel: { color: chart.axis },
-          splitLine: { lineStyle: { color: chart.splitLine } }
-        },
-        series: [
-          {
-            name: inputLabel,
-            type: 'line',
-            smooth: true,
-            showSymbol: daily.length <= 1,
-            data: daily.map((item) => item.inputTokens),
-            itemStyle: { color: chart.palette[1] },
-            lineStyle: { width: 2 }
-          },
-          {
-            name: outputLabel,
-            type: 'line',
-            smooth: true,
-            showSymbol: daily.length <= 1,
-            data: daily.map((item) => item.outputTokens),
-            itemStyle: { color: chart.palette[2] },
-            lineStyle: { width: 2 }
-          }
-        ]
-      }
+      return buildTokenTrendOption({
+        chart,
+        daily,
+        inputLabel: t('usage.trend.seriesInput'),
+        outputLabel: t('usage.trend.seriesOutput'),
+        axisLabel: t('usage.trend.axisTokens')
+      })
     }
-
-    return {
-      ...chart.base,
-      color: chart.palette,
-      tooltip: { trigger: 'axis', ...chart.base.tooltip },
-      legend: { data: [costLabel, requestLabel], ...chart.base.legend },
-      grid: chart.base.grid,
-      xAxis: { type: 'category', data: dates, ...axisBase },
-      yAxis: [
-        {
-          type: 'value',
-          name: currency ?? t('usage.trend.axisCost'),
-          nameTextStyle: { color: chart.axis },
-          axisLabel: { color: chart.axis },
-          splitLine: { lineStyle: { color: chart.splitLine } }
-        },
-        {
-          type: 'value',
-          name: requestLabel,
-          nameTextStyle: { color: chart.axis },
-          axisLabel: { color: chart.axis },
-          splitLine: { show: false }
-        }
-      ],
-      series: [
-        {
-          name: costLabel,
-          type: 'bar',
-          data: daily.map((item) => item.cost),
-          itemStyle: { color: chart.palette[0], borderRadius: [4, 4, 0, 0] },
-          barMaxWidth: 24
-        },
-        {
-          name: requestLabel,
-          type: 'line',
-          yAxisIndex: 1,
-          smooth: true,
-          showSymbol: daily.length <= 1,
-          data: daily.map((item) => item.requestCount),
-          itemStyle: { color: chart.palette[1] },
-          lineStyle: { width: 2 }
-        }
-      ]
-    }
+    return buildCostTrendOption({
+      chart,
+      daily,
+      costLabel: t('usage.trend.seriesCost'),
+      requestLabel: t('usage.trend.seriesRequests'),
+      currencyLabel: currency
+    })
   }, [chart, currency, daily, t, trendMode])
+
+  const trendSummary = useMemo(() => {
+    if (daily.length === 0) return undefined
+    const requests = daily.reduce((sum, item) => sum + item.requestCount, 0)
+    const priced = daily
+      .map((item) => item.cost)
+      .filter((value): value is number => value !== null)
+    const cost = priced.length > 0 ? priced.reduce((sum, value) => sum + value, 0) : null
+    const values = {
+      days: trend.observed,
+      gaps: trend.gaps,
+      requests: formatNumber(requests),
+      cost: formatCost(cost, currency)
+    }
+    return trend.gaps > 0
+      ? t('usage.trend.summary', values)
+      : t('usage.trend.summaryNoGaps', values)
+  }, [currency, daily, t, trend])
 
   const refreshAll = () => {
     void overviewQuery.refetch()
@@ -341,29 +439,50 @@ export default function UsagePage() {
             />
           </div>
 
-          <div data-testid="usage-trend">
-            <ChartCard
-              title={t('usage.trend.title')}
-              description={
-                trendMode === 'cost'
-                  ? t('usage.trend.costDescription')
-                  : t('usage.trend.tokensDescription')
-              }
-              loading={dailyQuery.isPending}
-              empty={daily.length === 0}
-              emptyText={t('usage.trend.empty')}
-              option={trendOption}
-              actions={
-                <SegmentedControl<TrendMode>
-                  value={trendMode}
-                  onChange={setTrendMode}
-                  aria-label={t('usage.trend.modeLabel')}
-                  options={[
-                    { value: 'cost', label: t('usage.trend.modeCost') },
-                    { value: 'tokens', label: t('usage.trend.modeTokens') }
-                  ]}
-                />
-              }
+          <div
+            className="grid items-start gap-4 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]"
+            data-testid="usage-insight-grid"
+          >
+            <div data-testid="usage-trend">
+              <ChartCard
+                testId="usage-trend-card"
+                variant="compact"
+                title={t('usage.trend.title')}
+                description={
+                  trendMode === 'cost'
+                    ? t('usage.trend.costDescription')
+                    : t('usage.trend.tokensDescription')
+                }
+                loading={dailyQuery.isPending}
+                empty={daily.length === 0 || costTrendEmpty}
+                emptyText={
+                  daily.length === 0 ? t('usage.trend.empty') : t('usage.trend.emptyCost')
+                }
+                summary={trendSummary}
+                sparse={trendSparse}
+                sparseText={t('usage.trend.sparseOneDay')}
+                option={trendOption}
+                actions={
+                  <SegmentedControl<TrendMode>
+                    value={trendMode}
+                    onChange={setTrendMode}
+                    aria-label={t('usage.trend.modeLabel')}
+                    options={[
+                      { value: 'cost', label: t('usage.trend.modeCost') },
+                      { value: 'tokens', label: t('usage.trend.modeTokens') }
+                    ]}
+                  />
+                }
+              />
+            </div>
+            <CostSourcesPanel
+              models={models}
+              totals={modelTotals}
+              currency={currency}
+              loading={modelsQuery.isPending}
+              error={modelsQuery.isError ? (modelsQuery.error?.message ?? '') : null}
+              onRetry={() => void modelsQuery.refetch()}
+              range={windowRange}
             />
           </div>
 
@@ -439,6 +558,25 @@ export default function UsagePage() {
                                   <span className="font-mono text-[11px] text-muted-foreground">
                                     {item.provider}
                                   </span>
+                                  <span className="mt-1 flex flex-wrap gap-2 text-[11px]">
+                                    <Link
+                                      to={logsScopeHref({
+                                        provider: item.provider,
+                                        model: item.model,
+                                        ...windowRange
+                                      })}
+                                      data-testid={`usage-model-requests-${item.provider}:${item.model}`}
+                                      className="rounded-sm text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                    >
+                                      {t('usage.models.viewRequests')}
+                                    </Link>
+                                    <Link
+                                      to={modelDetailHref(item.provider, item.model)}
+                                      className="rounded-sm text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                    >
+                                      {t('usage.models.modelDetail')}
+                                    </Link>
+                                  </span>
                                 </div>
                               </TableCell>
                               <TableCell className="text-right tabular-nums">
@@ -508,6 +646,24 @@ export default function UsagePage() {
                               {t('usage.models.columns.cacheRead')}{' '}
                               {formatNumber(item.cacheReadTokens)}
                             </span>
+                          </div>
+                          <div className="flex flex-wrap gap-3 text-[11px]">
+                            <Link
+                              to={logsScopeHref({
+                                provider: item.provider,
+                                model: item.model,
+                                ...windowRange
+                              })}
+                              className="text-primary hover:underline"
+                            >
+                              {t('usage.models.viewRequests')}
+                            </Link>
+                            <Link
+                              to={modelDetailHref(item.provider, item.model)}
+                              className="text-primary hover:underline"
+                            >
+                              {t('usage.models.modelDetail')}
+                            </Link>
                           </div>
                         </div>
                       )
@@ -602,7 +758,24 @@ export default function UsagePage() {
                               : null
                           return (
                             <TableRow key={row.key}>
-                              <TableCell className="font-medium">{row.key}</TableCell>
+                              <TableCell className="font-medium">
+                                <Link
+                                  to={logsScopeHref({
+                                    ...(dimension === 'providers'
+                                      ? { provider: row.key }
+                                      : dimension === 'endpoints'
+                                        ? { endpoint: row.key }
+                                        : { clientKind: row.key }),
+                                    ...windowRange
+                                  })}
+                                  data-testid={`usage-dimension-requests-${row.key}`}
+                                  title={t('usage.dimensions.viewRequests')}
+                                  aria-label={t('usage.dimensions.viewRequests')}
+                                  className="rounded-sm text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                >
+                                  {row.key}
+                                </Link>
+                              </TableCell>
                               <TableCell className="text-right tabular-nums">
                                 <div>{formatNumber(row.requests)}</div>
                                 <div className="text-[11px] text-muted-foreground">
@@ -643,7 +816,22 @@ export default function UsagePage() {
                       return (
                         <div key={row.key} className="space-y-1.5 py-3">
                           <div className="flex items-center justify-between gap-2">
-                            <span className="min-w-0 truncate font-medium">{row.key}</span>
+                            <Link
+                              to={logsScopeHref({
+                                ...(dimension === 'providers'
+                                  ? { provider: row.key }
+                                  : dimension === 'endpoints'
+                                    ? { endpoint: row.key }
+                                    : { clientKind: row.key }),
+                                ...windowRange
+                              })}
+                              data-testid={`usage-dimension-requests-mobile-${row.key}`}
+                              title={t('usage.dimensions.viewRequests')}
+                              aria-label={t('usage.dimensions.viewRequests')}
+                              className="min-w-0 truncate font-medium text-primary hover:underline"
+                            >
+                              {row.key}
+                            </Link>
                             <span className="shrink-0 text-sm font-semibold tabular-nums">
                               {formatCost(row.cost, currency)}
                             </span>

@@ -102,6 +102,29 @@ export async function seedHistoricalTraffic(harness: GatewayHarness): Promise<vo
 }
 
 /**
+ * Appends one minimal unpriced row per backdated day. Used by window tests
+ * that need observed days separated by gaps (the stats API only returns days
+ * with rows, so an unfilled day must stay absent rather than become 0).
+ */
+export function seedBackdatedUsageRows(harness: GatewayHarness, daysAgoList: number[]): void {
+  const dbPath = path.join(harness.tempHome, '.cc-gw', 'data', 'gateway.db')
+  const rows = daysAgoList.map((days) => {
+    const date = new Date()
+    date.setDate(date.getDate() - days)
+    date.setHours(12, 0, 0, 0)
+    return `(${date.getTime()},'openai','stub','stub-model',200,100,10,0,0,'codex-cli/1.2',0,120)`
+  })
+  execFileSync('sqlite3', [
+    dbPath,
+    `PRAGMA busy_timeout=5000;
+     INSERT INTO request_logs
+       (timestamp, endpoint, provider, model, status_code, input_tokens, output_tokens,
+        cache_read_tokens, cache_creation_tokens, client_kind, stream, latency_ms)
+     VALUES ${rows.join(',\n')};`
+  ])
+}
+
+/**
  * Pins the measured timing columns to fixed values. Real measurements vary by a
  * few milliseconds per run; in the narrow log cards those numbers share a
  * `flex-wrap` row, so a wider value can flip the row onto an extra line and

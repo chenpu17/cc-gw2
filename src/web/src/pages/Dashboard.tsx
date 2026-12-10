@@ -171,12 +171,15 @@ export default function DashboardPage() {
             )}
           >
             <TrendChart
-              empty={!state.daily.length}
+              empty={state.trendEmpty}
+              emptyText={state.trendEmptyText}
               loading={state.summaryPending}
               option={state.trendOption}
               mode={state.trendMode}
               onModeChange={state.setTrendMode}
               tokensTotal={state.trendTokensTotal}
+              summary={state.trendSummary}
+              sparse={state.trendSparse}
             />
 
             {/* 4 — recent upstream observations (request samples, not health) */}

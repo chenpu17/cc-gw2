@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { type EChartOption } from '@/components/EChart'
+import {
+  buildCostTrendOption,
+  buildTokenTrendOption,
+  buildTrafficTrendOption,
+  buildTrendSeries
+} from '@/components/chartTrends'
 import { useChartTheme } from '@/components/chartTheme'
 import { useApiQuery } from '@/hooks/useApiQuery'
 import { useEventStream } from '@/hooks/useEventStream'
@@ -16,6 +22,8 @@ import { storageKeys } from '@/services/storageKeys'
 import type { ApiKeySummary, ApiKeyUsageMetric } from '@/types/apiKeys'
 import type { CustomEndpointsResponse } from '@/types/endpoints'
 import type { EndpointRoutingConfig, GatewayConfig } from '@/types/providers'
+import { formatCost } from '@/utils/currency'
+import { formatNumber } from '@/pages/logs/utils'
 import {
   LIVE_REFRESH_MS,
   TREND_REFRESH_MS,
@@ -213,165 +221,44 @@ export function useDashboardPageState() {
     storageKeys.dashboard.trendMode,
     'tokens'
   )
-  const trafficTrendOption = useMemo<EChartOption>(() => {
-    const requestLabel = t('dashboard.charts.barRequests')
-    const latencyLabel = t('dashboard.charts.latencyLabel')
+  const trafficTrendOption = useMemo(
+    () =>
+      buildTrafficTrendOption({
+        chart,
+        daily,
+        requestLabel: t('dashboard.charts.barRequests'),
+        latencyLabel: t('dashboard.charts.latencyLabel')
+      }),
+    [daily, chart, t]
+  )
 
-    return {
-      ...chart.base,
-      color: chart.palette,
-      tooltip: { trigger: 'axis', ...chart.base.tooltip },
-      legend: { data: [requestLabel, latencyLabel], ...chart.base.legend },
-      grid: chart.base.grid,
-      xAxis: {
-        type: 'category',
-        data: daily.map((item) => item.date.slice(5)),
-        axisLabel: { color: chart.axis },
-        axisLine: { lineStyle: { color: chart.splitLine } }
-      },
-      yAxis: [
-        {
-          type: 'value',
-          name: requestLabel,
-          nameTextStyle: { color: chart.axis },
-          axisLabel: { color: chart.axis },
-          splitLine: { lineStyle: { color: chart.splitLine } }
-        },
-        {
-          type: 'value',
-          name: latencyLabel,
-          nameTextStyle: { color: chart.axis },
-          axisLabel: { color: chart.axis },
-          splitLine: { show: false }
-        }
-      ],
-      series: [
-        {
-          name: requestLabel,
-          type: 'bar',
-          data: daily.map((item) => item.requestCount),
-          itemStyle: { color: chart.palette[0], borderRadius: [4, 4, 0, 0] },
-          barMaxWidth: 24
-        },
-        {
-          name: latencyLabel,
-          type: 'line',
-          yAxisIndex: 1,
-          smooth: true,
-          showSymbol: false,
-          data: daily.map((item) => Math.round(item.avgLatencyMs)),
-          itemStyle: { color: chart.palette[3] },
-          lineStyle: { width: 2 }
-        }
-      ]
-    }
-  }, [daily, chart, t])
+  // Cost mode uses the shared grammar: accent cost bars on the left axis and a
+  // neutral request line on the right, never a smoothed cost line.
+  const costTrendOption = useMemo(
+    () =>
+      buildCostTrendOption({
+        chart,
+        daily,
+        costLabel: t('dashboard.charts.costLabel'),
+        requestLabel: t('dashboard.charts.barRequests'),
+        currencyLabel: overview?.costCurrency
+      }),
+    [daily, chart, t, overview?.costCurrency]
+  )
 
-  // 成本模式：请求量淡化为背景柱，成本折线走第二轴。未计价日为 null，
-  // 折线自然断开 —— 与「null 表示未计价而非 0」的口径一致。
-  const costTrendOption = useMemo<EChartOption>(() => {
-    const requestLabel = t('dashboard.charts.barRequests')
-    const costLabel = t('dashboard.charts.costLabel')
-
-    return {
-      ...chart.base,
-      color: chart.palette,
-      tooltip: { trigger: 'axis', ...chart.base.tooltip },
-      legend: { data: [requestLabel, costLabel], ...chart.base.legend },
-      grid: chart.base.grid,
-      xAxis: {
-        type: 'category',
-        data: daily.map((item) => item.date.slice(5)),
-        axisLabel: { color: chart.axis },
-        axisLine: { lineStyle: { color: chart.splitLine } }
-      },
-      yAxis: [
-        {
-          type: 'value',
-          name: requestLabel,
-          nameTextStyle: { color: chart.axis },
-          axisLabel: { color: chart.axis },
-          splitLine: { lineStyle: { color: chart.splitLine } }
-        },
-        {
-          type: 'value',
-          name: costLabel,
-          nameTextStyle: { color: chart.axis },
-          axisLabel: { color: chart.axis },
-          splitLine: { show: false }
-        }
-      ],
-      series: [
-        {
-          name: requestLabel,
-          type: 'bar',
-          data: daily.map((item) => item.requestCount),
-          itemStyle: { color: chart.palette[0], opacity: 0.35, borderRadius: [4, 4, 0, 0] },
-          barMaxWidth: 24
-        },
-        {
-          name: costLabel,
-          type: 'line',
-          yAxisIndex: 1,
-          smooth: true,
-          showSymbol: false,
-          data: daily.map((item) => item.cost),
-          itemStyle: { color: chart.palette[1] },
-          lineStyle: { width: 2 }
-        }
-      ]
-    }
-  }, [daily, chart, t])
-
-  // Tokens 模式：输入/输出两条折线共用 Tokens 单位，直接复用 daily 聚合。
-  const tokensTrendOption = useMemo<EChartOption>(() => {
-    const inputLabel = t('dashboard.charts.lineInput')
-    const outputLabel = t('dashboard.charts.lineOutput')
-    const tokensLabel = t('dashboard.charts.axisTokens')
-
-    return {
-      ...chart.base,
-      color: chart.palette,
-      tooltip: { trigger: 'axis', ...chart.base.tooltip },
-      legend: { data: [inputLabel, outputLabel], ...chart.base.legend },
-      grid: chart.base.grid,
-      xAxis: {
-        type: 'category',
-        data: daily.map((item) => item.date.slice(5)),
-        axisLabel: { color: chart.axis },
-        axisLine: { lineStyle: { color: chart.splitLine } }
-      },
-      yAxis: {
-        type: 'value',
-        name: tokensLabel,
-        nameTextStyle: { color: chart.axis },
-        axisLabel: { color: chart.axis },
-        splitLine: { lineStyle: { color: chart.splitLine } }
-      },
-      series: [
-        {
-          name: inputLabel,
-          type: 'line',
-          smooth: true,
-          // A single day has no segment to draw; keep its symbol so the
-          // default tokens view never looks empty on a fresh install.
-          showSymbol: daily.length <= 1,
-          data: daily.map((item) => item.inputTokens),
-          itemStyle: { color: chart.palette[1] },
-          lineStyle: { width: 2 }
-        },
-        {
-          name: outputLabel,
-          type: 'line',
-          smooth: true,
-          showSymbol: daily.length <= 1,
-          data: daily.map((item) => item.outputTokens),
-          itemStyle: { color: chart.palette[2] },
-          lineStyle: { width: 2 }
-        }
-      ]
-    }
-  }, [daily, chart, t])
+  // Tokens mode: input is the accent solid line, output is the neutral dashed
+  // line with triangle markers, so the two series never rely on close hues.
+  const tokensTrendOption = useMemo(
+    () =>
+      buildTokenTrendOption({
+        chart,
+        daily,
+        inputLabel: t('dashboard.charts.lineInput'),
+        outputLabel: t('dashboard.charts.lineOutput'),
+        axisLabel: t('dashboard.charts.axisTokens')
+      }),
+    [daily, chart, t]
+  )
 
   const trendOption = trendMode === 'cost'
     ? costTrendOption
@@ -386,6 +273,36 @@ export function useDashboardPageState() {
     }),
     [daily]
   )
+
+  const trendSeries = useMemo(() => buildTrendSeries(daily), [daily])
+  const trendSparse = daily.length <= 1
+  // Cost mode with traffic but no matched price would draw an empty axis; say
+  // so explicitly instead of implying the window had no requests.
+  const trendEmpty =
+    daily.length === 0 ||
+    (trendMode === 'cost' && daily.every((item) => item.cost === null))
+  const trendEmptyText =
+    daily.length === 0 ? undefined : t('dashboard.charts.emptyCost')
+
+  const trendSummary = useMemo(() => {
+    if (daily.length === 0) return undefined
+    const requests = daily.reduce((sum, item) => sum + item.requestCount, 0)
+    const priced = daily
+      .map((item) => item.cost)
+      .filter((value): value is number => value !== null)
+    const cost = priced.length > 0 ? priced.reduce((sum, value) => sum + value, 0) : null
+    const values = {
+      days: trendSeries.observed,
+      gaps: trendSeries.gaps,
+      requests: formatNumber(requests),
+      cost: formatCost(cost, overview?.costCurrency),
+      input: formatNumber(trendTokensTotal.input),
+      output: formatNumber(trendTokensTotal.output)
+    }
+    return trendSeries.gaps > 0
+      ? t('dashboard.charts.trendSummary', values)
+      : t('dashboard.charts.trendSummaryNoGaps', values)
+  }, [daily, overview?.costCurrency, t, trendSeries, trendTokensTotal])
 
   const buildModelBarOption = useCallback(
     (
@@ -531,6 +448,10 @@ export function useDashboardPageState() {
     setTrendMode,
     trendOption,
     trendTokensTotal,
+    trendSummary,
+    trendSparse,
+    trendEmpty,
+    trendEmptyText,
     ttftOption,
     tpotOption,
     usageDimension,

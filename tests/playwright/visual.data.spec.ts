@@ -211,6 +211,69 @@ test('@data usage with populated traffic', async ({ page }) => {
   await expectPageSnapshot(page, 'data-usage.png', { fullPage: true })
 })
 
+test('@data usage first screen pairs KPIs with cost sources at 1280x800', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop-zh', 'desktop first-screen capture')
+  const settled = page
+    .waitForResponse((response) => new URL(response.url()).pathname === '/api/stats/overview', {
+      timeout: 15_000
+    })
+    .catch(() => null)
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await gotoPage(page, '/ui/usage')
+  await settled
+
+  // The insight grid is 2:1 at xl: the compact trend and the cost sources
+  // share the first screen, so cost attribution no longer sits below a chart.
+  const kpis = await page.getByTestId('usage-kpis').boundingBox()
+  const source = page.locator('[data-testid^="usage-cost-source-"]').first()
+  await expect(source).toBeVisible()
+  const sourceBox = await source.boundingBox()
+  expect(kpis).not.toBeNull()
+  expect(sourceBox).not.toBeNull()
+  expect(kpis!.y).toBeLessThan(sourceBox!.y)
+  expect(sourceBox!.y + sourceBox!.height).toBeLessThanOrEqual(800)
+
+  await page.waitForTimeout(1200)
+  await hideVolatileVisualValues(page)
+  await expectPageSnapshot(page, 'data-usage-1280.png')
+})
+
+test('@data usage cost sources use the full-window denominator', async ({ page, request }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop-zh', 'one API assertion per matrix is enough')
+  const models = await (
+    await request.get(
+      `${harness.baseUrl()}/api/stats/model?days=7&limit=50&sort=cost&withTotals=1`
+    )
+  ).json()
+  const priced = models.items
+    .filter((item: { cost: number | null }) => item.cost !== null && item.cost > 0)
+    .slice(0, 5)
+  expect(priced.length).toBeGreaterThan(1)
+
+  await gotoPage(page, '/ui/usage')
+  const panel = page.getByTestId('usage-cost-sources')
+  await expect(panel).toBeVisible()
+  await expect(panel.getByTestId('usage-cost-source-other')).toBeVisible()
+  await expect(panel.getByTestId('usage-cost-sources-unpriced')).toBeVisible()
+
+  // Shares are computed against every priced model in the window, not the
+  // visible top five; the server already aggregates before truncation.
+  for (const item of priced) {
+    await expect(
+      page.getByTestId(`usage-cost-source-${item.provider}:${item.model}`)
+    ).toHaveAttribute('data-share', (item.cost / models.totals.totalCost).toFixed(4))
+  }
+
+  const rendered = await page
+    .locator('[data-testid^="usage-cost-source-"]')
+    .evaluateAll((rows) => rows.map((row) => row.getAttribute('data-testid')))
+  expect(rendered.slice(0, priced.length)).toEqual(
+    priced.map((item: { provider: string; model: string }) =>
+      `usage-cost-source-${item.provider}:${item.model}`
+    )
+  )
+})
+
 test('@data events with seeded entries', async ({ page, request }) => {
   // Traffic requests only record *request logs*; gateway events come from
   // system actions. Without this seed the page renders its empty state, so
@@ -255,6 +318,36 @@ test('@data failed log opens the inspector with the upstream cause', async ({ pa
 
   await expect(page.getByTestId('log-details-inspector')).toBeVisible()
   await expect(page.getByTestId('log-error-summary')).toContainText('fixture upstream')
+})
+
+test('@data long model ids keep every catalog column visible at 1280', async (
+  { page },
+  testInfo
+) => {
+  test.skip(testInfo.project.name !== 'desktop-zh', 'layout assertion runs once')
+
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await openModels(page)
+  await expect(page.getByTestId('models-workspace-grid')).toHaveAttribute(
+    'data-detail-open',
+    'false'
+  )
+
+  const overflow = await page.getByTestId('models-table').evaluate((table) => {
+    const container = table.parentElement as HTMLElement
+    return container.scrollWidth - container.clientWidth
+  })
+  expect(overflow, 'catalog overflows at 1280px without a detail panel').toBeLessThanOrEqual(1)
+  await expect(page.getByRole('columnheader', { name: '成本' })).toBeInViewport()
+
+  await page.getByTestId('model-row-legacy-lab:internal-legacy-rerank-bge-m3-2023-06').click()
+  await expect(page.getByTestId('models-detail')).toContainText(
+    'internal-legacy-rerank-bge-m3-2023-06'
+  )
+  await page.getByRole('button', { name: '关闭详情' }).click()
+  // Closing the panel gives the width back instead of leaving an empty column.
+  await expect(page.getByTestId('models-detail-column')).toHaveCount(0)
+  await expect(page.getByRole('columnheader', { name: '成本' })).toBeInViewport()
 })
 
 test('@data model detail exposes seeded routing references', async ({ page }, testInfo) => {

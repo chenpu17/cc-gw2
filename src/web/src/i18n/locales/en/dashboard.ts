@@ -97,7 +97,14 @@ export default {
     tpotEmpty: 'No TPOT data available.',
     ttftAxis: 'TTFT (ms)',
     tpotAxis: 'TPOT (ms/token)',
-    empty: 'No data'
+    empty: 'No data',
+    emptyCost: 'Requests exist in this window but none are priced',
+    sparseOneDay:
+      'Only one day with data: the data point stays visible until a second day arrives.',
+    trendSummary:
+      'Data days: {{days}} ({{gaps}} missing, left blank), requests: {{requests}}, cost: {{cost}}, input {{input}} tokens, output {{output}} tokens.',
+    trendSummaryNoGaps:
+      'Data days: {{days}}, requests: {{requests}}, cost: {{cost}}, input {{input}} tokens, output {{output}} tokens.'
   },
   insights: {
     totalRequests: 'Requests in range',

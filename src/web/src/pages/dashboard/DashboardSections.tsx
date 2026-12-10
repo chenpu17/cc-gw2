@@ -2,6 +2,7 @@ import { useTranslation } from 'react-i18next'
 import { Activity, AlertTriangle, BarChart3, CheckCircle2 } from 'lucide-react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { Link } from 'react-router-dom'
+import { ChartCard } from '@/components/ChartCard'
 import { EChart, echarts, type EChartOption } from '@/components/EChart'
 import { PageSection } from '@/components/PageSection'
 import { PageLoadingState, PageState } from '@/components/PageState'
@@ -27,6 +28,7 @@ import type { DimensionUsageMetric } from '@/services/stats'
 import { getLogStatusMeta } from '@/pages/logs/utils'
 import { formatCost } from '@/utils/currency'
 import { formatTime, formatTimestamp } from '@/utils/date'
+import { logsScopeHref } from '@/utils/workspaceLinks'
 import { type UsageDistributionTab, USAGE_WINDOW_DAYS } from './useDashboardPageState'
 import {
   formatByteRate,
@@ -154,11 +156,10 @@ function eventLevelBadge(level: GatewayEvent['level']) {
  * from a scoped dashboard does not silently widen to all endpoints.
  */
 function logsLink(endpointFilter?: string, status?: 'error'): string {
-  const params = new URLSearchParams()
-  if (endpointFilter && endpointFilter !== 'all') params.set('endpoint', endpointFilter)
-  if (status) params.set('status', status)
-  const query = params.toString()
-  return query ? `/logs?${query}` : '/logs'
+  return logsScopeHref({
+    endpoint: endpointFilter && endpointFilter !== 'all' ? endpointFilter : undefined,
+    status
+  })
 }
 
 /** Today band — cost-first order: cost, success rate, input/output tokens,
@@ -607,18 +608,24 @@ export function ProviderObservations({ records }: { records: LogRecord[] }) {
  *  switchable via segmented control. */
 export function TrendChart({
   empty,
+  emptyText,
   loading,
   option,
   mode,
   onModeChange,
-  tokensTotal
+  tokensTotal,
+  summary,
+  sparse
 }: {
   empty: boolean
+  emptyText?: string
   loading?: boolean
   option: EChartOption
   mode: TrendMode
   onModeChange: (mode: TrendMode) => void
   tokensTotal?: { input: number; output: number }
+  summary?: string
+  sparse?: boolean
 }) {
   const { t } = useTranslation()
   const tokensTotalText = tokensTotal
@@ -640,7 +647,10 @@ export function TrendChart({
       loading={loading}
       option={option}
       empty={empty}
-      emptyText={t('dashboard.charts.empty')}
+      emptyText={emptyText ?? t('dashboard.charts.empty')}
+      summary={summary}
+      sparse={sparse}
+      sparseText={t('dashboard.charts.sparseOneDay')}
       actions={
         <SegmentedControl
           value={mode}
@@ -1305,49 +1315,3 @@ function InlineChart({
   )
 }
 
-export function ChartCard({
-  description,
-  empty,
-  emptyText,
-  loading,
-  option,
-  title,
-  actions
-}: {
-  description: string
-  empty?: boolean
-  emptyText?: string
-  loading?: boolean
-  option: EChartOption
-  title: string
-  actions?: React.ReactNode
-}) {
-  const { t } = useTranslation()
-
-  return (
-    <Card>
-      <CardContent className="space-y-4 pt-5">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div className="min-w-0">
-            <p className="text-sm font-semibold">{title}</p>
-            <p className="mt-0.5 text-xs text-muted-foreground/70">{description}</p>
-          </div>
-          {actions}
-        </div>
-        {loading ? (
-          <PageLoadingState compact className="min-h-[220px]" label={t('common.loadingShort')} />
-        ) : empty ? (
-          <PageState
-            inline
-            icon={<BarChart3 className="h-3.5 w-3.5" aria-hidden="true" />}
-            title={emptyText ?? t('dashboard.charts.empty')}
-          />
-        ) : (
-          <div className="pt-2">
-            <EChart echarts={echarts} option={option} className="h-[30vh] min-h-[220px] max-h-[340px]" notMerge lazyUpdate />
-          </div>
-        )}
-      </CardContent>
-    </Card>
-  )
-}

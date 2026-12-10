@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 import { setTimeout as delay } from 'node:timers/promises'
+import { seedBackdatedUsageRows } from './data-fixtures'
 import { createGatewayHarness } from './harness'
 
 const harness = createGatewayHarness()
@@ -115,6 +116,17 @@ test('usage workspace renders the window KPIs and model split', async ({ page })
   await expect(modelTable).toContainText('stub-model')
   await expect(modelTable).toContainText('4,096 / 528')
 
+  // Cost mode with no priced rows states the reason instead of drawing an
+  // empty axis, and the insight panel says nothing can be ranked yet.
+  await expect(page.getByTestId('usage-trend-card')).toContainText('没有已计价费用')
+  await expect(page.getByTestId('usage-cost-sources')).toContainText('暂无已计价费用')
+
+  // Token mode still renders the one observed day and explains the sparse
+  // window; the summary is the keyboard/screen-reader equivalent of the chart.
+  await page.getByRole('button', { name: 'Token' }).click()
+  await expect(page.getByTestId('chart-summary')).toContainText('数据日期 1 天')
+  await expect(page.getByTestId('chart-sparse-note')).toBeVisible()
+
   // Switching windows re-queries the same endpoint with the new day count.
   const settled = page
     .waitForResponse(
@@ -130,4 +142,77 @@ test('usage workspace renders the window KPIs and model split', async ({ page })
 
   // Dimension split defaults to providers and follows the same window.
   await expect(page.getByTestId('usage-dimension-table')).toContainText('stub')
+})
+
+test('usage rows drill into the same window and scope in logs', async ({ page }) => {
+  const baseUrl = harness.baseUrl()
+  const localDate = (date: Date) =>
+    `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(
+      date.getDate()
+    ).padStart(2, '0')}`
+  const today = new Date()
+  const weekStart = new Date(today)
+  weekStart.setDate(weekStart.getDate() - 6)
+
+  await page.goto(`${baseUrl}/ui/usage`)
+  const drill = page.getByTestId('usage-model-requests-stub:stub-model').filter({ visible: true })
+  await expect(drill).toHaveAttribute(
+    'href',
+    `/ui/logs?provider=stub&model=stub-model&from=${localDate(weekStart)}&to=${localDate(today)}`
+  )
+
+  await drill.click()
+  await expect(page).toHaveURL(
+    new RegExp(
+      `/ui/logs\\?provider=stub&model=stub-model&from=${localDate(weekStart)}&to=${localDate(today)}$`
+    )
+  )
+  await expect(page.getByText('提供商: Stub Provider')).toBeVisible()
+  await expect(page.getByText('模型 ID: stub-model')).toBeVisible()
+  // The same window that produced the usage numbers: all four fixture requests.
+  await expect(page.locator('tbody tr[data-log-id]')).toHaveCount(4)
+
+  // Dimension rows drill the equivalent scope for their dimension.
+  await page.goto(`${baseUrl}/ui/usage`)
+  await page
+    .getByTestId('usage-dimension-requests-stub')
+    .filter({ visible: true })
+    .click()
+  await expect(page).toHaveURL(
+    new RegExp(`/ui/logs\\?provider=stub&from=${localDate(weekStart)}&to=${localDate(today)}$`)
+  )
+  await expect(page.getByText('提供商: Stub Provider')).toBeVisible()
+  await expect(page.locator('tbody tr[data-log-id]')).toHaveCount(4)
+
+  // The model-details link keeps the entity address shareable too.
+  await page.goto(`${baseUrl}/ui/usage`)
+  await page
+    .getByTestId('usage-model-requests-stub:stub-model')
+    .filter({ visible: true })
+    .locator('..')
+    .getByRole('link', { name: '模型详情' })
+    .click()
+  await expect(page).toHaveURL(/\/ui\/models\?provider=stub&model=stub-model$/)
+  await expect(page.getByTestId('models-detail')).toContainText('stub-model')
+})
+
+test('usage trends keep unobserved days blank instead of drawing zeros', async ({
+  page,
+  request
+}) => {
+  // Two rows 20 and 27 days back: the 30-day window spans 28 calendar days but
+  // only three days were observed, so 25 must stay blank rather than become 0.
+  seedBackdatedUsageRows(harness, [20, 27])
+  const baseUrl = harness.baseUrl()
+
+  await page.goto(`${baseUrl}/ui/usage`)
+  await page.getByRole('button', { name: '近 30 天' }).click()
+  await page.getByRole('button', { name: 'Token' }).click()
+  await expect(page.getByTestId('chart-summary')).toContainText('数据日期 3 天')
+  await expect(page.getByTestId('chart-summary')).toContainText('缺失 25 天')
+
+  // The API itself only reports observed days; the chart pads the axis with
+  // nulls, never with synthetic zero rows.
+  const daily = await (await request.get(`${baseUrl}/api/stats/daily?days=30`)).json()
+  expect(daily).toHaveLength(3)
 })
