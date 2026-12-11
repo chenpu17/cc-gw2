@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useSearchParams } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useApiQuery } from '@/hooks/useApiQuery'
 import type { ModelUsageMetric } from '@/pages/dashboard/types'
 import type { WorkbenchConfigState } from '@/pages/workbench/useWorkbenchConfig'
@@ -35,6 +35,7 @@ const EMPTY_FILTERS: ModelFilters = {
  */
 export function useModelsPageState(base: WorkbenchConfigState) {
   const { t } = useTranslation()
+  const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const providerParam = searchParams.get('provider')
   const modelParam = searchParams.get('model')
@@ -50,6 +51,8 @@ export function useModelsPageState(base: WorkbenchConfigState) {
   const [filters, setFilters] = useState<ModelFilters>(EMPTY_FILTERS)
   const [sortByRequests, setSortByRequests] = useState(false)
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
+  /** The current detail entry was pushed by a row click, not a deep link. */
+  const openedFromListRef = useRef(false)
 
   const updateFilter = useCallback(<K extends keyof ModelFilters>(key: K, value: ModelFilters[K]) => {
     setFilters((previous) => ({ ...previous, [key]: value }))
@@ -82,6 +85,17 @@ export function useModelsPageState(base: WorkbenchConfigState) {
 
   const setSelection = useCallback(
     (key: string | null, options?: { replace?: boolean }) => {
+      // Closing a detail that a row click pushed steps back to the catalog
+      // instead of replacing the entry (which left a same-URL "back" press
+      // that did nothing). Deep links never pushed, so they still close by
+      // replacing the params away.
+      if (key === null && !options?.replace && selectedKey !== null && openedFromListRef.current) {
+        openedFromListRef.current = false
+        setSelectedKey(null)
+        navigate(-1)
+        return
+      }
+      if (key !== null && selectedKey === null) openedFromListRef.current = true
       setSelectedKey(key)
       const row = key ? rows.find((candidate) => candidate.key === key) : null
       setSearchParams(
@@ -95,10 +109,10 @@ export function useModelsPageState(base: WorkbenchConfigState) {
           }
           return next
         },
-        { replace: options?.replace ?? false }
+        { replace: options?.replace ?? (key !== null && selectedKey !== null) }
       )
     },
-    [rows, setSearchParams]
+    [navigate, rows, selectedKey, setSearchParams]
   )
 
   // Drop a selection that disappeared after a config refetch.

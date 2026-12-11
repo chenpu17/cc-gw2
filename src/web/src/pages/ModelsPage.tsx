@@ -103,15 +103,21 @@ export default function ModelsPage() {
             />
           ) : null}
 
-          {/* Full width until a row is selected: reserving the 360px detail
-              column while nothing is selected squeezed TTFT/TPOT/cost out of
-              the 1280–1440 workbench. */}
+          {/* Full width until a row is selected, and side-by-side only when
+              the workbench can actually hold both: a 360px detail plus the
+              table's intrinsic columns needs ~1216px of content width, which
+              a 1280/1440 window with the 236px rail does not have. Squeezing
+              it in pushed TTFT/TPOT/cost behind a horizontal scroll, so below
+              `2xl` the catalog keeps its full width and the detail opens as a
+              right-hand drawer instead. Stacking it under the table would
+              bury the panel below a long catalog and scroll the list out of
+              view. */}
           <div
             data-testid="models-workspace-grid"
             data-detail-open={state.selectedRow ? 'true' : 'false'}
             className={cn(
               'grid items-start gap-4',
-              state.selectedRow && 'lg:grid-cols-[minmax(0,1fr)_360px]'
+              state.selectedRow && '2xl:grid-cols-[minmax(0,1fr)_minmax(320px,360px)]'
             )}
           >
             <ModelsTable
@@ -126,10 +132,14 @@ export default function ModelsPage() {
               registerRow={state.registerRow}
             />
 
-            {/* Below lg the detail sits under the list. Nothing renders while
-                no row is selected, so the catalog owns the full width. */}
+            {/* Below 2xl the detail floats over the right edge, so opening a
+                row never reflows or narrows the catalog. Nothing renders
+                while no row is selected. */}
             {state.selectedRow ? (
-              <div className="min-w-0" data-testid="models-detail-column">
+              <div
+                className="min-w-0 max-2xl:fixed max-2xl:inset-y-0 max-2xl:right-0 max-2xl:z-40 max-2xl:w-[min(420px,92vw)] max-2xl:overflow-y-auto max-2xl:border-l max-2xl:border-border max-2xl:bg-background max-2xl:p-3"
+                data-testid="models-detail-column"
+              >
                 <ModelDetailPanel
                   row={state.selectedRow}
                   provider={state.selectedProvider}

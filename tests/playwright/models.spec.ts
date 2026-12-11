@@ -107,6 +107,30 @@ test('desktop catalog owns the full width until a row is selected', async ({ pag
   await expect(page.getByRole('columnheader', { name: '成本' })).toBeInViewport()
 })
 
+test('an open detail panel never squeezes the catalog on smaller desktops', async ({ page }) => {
+  // 1280/1440 cannot hold a readable table plus a 360px panel side by side.
+  // There the detail opens as a right-hand drawer and only shares the row at
+  // 2xl; either way the catalog must keep its columns and not scroll sideways.
+  for (const width of [1280, 1440, 1920]) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto(`${aggregateHarness.baseUrl()}/ui/models?provider=agg&model=agg-model`)
+    await expect(page.getByTestId('models-detail')).toBeVisible()
+    await expect(page.getByTestId('models-workspace-grid')).toHaveAttribute(
+      'data-detail-open',
+      'true'
+    )
+
+    const overflow = await page.getByTestId('models-table').evaluate((table) => {
+      const container = table.parentElement as HTMLElement
+      return container.scrollWidth - container.clientWidth
+    })
+    expect(overflow, `catalog overflows with detail open at ${width}px`).toBeLessThanOrEqual(1)
+    for (const name of ['平均 TTFT', '平均 TPOT', '成本']) {
+      await expect(page.getByRole('columnheader', { name })).toBeInViewport()
+    }
+  }
+})
+
 test('desktop navigation rail collapses on demand and remembers the choice', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto(`${harness.baseUrl()}/ui/models`)
