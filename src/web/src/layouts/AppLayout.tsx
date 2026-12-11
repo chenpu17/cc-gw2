@@ -7,7 +7,7 @@ import { GO_SHORTCUTS, KeyboardShortcutsDialog } from '@/components/KeyboardShor
 import { ThemeSwitcher } from '@/components/ThemeSwitcher'
 import { LanguageSwitcher } from '@/components/LanguageSwitcher'
 import { cn } from '@/lib/utils'
-import { paletteShortcutLabel } from '@/lib/platform'
+import { isMacPlatform, paletteShortcutLabel } from '@/lib/platform'
 import { storageKeys } from '@/services/storageKeys'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
@@ -406,15 +406,21 @@ export function AppLayout() {
     )
 
     const onKey = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+      // Only the platform's own modifier opens the palette. Accepting both
+      // meant Ctrl+K on macOS was swallowed too, killing readline "kill line"
+      // inside every text field.
+      const paletteModifier = isMacPlatform() ? event.metaKey : event.ctrlKey
+      if (paletteModifier && event.key.toLowerCase() === 'k') {
         event.preventDefault()
         if (paletteOpen) {
           setPaletteOpen(false)
           return
         }
         // Another modal owns focus (provider editor, confirm dialog, …):
-        // stacking the palette over it would steal the user's keyboard.
-        if (document.querySelector('[role="dialog"]')) return
+        // stacking the palette over it would steal the user's keyboard. A
+        // dialog mid-close-animation is tagged data-state="closed"; treating
+        // it as open made ⌘K dead for ~200ms right after an Escape.
+        if (document.querySelector('[role="dialog"]:not([data-state="closed"])')) return
         setPaletteOpen(true)
         return
       }
@@ -427,7 +433,7 @@ export function AppLayout() {
       if (typing) return
 
       // A modal owns the keyboard; only its own Escape handling applies.
-      if (document.querySelector('[role="dialog"]')) return
+      if (document.querySelector('[role="dialog"]:not([data-state="closed"])')) return
 
       if (event.key === '?') {
         event.preventDefault()
