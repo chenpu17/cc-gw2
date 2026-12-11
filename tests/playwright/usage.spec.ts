@@ -293,3 +293,50 @@ test('cost sources count only priced models in the Other remainder', async ({ pa
   // The unpriced row is reported per request, never folded into the remainder.
   await expect(panel.getByTestId('usage-cost-sources-unpriced')).toContainText('2 条请求未计价')
 })
+
+test('cost sources drop the exact count when the model list is truncated', async ({ page }) => {
+  const baseUrl = harness.baseUrl()
+  // A Top-50 list cannot count the groups the server aggregated; the remainder
+  // money still covers all of them, so the row must not claim "Other 0 models".
+  const costs = [40, 20, 15, 10, 5]
+  const items = costs.map((cost, index) => ({
+    model: `priced-${index + 1}`,
+    provider: 'ranking-lab',
+    requests: 10 - index,
+    inputTokens: 1_000,
+    outputTokens: 100,
+    cacheReadTokens: 0,
+    cacheCreationTokens: 0,
+    avgLatencyMs: 120,
+    avgTtftMs: 40,
+    avgTpotMs: 12,
+    cost,
+    unpricedRequests: 0
+  }))
+  const totalCost = 120
+
+  await page.route('**/api/stats/model*', (route) =>
+    route.fulfill({
+      json: {
+        items,
+        totals: {
+          totalGroupCount: 60,
+          totalRequests: 120,
+          totalInputTokens: 9_200,
+          totalOutputTokens: 920,
+          totalCacheReadTokens: 0,
+          totalCost,
+          unpricedRequests: 0
+        }
+      }
+    })
+  )
+
+  await page.goto(`${baseUrl}/ui/usage`)
+  const panel = page.getByTestId('usage-cost-sources')
+  await expect(panel.getByTestId('usage-cost-source-ranking-lab:priced-1')).toBeVisible()
+
+  const other = panel.getByTestId('usage-cost-source-other')
+  await expect(other).toContainText('其他模型（列表已截断）')
+  await expect(other).toContainText('25%')
+})

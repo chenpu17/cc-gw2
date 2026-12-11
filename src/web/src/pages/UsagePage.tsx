@@ -127,6 +127,10 @@ function CostSourcesPanel({
   const top = pricedModels.slice(0, 5)
   const shownCost = top.reduce((sum, item) => sum + (item.cost ?? 0), 0)
   const otherCount = Math.max(0, pricedModels.length - top.length)
+  // The list is Top-N truncated: the remainder's money covers every group the
+  // server aggregated, but the visible slice cannot count them. In that case
+  // the row drops the exact count instead of under-reporting it.
+  const truncated = totals !== undefined && models.length < totals.totalGroupCount
   const otherCost = totalCost !== null ? Math.max(0, totalCost - shownCost) : null
   const unpriced = totals?.unpricedRequests ?? 0
   const shareOf = (cost: number | null) =>
@@ -203,11 +207,13 @@ function CostSourcesPanel({
                 </Link>
               )
             })}
-            {otherCount > 0 && otherCost !== null && otherCost > 0 ? (
+            {(truncated || otherCount > 0) && otherCost !== null && otherCost > 0 ? (
               <div data-testid="usage-cost-source-other" className="py-2">
                 <div className="flex items-baseline justify-between gap-3">
                   <span className="min-w-0 truncate text-sm text-muted-foreground">
-                    {t('usage.insight.other', { count: otherCount })}
+                    {truncated
+                      ? t('usage.insight.otherTruncated')
+                      : t('usage.insight.other', { count: otherCount })}
                   </span>
                   <span className="shrink-0 text-sm font-semibold tabular-nums">
                     {formatCost(otherCost, currency)}

@@ -55,6 +55,7 @@ export default {
     emptyHint: '请求命中价格后，这里会列出主要费用来源。',
     unpricedOnly: '{{count}} 条请求未计价，暂时无法排名。',
     other: '其他 {{count}} 个模型',
+    otherTruncated: '其他模型（列表已截断）',
     unpriced: '{{count}} 条请求未计价，未计入占比。',
     error: '费用来源加载失败'
   },

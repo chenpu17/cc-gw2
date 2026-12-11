@@ -62,6 +62,7 @@ export default {
     unpricedOnly_other: '{{count}} requests are unpriced, so nothing can be ranked yet.',
     other_one: 'Other {{count}} model',
     other_other: 'Other {{count}} models',
+    otherTruncated: 'Other models (list truncated)',
     unpriced_one: '{{count}} request unpriced, excluded from shares.',
     unpriced_other: '{{count}} requests unpriced, excluded from shares.',
     error: 'Unable to load cost sources'
