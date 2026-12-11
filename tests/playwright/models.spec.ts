@@ -76,6 +76,26 @@ test('models deep link selects the row and keeps a shareable address', async ({ 
   await expect(page.getByTestId('models-detail')).toHaveCount(0)
 })
 
+test('closing a row-opened detail survives a forward revisit', async ({ page }) => {
+  const baseUrl = harness.baseUrl()
+  // Start somewhere else so the final Back press has a real destination.
+  await page.goto(`${baseUrl}/ui/usage`)
+  await page.goto(`${baseUrl}/ui/models`)
+  await page.getByTestId('model-row-stub:stub-model').click()
+  await expect(page.getByTestId('models-detail')).toBeVisible()
+  await page.getByRole('button', { name: '关闭详情' }).click()
+  await expect(page.getByTestId('models-detail')).toHaveCount(0)
+
+  // Revisit the pushed entry via Forward: closing it must step back again
+  // instead of rewriting it (which leaves a no-op Back on a duplicate URL).
+  await page.goForward()
+  await expect(page.getByTestId('models-detail')).toBeVisible()
+  await page.getByRole('button', { name: '关闭详情' }).click()
+  await expect(page.getByTestId('models-detail')).toHaveCount(0)
+  await page.goBack()
+  await expect(page).toHaveURL(/\/ui\/usage$/)
+})
+
 test('models deep link to a missing model explains itself and clears cleanly', async ({
   page
 }) => {

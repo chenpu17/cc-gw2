@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate, useSearchParams } from 'react-router-dom'
+import { currentHistoryIdx } from '@/lib/history'
 import { useApiQuery } from '@/hooks/useApiQuery'
 import type { ModelUsageMetric } from '@/pages/dashboard/types'
 import type { WorkbenchConfigState } from '@/pages/workbench/useWorkbenchConfig'
@@ -51,8 +52,10 @@ export function useModelsPageState(base: WorkbenchConfigState) {
   const [filters, setFilters] = useState<ModelFilters>(EMPTY_FILTERS)
   const [sortByRequests, setSortByRequests] = useState(false)
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
-  /** The current detail entry was pushed by a row click, not a deep link. */
-  const openedFromListRef = useRef(false)
+  /** History index a row click pushed the detail onto, if any. */
+  const openedDetailIdxRef = useRef<number | null>(null)
+  /** A close already stepped back and is waiting for that popstate. */
+  const closeBackPendingRef = useRef(false)
 
   const updateFilter = useCallback(<K extends keyof ModelFilters>(key: K, value: ModelFilters[K]) => {
     setFilters((previous) => ({ ...previous, [key]: value }))
@@ -70,6 +73,8 @@ export function useModelsPageState(base: WorkbenchConfigState) {
     const signature = `${providerParam ?? ''}\u0000${modelParam ?? ''}`
     if (appliedParamRef.current === signature) return
     appliedParamRef.current = signature
+    // Any address change (popstate, forward, a palette jump) ends a pending close.
+    closeBackPendingRef.current = false
 
     if (!providerParam && !modelParam) {
       setSelectedKey(null)
@@ -87,15 +92,27 @@ export function useModelsPageState(base: WorkbenchConfigState) {
     (key: string | null, options?: { replace?: boolean }) => {
       // Closing a detail that a row click pushed steps back to the catalog
       // instead of replacing the entry (which left a same-URL "back" press
-      // that did nothing). Deep links never pushed, so they still close by
-      // replacing the params away.
-      if (key === null && !options?.replace && selectedKey !== null && openedFromListRef.current) {
-        openedFromListRef.current = false
+      // that did nothing). The index is remembered (not cleared) so a forward
+      // revisit of the same entry still steps back; deep links never pushed,
+      // so they close by replacing the params away.
+      if (
+        key === null &&
+        !options?.replace &&
+        selectedKey !== null &&
+        openedDetailIdxRef.current !== null &&
+        currentHistoryIdx() === openedDetailIdxRef.current
+      ) {
+        if (closeBackPendingRef.current) return
+        closeBackPendingRef.current = true
         setSelectedKey(null)
         navigate(-1)
         return
       }
-      if (key !== null && selectedKey === null) openedFromListRef.current = true
+      if (key !== null && selectedKey === null) {
+        // The push lands on the next index.
+        const idx = currentHistoryIdx()
+        openedDetailIdxRef.current = idx === null ? null : idx + 1
+      }
       setSelectedKey(key)
       const row = key ? rows.find((candidate) => candidate.key === key) : null
       setSearchParams(
