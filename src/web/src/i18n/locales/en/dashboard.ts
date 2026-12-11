@@ -99,7 +99,8 @@ export default {
     tpotAxis: 'TPOT (ms/token)',
     empty: 'No data',
     inlineSummary: '{{title}}: {{series}}',
-    inlineSeries: '{{name}} ({{count}} points, peak {{peak}})',
+    inlineSeries_one: '{{name}} ({{count}} point, peak {{peak}})',
+    inlineSeries_other: '{{name}} ({{count}} points, peak {{peak}})',
     emptyCost: 'Requests exist in this window but none are priced',
     sparseOneDay:
       'Only one day with data: the data point stays visible until a second day arrives.',
