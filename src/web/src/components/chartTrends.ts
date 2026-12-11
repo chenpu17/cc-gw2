@@ -252,13 +252,15 @@ export function buildTrafficTrendOption({
       valueAxis(chart, latencyLabel, { right: true })
     ],
     series: [
-      {
+      // Requests are a neutral line in every mode. This view used to draw
+      // them as accent bars, so the same metric changed shape *and* color
+      // between Dashboard modes — the one thing the shared grammar forbids.
+      lineSeries(chart, {
         name: requestLabel,
-        type: 'bar',
         data: trend.points.map((point) => point?.requestCount ?? null),
-        itemStyle: { color: chart.series.cost, borderRadius: [3, 3, 0, 0] },
-        barMaxWidth: 20
-      },
+        color: chart.series.requests,
+        sparse: sparse
+      }),
       lineSeries(chart, {
         name: latencyLabel,
         data: trend.points.map((point) =>

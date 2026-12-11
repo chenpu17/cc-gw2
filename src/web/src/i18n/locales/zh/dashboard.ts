@@ -97,6 +97,8 @@ export default {
     ttftAxis: 'TTFT (ms)',
     tpotAxis: 'TPOT (ms/Token)',
     empty: '暂无数据',
+    inlineSummary: '{{title}}：{{series}}',
+    inlineSeries: '{{name}}（{{count}} 个数据点，峰值 {{peak}}）',
     emptyCost: '窗口内有请求，但没有已计价费用',
     sparseOneDay: '仅 1 天有数据：保留当日数据点，出现第 2 天数据后自动展开趋势。',
     trendSummary:

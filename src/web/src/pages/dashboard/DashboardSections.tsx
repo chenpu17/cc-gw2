@@ -1298,6 +1298,25 @@ function InlineChart({
   title: string
 }) {
   const { t } = useTranslation()
+  // A canvas is invisible to a screen reader and to keyboard-only use. Give
+  // each performance chart a name plus a per-series description of what the
+  // pixels show, mirroring the main trend ChartCard.
+  const series = Array.isArray(option.series)
+    ? (option.series as Array<{ name?: string; data?: unknown[] }>)
+    : []
+  const summary = series
+    .filter((item) => typeof item.name === 'string' && item.name.length > 0)
+    .map((item) => {
+      const values = (item.data ?? []).filter(
+        (value): value is number => typeof value === 'number' && Number.isFinite(value)
+      )
+      return t('dashboard.charts.inlineSeries', {
+        name: item.name,
+        count: values.length,
+        peak: values.length > 0 ? Math.max(...values) : '—'
+      })
+    })
+    .join(' ')
 
   return (
     <div className="rounded-lg border border-border p-3">
@@ -1309,7 +1328,19 @@ function InlineChart({
           title={t('dashboard.charts.empty')}
         />
       ) : (
-        <EChart echarts={echarts} option={option} className="h-[220px]" notMerge lazyUpdate />
+        <div
+          role="img"
+          tabIndex={0}
+          aria-label={
+            summary
+              ? t('dashboard.charts.inlineSummary', { title, series: summary })
+              : title
+          }
+          className="rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-testid="dashboard-inline-chart"
+        >
+          <EChart echarts={echarts} option={option} className="h-[220px]" notMerge lazyUpdate />
+        </div>
       )}
     </div>
   )
