@@ -599,7 +599,8 @@ test('log inspector is addressable and follows browser history', async ({ page, 
   await page.goForward()
   await expect(dialog).toBeVisible()
 
-  // Escape closes it and replaces the entry, so the copied address is the list.
+  // Escape steps back to the list entry the row click pushed, so the copied
+  // address is the list (and a second back press is a real navigation).
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
   await expect(page).toHaveURL(scopedUrl)
@@ -610,4 +611,59 @@ test('log inspector is addressable and follows browser history', async ({ page, 
   await page.goto(`${baseUrl}/ui/logs?requestId=999999`)
   await expect(dialog).toBeVisible()
   await expect(dialog).toContainText('Not found')
+})
+
+test('a malformed scope in the address heals instead of freezing later edits', async ({ page }) => {
+  const baseUrl = harness.baseUrl()
+  // `status=bogus` and an empty `provider` are not expressible as filter
+  // state; they must be dropped on load so the writer is not stuck comparing
+  // a signature the state can never reach.
+  await page.goto(`${baseUrl}/ui/logs?status=bogus&provider=`)
+  await expect(page.getByRole('heading', { name: '请求日志', level: 1 })).toBeVisible()
+  await expect(page).toHaveURL(/\/ui\/logs$/)
+
+  await page.getByTestId('logs-search-input').fill('stub')
+  await expect(page).toHaveURL(/\/ui\/logs\?q=stub$/)
+})
+
+test('pagination is part of the address and survives a reload', async ({ page, request }) => {
+  const baseUrl = harness.baseUrl()
+  const session = 'e2e-page-two-window'
+  for (let index = 0; index < 21; index += 1) {
+    const response = await request.post(`${baseUrl}/v1/messages`, {
+      data: {
+        ...messagePayload,
+        messages: [{ role: 'user', content: `page two message ${index}` }],
+        metadata: { session_id: session }
+      },
+      headers: { 'content-type': 'application/json' }
+    })
+    expect(response.status()).toBe(200)
+  }
+
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const body = await (await request.get(`${baseUrl}/api/logs?session=${session}&limit=50`)).json()
+    if ((body.total ?? 0) >= 21) break
+    await delay(250)
+  }
+
+  await page.goto(`${baseUrl}/ui/logs?session=${session}`)
+  await expect(page.getByText('会话 ID: e2e-page-two-window')).toBeVisible()
+  await expect(page.getByText('第 1 / 2 页')).toBeVisible()
+  await expect(page.locator('tbody tr[data-log-id]')).toHaveCount(20)
+
+  await page.getByRole('button', { name: '下一页' }).click()
+  await expect(page).toHaveURL(new RegExp(`/ui/logs\\?session=${session}&page=2$`))
+  await expect(page.getByText('第 2 / 2 页')).toBeVisible()
+  await expect(page.locator('tbody tr[data-log-id]')).toHaveCount(1)
+
+  await page.reload()
+  await expect(page.getByText('第 2 / 2 页')).toBeVisible()
+  await expect(page.locator('tbody tr[data-log-id]')).toHaveCount(1)
+
+  // A filter change is a new result set, so the page position resets (the
+  // search hits the session id, so the window still spans both pages).
+  await page.getByTestId('logs-search-input').fill('window')
+  await expect(page).toHaveURL(new RegExp(`/ui/logs\\?session=${session}&q=window$`))
+  await expect(page.getByText('第 1 / 2 页')).toBeVisible()
 })

@@ -1,5 +1,5 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { useToast } from '@/providers/ToastProvider'
@@ -50,24 +50,10 @@ const URL_FILTER_KEYS = [
   'q'
 ] as const
 
-/** Order-independent signature of the scope carried by a URL. */
-function scopeSignature(params: URLSearchParams): string {
+/** Every param, verbatim and order-independent; includes unknown keys. */
+function rawParamSignature(params: URLSearchParams): string {
   const entries: string[] = []
-  for (const key of URL_FILTER_KEYS) {
-    if (key === 'apiKeys') {
-      // Accept both `apiKeys=1,2` and repeated `apiKeys=1&apiKeys=2`, and make
-      // the id order irrelevant so the signature only reflects the selection.
-      const ids = params
-        .getAll(key)
-        .flatMap((value) => value.split(','))
-        .map((value) => Number(value))
-        .filter((value) => Number.isInteger(value) && value > 0)
-        .sort((left, right) => left - right)
-      if (ids.length > 0) entries.push(`apiKeys=${ids.join(',')}`)
-      continue
-    }
-    for (const value of params.getAll(key)) entries.push(`${key}=${value.trim()}`)
-  }
+  for (const [key, value] of params) entries.push(`${key}=${value}`)
   return entries.sort().join('&')
 }
 
@@ -83,6 +69,7 @@ function stateScopeSignature(state: {
   fromDate: DateInput
   toDate: DateInput
   selectedApiKeys: number[]
+  page: number
 }): string {
   const params = new URLSearchParams()
   if (state.providerFilter !== 'all') params.set('provider', state.providerFilter)
@@ -97,11 +84,65 @@ function stateScopeSignature(state: {
   if (state.selectedApiKeys.length > 0) {
     params.set('apiKeys', [...state.selectedApiKeys].sort((left, right) => left - right).join(','))
   }
-  return scopeSignature(params)
+  if (state.page > 1) params.set('page', String(state.page))
+  return rawParamSignature(params)
+}
+
+interface LogsScopeState {
+  providerFilter: string
+  endpointFilter: string
+  modelFilter: string
+  clientKindFilter: string
+  sessionFilter: string
+  statusFilter: StatusFilter
+  searchFilter: string
+  fromDate: DateInput
+  toDate: DateInput
+  selectedApiKeys: number[]
+  page: number
+}
+
+function parsePage(value: string | null): number {
+  const parsed = Number(value)
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : 1
+}
+
+/**
+ * Read the scope out of the URL into *expressible* state.
+ *
+ * The old code fed the raw query string into the pending-signature and waited
+ * for the state to match it. A malformed value the state cannot represent
+ * (`?status=bogus`, `?status=`, `?provider=`) therefore never matched: the
+ * pending scope stayed set forever and every later filter edit stopped
+ * writing back to the URL. Normalizing here means the signature is always one
+ * the state can catch up to, and the writer then drops the bad params.
+ */
+function readUrlScope(params: URLSearchParams): { state: LogsScopeState; signature: string } {
+  const status = params.get('status')
+  const apiKeys = params
+    .getAll('apiKeys')
+    .flatMap((value) => value.split(','))
+    .map((value) => Number(value))
+    .filter((value) => Number.isInteger(value) && value > 0)
+  const state: LogsScopeState = {
+    providerFilter: params.get('provider') || 'all',
+    endpointFilter: params.get('endpoint') || 'all',
+    modelFilter: params.get('model') || '',
+    clientKindFilter: params.get('clientKind') || 'all',
+    sessionFilter: params.get('session') || '',
+    statusFilter: status === 'success' || status === 'error' ? status : 'all',
+    searchFilter: params.get('q') || '',
+    fromDate: params.get('from') || '',
+    toDate: params.get('to') || '',
+    selectedApiKeys: apiKeys,
+    page: parsePage(params.get('page'))
+  }
+  return { state, signature: stateScopeSignature(state) }
 }
 
 export function useLogsPageState() {
   const { t } = useTranslation()
+  const navigate = useNavigate()
   const { pushToast } = useToast()
   const queryClient = useQueryClient()
   // Scope filters live in the URL, not localStorage: a copied address, a
@@ -137,6 +178,8 @@ export function useLogsPageState() {
   )
   const [selectedLogId, setSelectedLogId] = useState<number | null>(null)
   const [isDetailOpen, setIsDetailOpen] = useState(false)
+  /** The inspector's current history entry was pushed by a row click. */
+  const openedFromListRef = useRef(false)
   const [expandedLogId, setExpandedLogId] = useState<number | null>(null)
   // Auto-refresh only while the user is at the top of the list: prepending
   // rows mid-read shifts content under the cursor every 3s.
@@ -181,57 +224,33 @@ export function useLogsPageState() {
   // in the UI are written back with `replace` so history stays about
   // navigation, not keystrokes. `requestId` is handled separately so the
   // drawer can be opened and closed without touching the filters.
-  const urlScope = scopeSignature(searchParams)
+  const urlScope = readUrlScope(searchParams).signature
   const lastSeenUrlScope = useRef<string | null>(null)
   /** Scope the URL effect has applied but the state has not caught up with. */
   const pendingScope = useRef<string | null>(null)
+  /** Scope the URL effect applied last; the page-reset effect must not undo it. */
+  const urlAppliedScope = useRef<LogsScopeState | null>(null)
   useEffect(() => {
-    if (lastSeenUrlScope.current === urlScope) return
-    lastSeenUrlScope.current = urlScope
-    pendingScope.current = urlScope
+    const { state, signature } = readUrlScope(searchParams)
+    if (lastSeenUrlScope.current === signature) return
+    lastSeenUrlScope.current = signature
+    pendingScope.current = signature
+    urlAppliedScope.current = state
 
     // A deep link (and an empty URL after back/forward) describes a complete
     // scope, so start from a clean slate instead of intersecting with
     // whatever filters are currently open.
-    setProviderFilter('all')
-    setEndpointFilter('all')
-    setModelFilter('')
-    setClientKindFilter('all')
-    setSessionFilter('')
-    setStatusFilter('all')
-    setFromDate('')
-    setToDate('')
-    setSelectedApiKeys([])
-    setSearchFilter('')
-    if (!urlScope) return
-
-    const status = searchParams.get('status')
-    if (status === 'success' || status === 'error') {
-      setStatusFilter(status)
-    }
-    const endpoint = searchParams.get('endpoint')
-    if (endpoint) setEndpointFilter(endpoint)
-    const provider = searchParams.get('provider')
-    if (provider) setProviderFilter(provider)
-    const model = searchParams.get('model')
-    if (model) setModelFilter(model)
-    const clientKind = searchParams.get('clientKind')
-    if (clientKind) setClientKindFilter(clientKind)
-    const session = searchParams.get('session')
-    if (session) setSessionFilter(session)
-    const apiKeys = searchParams.getAll('apiKeys').flatMap((value) => value.split(','))
-    if (apiKeys.length > 0) {
-      const ids = apiKeys
-        .map((value) => Number(value))
-        .filter((value) => Number.isInteger(value) && value > 0)
-      if (ids.length > 0) setSelectedApiKeys(ids)
-    }
-    const from = searchParams.get('from')
-    if (from) setFromDate(from)
-    const to = searchParams.get('to')
-    if (to) setToDate(to)
-    const q = searchParams.get('q')
-    if (q) setSearchFilter(q)
+    setProviderFilter(state.providerFilter)
+    setEndpointFilter(state.endpointFilter)
+    setModelFilter(state.modelFilter)
+    setClientKindFilter(state.clientKindFilter)
+    setSessionFilter(state.sessionFilter)
+    setStatusFilter(state.statusFilter)
+    setFromDate(state.fromDate)
+    setToDate(state.toDate)
+    setSelectedApiKeys(state.selectedApiKeys)
+    setSearchFilter(state.searchFilter)
+    setPage(state.page)
   }, [searchParams, urlScope])
 
   // UI state → URL. Waits until the state matches what the URL effect applied,
@@ -249,7 +268,8 @@ export function useLogsPageState() {
       searchFilter,
       fromDate,
       toDate,
-      selectedApiKeys
+      selectedApiKeys,
+      page
     })
     if (pendingScope.current !== null) {
       if (currentStateScope !== pendingScope.current) return
@@ -269,16 +289,20 @@ export function useLogsPageState() {
     if (fromDate) next.set('from', fromDate)
     if (toDate) next.set('to', toDate)
     if (selectedApiKeys.length > 0) next.set('apiKeys', selectedApiKeys.join(','))
+    if (page > 1) next.set('page', String(page))
+    else next.delete('page')
 
-    const target = scopeSignature(next)
-    if (target === urlScope) return
-    lastSeenUrlScope.current = target
+    // Compare the *raw* params so unrepresentable leftovers (`?status=bogus`)
+    // get cleaned instead of surviving because the normalized scope matches.
+    if (rawParamSignature(next) === rawParamSignature(searchParams)) return
+    lastSeenUrlScope.current = currentStateScope
     setSearchParams(next, { replace: true })
   }, [
     clientKindFilter,
     endpointFilter,
     fromDate,
     modelFilter,
+    page,
     providerFilter,
     searchFilter,
     searchParams,
@@ -297,10 +321,60 @@ export function useLogsPageState() {
   const deferredSearchFilter = useDeferredValue(searchFilter)
   const appliedSearchFilter = searchFilter === '' ? '' : deferredSearchFilter
 
+  const filterResetDeps = [
+    providerFilter,
+    endpointFilter,
+    appliedModelFilter,
+    clientKindFilter,
+    appliedSessionFilter,
+    appliedSearchFilter,
+    statusFilter,
+    fromDate,
+    toDate,
+    pageSize,
+    selectedApiKeys
+  ] as const
+
   useEffect(() => {
-    setPage(1)
     setExpandedLogId(null)
-  }, [providerFilter, endpointFilter, appliedModelFilter, clientKindFilter, appliedSessionFilter, appliedSearchFilter, statusFilter, fromDate, toDate, pageSize, selectedApiKeys])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, filterResetDeps)
+
+  useEffect(() => {
+    // A URL application (deep link, back/forward, a shared page link) sets the
+    // page itself — resetting it here would immediately undo `?page=3` and
+    // make the address unresumable. Two things decide whether this run is
+    // that application catching up or a real user edit:
+    //   - the patch matching the URL scope exactly means the state has caught
+    //     up, so the URL's page stays,
+    //   - a still-pending write-back means the state is one render behind the
+    //     URL effect (the defaults are not a user edit).
+    // Anything else is a filter the user changed, which repositions to page 1.
+    const applied = urlAppliedScope.current
+    if (applied) {
+      if (
+        applied.providerFilter === providerFilter &&
+        applied.endpointFilter === endpointFilter &&
+        applied.modelFilter === modelFilter &&
+        applied.clientKindFilter === clientKindFilter &&
+        applied.sessionFilter === sessionFilter &&
+        applied.statusFilter === statusFilter &&
+        applied.searchFilter === searchFilter &&
+        applied.fromDate === fromDate &&
+        applied.toDate === toDate &&
+        applied.selectedApiKeys.join(',') === selectedApiKeys.join(',')
+      ) {
+        // Keep the marker: `useDeferredValue` re-fires this effect once the
+        // deferred filter catches up, and that run must still recognise the
+        // URL application rather than reset its page.
+        return
+      }
+      if (pendingScope.current !== null) return
+      urlAppliedScope.current = null
+    }
+    setPage(1)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, filterResetDeps)
 
   const queryParams = useMemo(() => {
     const params: Record<string, unknown> = {
@@ -726,17 +800,34 @@ export function useLogsPageState() {
     (id: number) => {
       setSelectedLogId(id)
       setIsDetailOpen(true)
-      setSearchParams((previous) => {
-        const next = new URLSearchParams(previous)
-        next.set('requestId', String(id))
-        return next
-      })
+      // Opening from the list pushes one addressable entry; switching rows
+      // while the inspector is already open replaces it so the history does
+      // not accumulate one entry per click.
+      if (!isDetailOpen) openedFromListRef.current = true
+      setSearchParams(
+        (previous) => {
+          const next = new URLSearchParams(previous)
+          next.set('requestId', String(id))
+          return next
+        },
+        { replace: isDetailOpen }
+      )
     },
-    [setSearchParams]
+    [isDetailOpen, setSearchParams]
   )
 
   const handleCloseDetail = useCallback(() => {
     setIsDetailOpen(false)
+    // A drawer that was opened from the list lives one history entry deeper
+    // than the list. `replace`-ing it away left a dead "back" (same URL, no
+    // visible change) that needed two presses to leave the page; stepping
+    // back restores the list URL exactly, without a new entry. Deep links did
+    // not push anything, so they still close by replacing the param away.
+    if (openedFromListRef.current) {
+      openedFromListRef.current = false
+      navigate(-1)
+      return
+    }
     setSearchParams(
       (previous) => {
         const next = new URLSearchParams(previous)
@@ -745,7 +836,7 @@ export function useLogsPageState() {
       },
       { replace: true }
     )
-  }, [setSearchParams])
+  }, [navigate, setSearchParams])
 
   const handleToggleExpand = useCallback((id: number) => {
     setExpandedLogId((current) => (current === id ? null : id))
