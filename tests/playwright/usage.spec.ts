@@ -125,6 +125,10 @@ test('usage workspace renders the window KPIs and model split', async ({ page })
   // window; the summary is the keyboard/screen-reader equivalent of the chart.
   await page.getByRole('button', { name: 'Token' }).click()
   await expect(page.getByTestId('chart-summary')).toContainText('数据日期 1 天')
+  // The summary is the chart's text equivalent, so the token view must state
+  // the tokens it drew — not cost and request counts from the other mode.
+  await expect(page.getByTestId('chart-summary')).toContainText('输入 4,096 tokens')
+  await expect(page.getByTestId('chart-summary')).toContainText('输出 528 tokens')
   await expect(page.getByTestId('chart-sparse-note')).toBeVisible()
 
   // Switching windows re-queries the same endpoint with the new day count.
@@ -215,4 +219,77 @@ test('usage trends keep unobserved days blank instead of drawing zeros', async (
   // nulls, never with synthetic zero rows.
   const daily = await (await request.get(`${baseUrl}/api/stats/daily?days=30`)).json()
   expect(daily).toHaveLength(3)
+})
+
+test('cost sources count only priced models in the Other remainder', async ({ page }) => {
+  const baseUrl = harness.baseUrl()
+  // Eight priced groups + one unpriced: the panel shows five, and "Other N
+  // models" must describe the priced remainder only, with money that
+  // reconciles against the full-window total.
+  const costs = [40, 20, 15, 10, 5, 4, 3, 2]
+  const items = costs.map((cost, index) => ({
+    model: `priced-${index + 1}`,
+    provider: 'ranking-lab',
+    requests: 10 - index,
+    inputTokens: 1_000,
+    outputTokens: 100,
+    cacheReadTokens: 0,
+    cacheCreationTokens: 0,
+    avgLatencyMs: 120,
+    avgTtftMs: 40,
+    avgTpotMs: 12,
+    cost,
+    unpricedRequests: 0
+  }))
+  items.push({
+    model: 'unpriced-batch',
+    provider: 'legacy-lab',
+    requests: 2,
+    inputTokens: 200,
+    outputTokens: 20,
+    cacheReadTokens: 0,
+    cacheCreationTokens: 0,
+    avgLatencyMs: 120,
+    avgTtftMs: null,
+    avgTpotMs: null,
+    cost: null,
+    unpricedRequests: 2
+  })
+  const totalCost = costs.reduce((sum, cost) => sum + cost, 0)
+
+  await page.route('**/api/stats/model*', (route) =>
+    route.fulfill({
+      json: {
+        items,
+        totals: {
+          totalGroupCount: items.length,
+          totalRequests: items.reduce((sum, item) => sum + item.requests, 0),
+          totalInputTokens: 9_200,
+          totalOutputTokens: 920,
+          totalCacheReadTokens: 0,
+          totalCost,
+          unpricedRequests: 2
+        }
+      }
+    })
+  )
+
+  await page.goto(`${baseUrl}/ui/usage`)
+  const panel = page.getByTestId('usage-cost-sources')
+  const first = panel.getByTestId('usage-cost-source-ranking-lab:priced-1')
+  await expect(first).toBeVisible()
+  // Shares use the full-window denominator (99), not the visible top five (90).
+  for (const [index, cost] of costs.slice(0, 5).entries()) {
+    await expect(panel.getByTestId(`usage-cost-source-ranking-lab:priced-${index + 1}`)).toHaveAttribute(
+      'data-share',
+      (cost / totalCost).toFixed(4)
+    )
+  }
+  await expect(panel.getByTestId('usage-cost-source-ranking-lab:priced-6')).toHaveCount(0)
+
+  const other = panel.getByTestId('usage-cost-source-other')
+  await expect(other).toContainText('其他 3 个模型')
+  await expect(other).toContainText('9.1%')
+  // The unpriced row is reported per request, never folded into the remainder.
+  await expect(panel.getByTestId('usage-cost-sources-unpriced')).toContainText('2 条请求未计价')
 })

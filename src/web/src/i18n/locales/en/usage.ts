@@ -40,6 +40,9 @@ export default {
     summary:
       'Data days: {{days}} ({{gaps}} missing, left blank), requests: {{requests}}, cost: {{cost}}.',
     summaryNoGaps: 'Data days: {{days}}, requests: {{requests}}, cost: {{cost}}.',
+    summaryTokens:
+      'Data days: {{days}} ({{gaps}} missing, left blank), input: {{input}} tokens, output: {{output}} tokens.',
+    summaryTokensNoGaps: 'Data days: {{days}}, input: {{input}} tokens, output: {{output}} tokens.',
     modeLabel: 'Trend mode',
     modeCost: 'Cost',
     modeTokens: 'Tokens',

@@ -35,6 +35,9 @@ export default {
     summary:
       '数据日期 {{days}} 天（缺失 {{gaps}} 天留空），请求 {{requests}} 次，费用 {{cost}}。',
     summaryNoGaps: '数据日期 {{days}} 天，请求 {{requests}} 次，费用 {{cost}}。',
+    summaryTokens:
+      '数据日期 {{days}} 天（缺失 {{gaps}} 天留空），输入 {{input}} tokens，输出 {{output}} tokens。',
+    summaryTokensNoGaps: '数据日期 {{days}} 天，输入 {{input}} tokens，输出 {{output}} tokens。',
     modeLabel: '趋势模式',
     modeCost: '费用',
     modeTokens: 'Token',

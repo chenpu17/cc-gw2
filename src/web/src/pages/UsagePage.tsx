@@ -119,11 +119,14 @@ function CostSourcesPanel({
 }) {
   const { t } = useTranslation()
   const totalCost = totals?.totalCost ?? null
-  const top = models
-    .filter((item) => item.cost !== null && (item.cost ?? 0) > 0)
-    .slice(0, 5)
+  // "Other" is a priced remainder: its count and its money must describe the
+  // same set of models. Counting every remaining group (including unpriced
+  // ones) made the row read "6 models ¥0.01" while only 3 of them contributed
+  // cost; unpriced traffic is reported separately, per request.
+  const pricedModels = models.filter((item) => item.cost !== null && (item.cost ?? 0) > 0)
+  const top = pricedModels.slice(0, 5)
   const shownCost = top.reduce((sum, item) => sum + (item.cost ?? 0), 0)
-  const otherCount = Math.max(0, (totals?.totalGroupCount ?? models.length) - top.length)
+  const otherCount = Math.max(0, pricedModels.length - top.length)
   const otherCost = totalCost !== null ? Math.max(0, totalCost - shownCost) : null
   const unpriced = totals?.unpricedRequests ?? 0
   const shareOf = (cost: number | null) =>
@@ -302,6 +305,22 @@ export default function UsagePage() {
 
   const trendSummary = useMemo(() => {
     if (daily.length === 0) return undefined
+    // The summary is the chart's text equivalent, so it must follow the mode:
+    // the token view drew input/output lines while the description still read
+    // as cost + requests.
+    if (trendMode === 'tokens') {
+      const input = daily.reduce((sum, item) => sum + item.inputTokens, 0)
+      const output = daily.reduce((sum, item) => sum + item.outputTokens, 0)
+      const values = {
+        days: trend.observed,
+        gaps: trend.gaps,
+        input: formatNumber(input),
+        output: formatNumber(output)
+      }
+      return trend.gaps > 0
+        ? t('usage.trend.summaryTokens', values)
+        : t('usage.trend.summaryTokensNoGaps', values)
+    }
     const requests = daily.reduce((sum, item) => sum + item.requestCount, 0)
     const priced = daily
       .map((item) => item.cost)
@@ -316,7 +335,7 @@ export default function UsagePage() {
     return trend.gaps > 0
       ? t('usage.trend.summary', values)
       : t('usage.trend.summaryNoGaps', values)
-  }, [currency, daily, t, trend])
+  }, [currency, daily, t, trend, trendMode])
 
   const refreshAll = () => {
     void overviewQuery.refetch()
