@@ -50,7 +50,10 @@ test('models catalog lists configured models and jumps to their requests', async
 })
 
 test('models deep link selects the row and keeps a shareable address', async ({ page }) => {
-  await page.goto(`${harness.baseUrl()}/ui/models?provider=stub&model=stub-model`)
+  const modelsUrl = `${harness.baseUrl()}/ui/models`
+  // Land on the catalog first so the deep link has a real predecessor entry.
+  await page.goto(modelsUrl)
+  await page.goto(`${modelsUrl}?provider=stub&model=stub-model`)
   await expect(page).toHaveURL(/\/ui\/models\?provider=stub&model=stub-model$/)
   await expect(page.getByTestId('model-row-stub:stub-model')).toHaveAttribute(
     'aria-current',
@@ -63,6 +66,12 @@ test('models deep link selects the row and keeps a shareable address', async ({ 
   await page.getByRole('button', { name: '关闭详情' }).click()
   await expect(page.getByTestId('models-detail')).toHaveCount(0)
   await expect(page).toHaveURL(/\/ui\/models$/)
+
+  // The deep link was replaced, not stacked: going back leaves the catalog
+  // instead of reopening the panel the user just dismissed.
+  await page.goBack()
+  await expect(page).toHaveURL(modelsUrl)
+  await expect(page.getByTestId('models-detail')).toHaveCount(0)
   await page.reload()
   await expect(page.getByTestId('models-detail')).toHaveCount(0)
 })

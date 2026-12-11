@@ -109,7 +109,10 @@ export function useModelsPageState(base: WorkbenchConfigState) {
           }
           return next
         },
-        { replace: options?.replace ?? (key !== null && selectedKey !== null) }
+        // Closing (key === null) replaces too: the deep link was the entry we
+        // landed on, so leaving a same-URL history entry behind only creates a
+        // dead Back press that reopens the panel.
+        { replace: options?.replace ?? (key === null || selectedKey !== null) }
       )
     },
     [navigate, rows, selectedKey, setSearchParams]
