@@ -1,5 +1,6 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
+import { currentHistoryIdx } from '../../lib/history'
 import { useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { useToast } from '@/providers/ToastProvider'
@@ -107,11 +108,6 @@ function parsePage(value: string | null): number {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : 1
 }
 
-/** react-router keeps its history index on `window.history.state.idx`. */
-function currentHistoryIdx(): number | null {
-  const state = window.history.state as { idx?: unknown } | null
-  return state && typeof state.idx === 'number' ? state.idx : null
-}
 
 /**
  * Read the scope out of the URL into *expressible* state.
@@ -186,6 +182,8 @@ export function useLogsPageState() {
   const [isDetailOpen, setIsDetailOpen] = useState(false)
   /** History index the row click pushed the inspector onto, if any. */
   const openedDetailIdxRef = useRef<number | null>(null)
+  /** A close already stepped back and is waiting for that popstate. */
+  const closeBackPendingRef = useRef(false)
   const [expandedLogId, setExpandedLogId] = useState<number | null>(null)
   // Auto-refresh only while the user is at the top of the list: prepending
   // rows mid-read shifts content under the cursor every 3s.
@@ -386,10 +384,14 @@ export function useLogsPageState() {
   // cannot tell this change apart from the defaults — and when its marker is
   // still set (a deep link was just applied) it returns early. Changing the
   // page size is always a user edit, so reposition to the first page here.
+  // The out-of-range clamp below also reacts to the same commit; the ref tells
+  // it to skip, otherwise its (later) setPage(totalPages) would win.
   const previousPageSize = useRef(pageSize)
+  const pageResetBySize = useRef(false)
   useEffect(() => {
     if (previousPageSize.current === pageSize) return
     previousPageSize.current = pageSize
+    pageResetBySize.current = true
     setPage(1)
   }, [pageSize])
 
@@ -501,10 +503,18 @@ export function useLogsPageState() {
   }, [exportConfigQuery.data?.logExportTimeoutSeconds])
 
   useEffect(() => {
+    // The page-size reset above already repositioned this commit; clamping the
+    // stale page against the new total would overwrite it (page 3 of 3 -> 50
+    // per page used to settle on page 2 instead of page 1). Keep `pageSize` in
+    // the deps so this branch always clears the marker.
+    if (pageResetBySize.current) {
+      pageResetBySize.current = false
+      return
+    }
     if (totalPages > 0 && page > totalPages) {
       setPage(totalPages)
     }
-  }, [page, totalPages])
+  }, [page, pageSize, totalPages])
 
   const providerOptions = providersQuery.data ?? []
   const providerLabelMap = useMemo(() => {
@@ -802,6 +812,8 @@ export function useLogsPageState() {
   // without disturbing the filtered list behind it.
   const requestIdParam = searchParams.get('requestId')
   useEffect(() => {
+    // Any address change (popstate, forward, a new open) ends the pending close.
+    closeBackPendingRef.current = false
     if (requestIdParam === null) {
       setIsDetailOpen(false)
       return
@@ -859,6 +871,10 @@ export function useLogsPageState() {
     // kept after closing so a forward revisit of the same entry still steps
     // back. Deep links never pushed anything, so they close by replacing.
     if (openedDetailIdxRef.current !== null && currentHistoryIdx() === openedDetailIdxRef.current) {
+      // A second close before the popstate lands would step back twice and
+      // skip the list entry.
+      if (closeBackPendingRef.current) return
+      closeBackPendingRef.current = true
       navigate(-1)
       return
     }

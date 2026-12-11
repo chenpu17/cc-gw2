@@ -611,6 +611,21 @@ test('log inspector is addressable and follows browser history', async ({ page, 
   await page.goto(`${baseUrl}/ui/logs?requestId=999999`)
   await expect(dialog).toBeVisible()
   await expect(dialog).toContainText('Not found')
+
+  // Close → forward → close must step back both times. Rewriting the revisited
+  // entry would leave a no-op Back press on a duplicated list URL.
+  await page.goto(scopedUrl)
+  await expect(firstRow).toBeVisible()
+  await page.getByRole('button', { name: '详情' }).first().click()
+  await expect(dialog).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await page.goForward()
+  await expect(dialog).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await page.goBack()
+  await expect(page).not.toHaveURL(scopedUrl)
 })
 
 test('a malformed scope in the address heals instead of freezing later edits', async ({ page }) => {
@@ -701,16 +716,22 @@ test('a page-size change repositions to the first page', async ({ page, request 
 
   await page.goto(`${baseUrl}/ui/logs?session=${session}`)
   await expect(page.getByText('第 1 / 3 页')).toBeVisible()
+  // Query-string order is an implementation detail; assert the params only.
+  const pageParam = () => new URL(page.url()).searchParams.get('page')
   await page.getByRole('button', { name: '下一页' }).click()
-  await expect(page).toHaveURL(new RegExp(`/ui/logs\\?session=${session}&page=2$`))
-  await expect(page.getByText('第 2 / 3 页')).toBeVisible()
+  await expect.poll(pageParam).toBe('2')
+  await page.getByRole('button', { name: '下一页' }).click()
+  await expect.poll(pageParam).toBe('3')
+  await expect(page.getByText('第 3 / 3 页')).toBeVisible()
 
   // Page size is not part of the URL scope, so the reset effect cannot see it
-  // as a filter edit — but the second page stays addressable at 50 rows per
-  // page, so only an explicit reset moves back to page one.
+  // as a filter edit — but the third page is out of range at 50 rows per page,
+  // so the clamp effect runs in the same commit and must not override the
+  // reset with its own last-page update.
   await page.getByRole('combobox').last().click()
   await page.getByRole('option', { name: '50' }).click()
   await expect(page.getByText('第 1 / 2 页')).toBeVisible()
   await expect(page.locator('tbody tr[data-log-id]')).toHaveCount(50)
-  await expect(page).toHaveURL(new RegExp(`/ui/logs\\?session=${session}$`))
+  await expect.poll(pageParam).toBeNull()
+  await expect.poll(() => new URL(page.url()).searchParams.get('session')).toBe(session)
 })
