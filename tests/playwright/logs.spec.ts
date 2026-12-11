@@ -626,6 +626,16 @@ test('a malformed scope in the address heals instead of freezing later edits', a
   await expect(page).toHaveURL(/\/ui\/logs\?q=stub$/)
 })
 
+test('an unusable requestId in the address is dropped on load', async ({ page }) => {
+  const baseUrl = harness.baseUrl()
+  // `?requestId=abc` matches no log; it must not survive every scope
+  // write-back as a permanently broken address.
+  await page.goto(`${baseUrl}/ui/logs?requestId=abc`)
+  await expect(page.getByRole('heading', { name: '请求日志', level: 1 })).toBeVisible()
+  await expect(page).toHaveURL(/\/ui\/logs$/)
+  await expect(page.getByRole('dialog', { name: '日志详情' })).toHaveCount(0)
+})
+
 test('pagination is part of the address and survives a reload', async ({ page, request }) => {
   const baseUrl = harness.baseUrl()
   const session = 'e2e-page-two-window'
@@ -666,4 +676,41 @@ test('pagination is part of the address and survives a reload', async ({ page, r
   await page.getByTestId('logs-search-input').fill('window')
   await expect(page).toHaveURL(new RegExp(`/ui/logs\\?session=${session}&q=window$`))
   await expect(page.getByText('第 1 / 2 页')).toBeVisible()
+})
+
+test('a page-size change repositions to the first page', async ({ page, request }) => {
+  const baseUrl = harness.baseUrl()
+  const session = 'e2e-page-size-window'
+  for (let index = 0; index < 60; index += 1) {
+    const response = await request.post(`${baseUrl}/v1/messages`, {
+      data: {
+        ...messagePayload,
+        messages: [{ role: 'user', content: `page size message ${index}` }],
+        metadata: { session_id: session }
+      },
+      headers: { 'content-type': 'application/json' }
+    })
+    expect(response.status()).toBe(200)
+  }
+
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const body = await (await request.get(`${baseUrl}/api/logs?session=${session}&limit=50`)).json()
+    if ((body.total ?? 0) >= 60) break
+    await delay(250)
+  }
+
+  await page.goto(`${baseUrl}/ui/logs?session=${session}`)
+  await expect(page.getByText('第 1 / 3 页')).toBeVisible()
+  await page.getByRole('button', { name: '下一页' }).click()
+  await expect(page).toHaveURL(new RegExp(`/ui/logs\\?session=${session}&page=2$`))
+  await expect(page.getByText('第 2 / 3 页')).toBeVisible()
+
+  // Page size is not part of the URL scope, so the reset effect cannot see it
+  // as a filter edit — but the second page stays addressable at 50 rows per
+  // page, so only an explicit reset moves back to page one.
+  await page.getByRole('combobox').last().click()
+  await page.getByRole('option', { name: '50' }).click()
+  await expect(page.getByText('第 1 / 2 页')).toBeVisible()
+  await expect(page.locator('tbody tr[data-log-id]')).toHaveCount(50)
+  await expect(page).toHaveURL(new RegExp(`/ui/logs\\?session=${session}$`))
 })

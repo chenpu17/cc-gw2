@@ -107,6 +107,12 @@ function parsePage(value: string | null): number {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : 1
 }
 
+/** react-router keeps its history index on `window.history.state.idx`. */
+function currentHistoryIdx(): number | null {
+  const state = window.history.state as { idx?: unknown } | null
+  return state && typeof state.idx === 'number' ? state.idx : null
+}
+
 /**
  * Read the scope out of the URL into *expressible* state.
  *
@@ -178,8 +184,8 @@ export function useLogsPageState() {
   )
   const [selectedLogId, setSelectedLogId] = useState<number | null>(null)
   const [isDetailOpen, setIsDetailOpen] = useState(false)
-  /** The inspector's current history entry was pushed by a row click. */
-  const openedFromListRef = useRef(false)
+  /** History index the row click pushed the inspector onto, if any. */
+  const openedDetailIdxRef = useRef<number | null>(null)
   const [expandedLogId, setExpandedLogId] = useState<number | null>(null)
   // Auto-refresh only while the user is at the top of the list: prepending
   // rows mid-read shifts content under the cursor every 3s.
@@ -375,6 +381,17 @@ export function useLogsPageState() {
     setPage(1)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, filterResetDeps)
+
+  // Page size is not part of the URL scope, so the URL-application check above
+  // cannot tell this change apart from the defaults — and when its marker is
+  // still set (a deep link was just applied) it returns early. Changing the
+  // page size is always a user edit, so reposition to the first page here.
+  const previousPageSize = useRef(pageSize)
+  useEffect(() => {
+    if (previousPageSize.current === pageSize) return
+    previousPageSize.current = pageSize
+    setPage(1)
+  }, [pageSize])
 
   const queryParams = useMemo(() => {
     const params: Record<string, unknown> = {
@@ -790,11 +807,23 @@ export function useLogsPageState() {
       return
     }
     const id = Number(requestIdParam)
-    if (!Number.isInteger(id) || id <= 0) return
+    if (!Number.isInteger(id) || id <= 0) {
+      // `?requestId=abc` matches nothing; leaving it in place would keep a
+      // broken param alive across every scope write-back. Drop it in place.
+      setSearchParams(
+        (previous) => {
+          const next = new URLSearchParams(previous)
+          next.delete('requestId')
+          return next
+        },
+        { replace: true }
+      )
+      return
+    }
     queryClient.removeQueries({ queryKey: ['logs', 'detail'], type: 'inactive' })
     setSelectedLogId(id)
     setIsDetailOpen(true)
-  }, [queryClient, requestIdParam])
+  }, [queryClient, requestIdParam, setSearchParams])
 
   const handleOpenDetail = useCallback(
     (id: number) => {
@@ -802,8 +831,13 @@ export function useLogsPageState() {
       setIsDetailOpen(true)
       // Opening from the list pushes one addressable entry; switching rows
       // while the inspector is already open replaces it so the history does
-      // not accumulate one entry per click.
-      if (!isDetailOpen) openedFromListRef.current = true
+      // not accumulate one entry per click. Remember which history index the
+      // push landed on so closing it (including after a back-then-forward
+      // revisit) steps back instead of leaving a duplicate list entry.
+      if (!isDetailOpen) {
+        const idx = currentHistoryIdx()
+        openedDetailIdxRef.current = idx === null ? null : idx + 1
+      }
       setSearchParams(
         (previous) => {
           const next = new URLSearchParams(previous)
@@ -821,13 +855,14 @@ export function useLogsPageState() {
     // A drawer that was opened from the list lives one history entry deeper
     // than the list. `replace`-ing it away left a dead "back" (same URL, no
     // visible change) that needed two presses to leave the page; stepping
-    // back restores the list URL exactly, without a new entry. Deep links did
-    // not push anything, so they still close by replacing the param away.
-    if (openedFromListRef.current) {
-      openedFromListRef.current = false
+    // back restores the list URL exactly, without a new entry. The index is
+    // kept after closing so a forward revisit of the same entry still steps
+    // back. Deep links never pushed anything, so they close by replacing.
+    if (openedDetailIdxRef.current !== null && currentHistoryIdx() === openedDetailIdxRef.current) {
       navigate(-1)
       return
     }
+    openedDetailIdxRef.current = null
     setSearchParams(
       (previous) => {
         const next = new URLSearchParams(previous)
