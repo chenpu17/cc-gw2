@@ -111,7 +111,7 @@ export function LogDetailsDrawer({
       >
         <AppDialogHeader className="pr-14">
           <DialogTitle>{t('logs.detail.title')}</DialogTitle>
-          <DialogDescription>
+          <DialogDescription data-visual-volatile={record ? 'true' : undefined}>
             {record ? t('logs.detail.id', { id: record.id }) : t('logs.detail.loadError')}
           </DialogDescription>
         </AppDialogHeader>
@@ -204,7 +204,11 @@ export function LogDetailsDrawer({
                 </div>
 
                 <dl className="grid gap-x-4 gap-y-3 md:grid-cols-2 xl:grid-cols-4">
-                  <DetailItem label={t('logs.detail.info.time')} value={formatDateTime(record.timestamp)} />
+                  <DetailItem
+                    label={t('logs.detail.info.time')}
+                    value={formatDateTime(record.timestamp)}
+                    volatile
+                  />
                   <DetailItem label={t('logs.detail.info.sessionId')} value={record.session_id ?? '—'} />
                   <DetailItem label={t('logs.detail.info.endpoint')} value={record.endpoint || '—'} />
                   <DetailItem label={t('logs.detail.info.provider')} value={providerLabel} />
@@ -369,6 +373,7 @@ export function LogDetailsDrawer({
                     <DetailItem
                       label={t('logs.detail.apiKey.lastUsed')}
                       value={apiKeyMeta?.lastUsedAt ? new Date(apiKeyMeta.lastUsedAt).toLocaleString() : t('common.noData')}
+                      volatile
                     />
                   </dl>
                   <div className="rounded-lg border bg-secondary p-3 text-xs">
@@ -401,11 +406,23 @@ function DetailStatCard({ label, value }: { label: string; value: string }) {
   )
 }
 
-function DetailItem({ label, value }: { label: string; value: string | number | null }) {
+function DetailItem({
+  label,
+  value,
+  volatile
+}: {
+  label: string
+  value: string | number | null
+  /** Values that change every run (clock, auto-increment id) stay out of baselines. */
+  volatile?: boolean
+}) {
   return (
     <div className="min-w-0 space-y-1">
       <dt className="text-xs text-muted-foreground">{label}</dt>
-      <dd className="min-w-0 break-all whitespace-pre-wrap text-sm font-medium leading-6 text-foreground">
+      <dd
+        className="min-w-0 break-all whitespace-pre-wrap text-sm font-medium leading-6 text-foreground"
+        data-visual-volatile={volatile ? 'true' : undefined}
+      >
         {value ?? '—'}
       </dd>
     </div>

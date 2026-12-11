@@ -31,7 +31,9 @@ export function LogCard({ record, providerLabelMap, onSelect, costCurrency }: Lo
       className="w-full space-y-2 border-b border-border/50 px-4 py-3 text-left transition-colors hover:bg-muted/50"
     >
       <div className="flex items-center justify-between gap-2">
-        <span className="text-xs text-muted-foreground">{formatDateTime(record.timestamp)}</span>
+        <span className="text-xs text-muted-foreground" data-visual-volatile="true">
+          {formatDateTime(record.timestamp)}
+        </span>
         <Badge variant={statusMeta.variant} className="text-xs">
           {statusMeta.label}
         </Badge>

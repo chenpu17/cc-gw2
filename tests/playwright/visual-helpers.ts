@@ -54,13 +54,12 @@ function shiftStatsDates(node: unknown, today: string): void {
 }
 
 /** Rewrite the `date` fields of a stats response onto `FIXED_STATS_TODAY`. */
-async function pinStatsCalendar(route: Route): Promise<void> {
+async function pinStatsCalendar(route: Route, today: string): Promise<void> {
   const response = await route.fetch()
   if (!response.ok()) {
     await route.fulfill({ response })
     return
   }
-  const today = localToday()
   let json: unknown
   try {
     json = await response.json()
@@ -102,13 +101,42 @@ async function pinStatsCalendar(route: Route): Promise<void> {
  * daily-trend axis cannot shift when the suite runs on a different day than
  * the baselines were captured.
  */
+const MASK_CSS = [
+  '[data-visual-volatile="true"] { visibility: hidden !important; font-size: 0 !important; line-height: 0 !important; }',
+  '[data-visual-volatile="text"] { color: transparent !important; }',
+].join('\n')
+
+/** Install the mask on every document, including reloads and later `goto`s. */
+async function installVolatileMask(page: Page): Promise<void> {
+  await page.addInitScript((css) => {
+    const install = () => {
+      if (document.getElementById('cc-gw-visual-mask')) return
+      const style = document.createElement('style')
+      style.id = 'cc-gw-visual-mask'
+      style.textContent = css
+      document.head?.appendChild(style)
+    }
+    if (document.head) install()
+    else document.addEventListener('DOMContentLoaded', install, { once: true })
+  }, MASK_CSS)
+}
+
 export const visualTest = base.extend<{ page: Page }>({
   page: async ({ page }, use, testInfo) => {
     const locale = currentLocale(testInfo)
+    // One clock read per page: re-deriving "today" inside each route handler
+    // lets a screenshot that straddles local midnight mix two calendars.
+    const today = localToday()
     // The two endpoints that surface server-computed dates in the UI: the
     // dashboard summary (14-day trend + busiest day) and the usage trend.
-    await page.route('**/api/dashboard/summary**', pinStatsCalendar)
-    await page.route('**/api/stats/daily**', pinStatsCalendar)
+    await page.route('**/api/dashboard/summary**', (route) => pinStatsCalendar(route, today))
+    await page.route('**/api/stats/daily**', (route) => pinStatsCalendar(route, today))
+    // Volatile rows (`data-visual-volatile`) must be masked on *every*
+    // document, not only where a spec remembers to call the helper: an
+    // `addStyleTag` from the test body dies on reload, and the overlay spec
+    // only called it once, so committed baselines kept the capture time and
+    // run date.
+    await installVolatileMask(page)
     const realGoto = page.goto.bind(page) as Page['goto']
     const pinnedGoto: Page['goto'] = async (url, options) => {
       const response = await realGoto(url, options)
@@ -259,10 +287,8 @@ export async function expectPageSnapshot(page: Page, name: string, options: Snap
  * column widths or line counts, which is the whole point of masking it.
  */
 export async function hideVolatileVisualValues(page: Page): Promise<void> {
-  await page.addStyleTag({
-    content: [
-      '[data-visual-volatile="true"] { visibility: hidden !important; font-size: 0 !important; line-height: 0 !important; }',
-      '[data-visual-volatile="text"] { color: transparent !important; }',
-    ].join('\n'),
-  })
+  // The fixture already installs this on every document; keeping the call
+  // working (idempotently) means specs that rely on it stay correct when used
+  // outside `visualTest` or after an explicit reload.
+  await page.addStyleTag({ content: MASK_CSS })
 }

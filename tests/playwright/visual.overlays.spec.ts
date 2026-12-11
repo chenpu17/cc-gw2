@@ -157,13 +157,12 @@ test.describe.serial('@overlay-only overlay open states', () => {
     await expect(advanced).toBeVisible()
     await expect(usageToggle).toBeVisible()
     await page.waitForTimeout(200)
+    // Element screenshots keep the zero tolerance default. Loosening it to
+    // 0.2% here would hide exactly the kind of layout drift the gate exists
+    // to catch; if anti-aliasing ever flakes, fix the capture, not the budget.
     await expect(advanced).toHaveScreenshot('overlay-provider-advanced.png', {
       animations: 'disabled',
       caret: 'hide',
-      // Element screenshots default to zero tolerance; text anti-aliasing can
-      // shift a couple of pixels between runs. Keep the same 0.2% budget the
-      // page snapshots use.
-      maxDiffPixelRatio: 0.002,
     })
   })
 
@@ -367,13 +366,15 @@ test('sampled: log details drawer (all locales)', async ({ page, request }) => {
   await page.goto(`${harness.baseUrl()}/ui/logs`)
   await waitForVisualReady(page, page.getByRole('heading', { level: 1 }))
   // Desktop renders a per-row 详情/Detail button; narrow renders each log as a
-  // card (LogCard) whose accessible name begins with the timestamp. Both open
+  // card (LogCard) tagged with data-log-id. The card's timestamp is masked by
+  // the visual fixture (`visibility: hidden`), so it contributes nothing to
+  // the accessible name — locate the card by its test hook instead. Both open
   // the same details drawer.
   const desktopDetail = page.getByRole('button', { name: /详情|Detail/ }).first()
   if (await desktopDetail.count() > 0) {
     await desktopDetail.click()
   } else {
-    await page.getByRole('button', { name: /^\d{4}-\d{2}-\d{2}/ }).first().click()
+    await page.locator('button[data-log-id]').first().click()
   }
   await expect(page.getByRole('dialog')).toBeVisible()
   await page.waitForTimeout(300)

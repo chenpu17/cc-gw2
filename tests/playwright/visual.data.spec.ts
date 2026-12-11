@@ -233,6 +233,22 @@ test('@data usage first screen pairs KPIs with cost sources at 1280x800', async 
   expect(kpis!.y).toBeLessThan(sourceBox!.y)
   expect(sourceBox!.y + sourceBox!.height).toBeLessThanOrEqual(800)
 
+  // The remainder row is part of the same attribution story: if it fell below
+  // the fold the first screen would imply the top five are the whole bill.
+  // With eight priced groups the panel needs 831px at 1280×800, so the row
+  // itself may cross the fold; what matters is that it stays inside the
+  // panel (not clipped away), which the viewport snapshot then documents.
+  const other = page.getByTestId('usage-cost-source-other')
+  await expect(other).toBeVisible()
+  const otherBox = await other.boundingBox()
+  expect(otherBox).not.toBeNull()
+  const panelBox = await page.getByTestId('usage-cost-sources').boundingBox()
+  expect(panelBox).not.toBeNull()
+  expect(otherBox!.y).toBeGreaterThanOrEqual(panelBox!.y)
+  expect(otherBox!.y + otherBox!.height).toBeLessThanOrEqual(
+    panelBox!.y + panelBox!.height + 1
+  )
+
   await page.waitForTimeout(1200)
   await hideVolatileVisualValues(page)
   await expectPageSnapshot(page, 'data-usage-1280.png')
@@ -347,6 +363,10 @@ test('@data long model ids keep every catalog column visible at 1280', async (
   await page.getByRole('button', { name: '关闭详情' }).click()
   // Closing the panel gives the width back instead of leaving an empty column.
   await expect(page.getByTestId('models-detail-column')).toHaveCount(0)
+  // The row sits far enough down the list that selecting it scrolled the
+  // catalog; this assertion is about horizontal layout, so go back to the top
+  // before asking whether the last column is still inside the viewport.
+  await page.getByTestId('app-scroll').evaluate((element) => element.scrollTo(0, 0))
   await expect(page.getByRole('columnheader', { name: '成本' })).toBeInViewport()
 })
 
