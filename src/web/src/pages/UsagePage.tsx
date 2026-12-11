@@ -46,6 +46,9 @@ const WINDOW_DAYS: Record<WindowKey, number> = {
   '30d': 30
 }
 
+/** Below this, `formatCost` renders a remainder as ¥0 — treat it as no row. */
+const MATERIAL_COST = 0.00005
+
 type TrendMode = 'cost' | 'tokens'
 
 function percent(value: number | null | undefined): string {
@@ -207,7 +210,7 @@ function CostSourcesPanel({
                 </Link>
               )
             })}
-            {(truncated || otherCount > 0) && otherCost !== null && otherCost > 0 ? (
+            {(truncated || otherCount > 0) && otherCost !== null && otherCost >= MATERIAL_COST ? (
               <div data-testid="usage-cost-source-other" className="py-2">
                 <div className="flex items-baseline justify-between gap-3">
                   <span className="min-w-0 truncate text-sm text-muted-foreground">

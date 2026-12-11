@@ -340,3 +340,46 @@ test('cost sources drop the exact count when the model list is truncated', async
   await expect(other).toContainText('其他模型（列表已截断）')
   await expect(other).toContainText('25%')
 })
+
+test('cost sources hide a float-dust remainder instead of rendering ¥0', async ({ page }) => {
+  const baseUrl = harness.baseUrl()
+  const costs = [40, 20, 15, 10, 5]
+  const items = costs.map((cost, index) => ({
+    model: `priced-${index + 1}`,
+    provider: 'ranking-lab',
+    requests: 10 - index,
+    inputTokens: 1_000,
+    outputTokens: 100,
+    cacheReadTokens: 0,
+    cacheCreationTokens: 0,
+    avgLatencyMs: 120,
+    avgTtftMs: 40,
+    avgTpotMs: 12,
+    cost,
+    unpricedRequests: 0
+  }))
+
+  await page.route('**/api/stats/model*', (route) =>
+    route.fulfill({
+      json: {
+        items,
+        totals: {
+          totalGroupCount: 60,
+          totalRequests: 120,
+          totalInputTokens: 9_200,
+          totalOutputTokens: 920,
+          totalCacheReadTokens: 0,
+          // A different summation order can leave float dust above zero; it
+          // must not surface as an "Other ¥0 0%" row.
+          totalCost: costs.reduce((sum, cost) => sum + cost, 0) + 1e-12,
+          unpricedRequests: 0
+        }
+      }
+    })
+  )
+
+  await page.goto(`${baseUrl}/ui/usage`)
+  const panel = page.getByTestId('usage-cost-sources')
+  await expect(panel.getByTestId('usage-cost-source-ranking-lab:priced-1')).toBeVisible()
+  await expect(panel.getByTestId('usage-cost-source-other')).toHaveCount(0)
+})
