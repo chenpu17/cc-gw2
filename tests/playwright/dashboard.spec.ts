@@ -474,3 +474,36 @@ test('dashboard today cards hide delta pills when there is no yesterday baseline
   // The error-rate value "0.0%" is unsigned, so it doesn't match.
   await expect(todayGrid).not.toContainText(/[+-]\d/)
 })
+
+test('performance chart summaries use the English singular for one data point', async ({
+  page,
+  request
+}) => {
+  const baseUrl = harness.baseUrl()
+  const anthropicResponse = await request.post(`${baseUrl}/v1/messages`, {
+    data: anthropicPayload,
+    headers: { 'content-type': 'application/json' }
+  })
+  expect(anthropicResponse.status()).toBe(200)
+  const openAiResponse = await request.post(`${baseUrl}/openai/v1/chat/completions`, {
+    data: openAiPayload,
+    headers: { 'content-type': 'application/json' }
+  })
+  expect(openAiResponse.status()).toBe(200)
+  await pollForDashboardData(request, baseUrl)
+
+  // One observed model -> one bar per series -> "1 point" (not "1 points").
+  const modelStats = await (await request.get(`${baseUrl}/api/stats/model?days=7&limit=50`)).json()
+  expect(modelStats).toHaveLength(1)
+
+  await page.goto(`${baseUrl}/ui/`)
+  await page.evaluate(() => window.localStorage.setItem('cc-gw-language', 'en'))
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible()
+
+  await page.getByText('Performance details').click()
+  const chart = page.getByTestId('dashboard-inline-chart').first()
+  await expect(chart).toBeVisible()
+  await expect(chart).toHaveAttribute('aria-label', /\(1 point, peak [^)]+\)/)
+  await expect(chart).not.toHaveAttribute('aria-label', /1 points/)
+})
