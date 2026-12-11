@@ -176,9 +176,22 @@ export function buildPaletteCatalog(
   }
 }
 
+/**
+ * NFKC + lowercase, applied to both the query and every indexed field.
+ *
+ * An IME in Chinese/Japanese produces full-width Latin letters and digits
+ * (`ｇｐｔ`, `１２３`); without normalization those never match the ASCII ids
+ * the catalog is built from.
+ */
+export function normalizeSearch(value: string): string {
+  return value.normalize('NFKC').toLowerCase()
+}
+
 /** `request #123` — a bare numeric id (optionally prefixed) is a deep link. */
 export function parseRequestId(search: string): number | null {
-  const match = search.trim().match(/^(?:req(?:uest)?[-\s#]*)?#?(\d{1,12})$/i)
+  const match = normalizeSearch(search)
+    .trim()
+    .match(/^(?:req(?:uest)?[-\s#]*)?#?(\d{1,12})$/i)
   if (!match) return null
   const id = Number(match[1])
   return Number.isSafeInteger(id) && id > 0 ? id : null
@@ -204,9 +217,9 @@ export function requestEntry(id: number, t: Translate): PaletteEntry {
  * separate tokens).
  */
 export function scoreCommand(value: string, search: string): number {
-  const needle = search.trim().toLowerCase()
+  const needle = normalizeSearch(search).trim()
   if (!needle) return 1
-  const haystack = value.toLowerCase()
+  const haystack = normalizeSearch(value)
   const parts = haystack.split(/\s+/).filter(Boolean)
   const tokens = needle.split(/\s+/).filter(Boolean)
   if (tokens.length === 0) return 1
@@ -215,11 +228,61 @@ export function scoreCommand(value: string, search: string): number {
   for (const token of tokens) {
     let best = 0
     for (const part of parts) {
-      if (part === token) best = 1
-      else if (best < 0.8 && part.startsWith(token)) best = 0.8
-      else if (best < 0.6 && part.includes(token)) best = 0.6
-      else if (best < 0.3 && isSubsequence(token, part)) best = 0.3
+      best = Math.max(best, scorePart(part, token))
       if (best === 1) break
+    }
+    if (best === 0) return 0
+    total += best
+  }
+  return total / tokens.length
+}
+
+/** exact > prefix > substring > subsequence, for one haystack word. */
+function scorePart(part: string, token: string): number {
+  if (part === token) return 1
+  if (part.startsWith(token)) return 0.8
+  if (part.includes(token)) return 0.6
+  if (isSubsequence(token, part)) return 0.3
+  return 0
+}
+
+/**
+ * Field-weighted score for one palette entry.
+ *
+ * `scoreCommand` over a single blob treats a provider id repeated in its
+ * models' keywords as just as "exact" as the provider row itself, which left
+ * an exactly-typed `openai-lab` behind its own eight models. Weighting the
+ * fields keeps identity (label) above incidental tokens (keywords/path):
+ * typing an entity id surfaces the entity first, and the models that merely
+ * mention it stay reachable below.
+ */
+const FIELD_WEIGHTS = [
+  ['label', 1],
+  ['detail', 0.85],
+  ['keywords', 0.55],
+  ['path', 0.4]
+] as const
+
+export function scoreEntry(entry: PaletteEntry, search: string): number {
+  const needle = normalizeSearch(search).trim()
+  if (!needle) return 1
+  const tokens = needle.split(/\s+/).filter(Boolean)
+  if (tokens.length === 0) return 1
+
+  let total = 0
+  for (const token of tokens) {
+    let best = 0
+    for (const [field, weight] of FIELD_WEIGHTS) {
+      const raw = entry[field]
+      if (!raw) continue
+      let fieldScore = 0
+      for (const part of normalizeSearch(raw).split(/[\s·,;/]+/)) {
+        if (!part) continue
+        fieldScore = Math.max(fieldScore, scorePart(part, token))
+        if (fieldScore === 1) break
+      }
+      best = Math.max(best, fieldScore * weight)
+      if (best === weight) break
     }
     if (best === 0) return 0
     total += best

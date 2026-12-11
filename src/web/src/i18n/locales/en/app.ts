@@ -22,6 +22,7 @@ export default {
     requestDetail: 'Request ID · log detail',
     unavailable: 'Unavailable',
     limitHint: '{{count}} more — keep typing to search everything',
+    searchLimitHint: '{{count}} more matches — keep typing to narrow the list',
     routeCount: 'routes',
     builtinEndpoint: 'built-in endpoint',
     groups: {

@@ -22,6 +22,7 @@ export default {
     requestDetail: '请求 ID · 日志详情',
     unavailable: '不可用',
     limitHint: '还有 {{count}} 项，输入关键词继续搜索',
+    searchLimitHint: '还有 {{count}} 项匹配，继续输入以缩小范围',
     routeCount: '条路由',
     builtinEndpoint: '内置端点',
     groups: {

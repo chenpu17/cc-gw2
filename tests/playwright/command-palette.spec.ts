@@ -33,6 +33,16 @@ test.beforeAll(async ({ request }) => {
     (provider) => provider.id === 'deepseek-lab'
   )
   deepseek.models.push({ id: 'gpt-5.1', label: 'GPT-5.1 (mirror)' })
+
+  // Push the catalog well past the rendered-page cap (50 models). Entries
+  // beyond it must still be findable by search; only rendering is capped.
+  const openaiLab = (config.providers as Array<Record<string, any>>).find(
+    (provider) => provider.id === 'openai-lab'
+  )
+  for (let index = 0; index < 80; index += 1) {
+    const suffix = String(index).padStart(2, '0')
+    openaiLab.models.push({ id: `needle-${suffix}`, label: `Needle ${suffix}` })
+  }
   const put = await request.put(`${baseUrl}/api/config`, {
     data: config,
     headers: revision ? { 'if-match': revision } : {}
@@ -254,6 +264,55 @@ test('IME composition Enter does not open the highlighted row', async ({ page })
   )
   await page.keyboard.press('Enter')
   await expect(page).toHaveURL(/\/ui\/models\?provider=/)
+})
+
+test('search reaches entries beyond the rendered page of the catalog', async ({ page }) => {
+  const baseUrl = harness.baseUrl()
+  await page.goto(`${baseUrl}/ui`)
+  await openPalette(page)
+  const input = page.getByPlaceholder(PALETTE_PLACEHOLDER)
+
+  // These live past the 50-row rendering cap; ranking the whole catalog (not
+  // the first 50) is what makes them findable at all.
+  for (const id of ['needle-40', 'needle-60', 'needle-79']) {
+    await input.fill(id)
+    await expect(page.locator(`[data-command-key="model:openai-lab:${id}"]`)).toBeVisible()
+  }
+
+  await input.fill('needle')
+  await expect(page.getByTestId('command-more-models')).toContainText('还有 30 项匹配')
+})
+
+test('an exactly typed entity id outranks models that merely mention it', async ({ page }) => {
+  const baseUrl = harness.baseUrl()
+  await page.goto(`${baseUrl}/ui`)
+  await openPalette(page)
+  const input = page.getByPlaceholder(PALETTE_PLACEHOLDER)
+  const firstRow = page.locator('[data-testid^="command-item-"]:visible').first()
+
+  // The provider id appears in all of its models' keywords; the provider row
+  // must still come first.
+  await input.fill('openai-lab')
+  await expect(firstRow).toHaveAttribute('data-command-key', 'provider:openai-lab')
+
+  // Same for a built-in endpoint: an exact match belongs above fuzzy matches.
+  await input.fill('openai')
+  await expect(firstRow).toHaveAttribute('data-command-key', /^provider:openai-lab$|^endpoint:openai$/)
+})
+
+test('full-width IME input matches the same ASCII entries', async ({ page }) => {
+  const baseUrl = harness.baseUrl()
+  await page.goto(`${baseUrl}/ui`)
+  await openPalette(page)
+  const input = page.getByPlaceholder(PALETTE_PLACEHOLDER)
+
+  await input.fill('ｇｐｔ-5.1')
+  await expect(page.locator('[data-command-key="model:openai-lab:gpt-5.1"]')).toBeVisible()
+  await expect(page.locator('[data-command-key="model:deepseek-lab:gpt-5.1"]')).toBeVisible()
+
+  // A full-width numeric query still resolves the request deep link.
+  await input.fill('１２３４')
+  await expect(page.locator('[data-command-key="request:1234"]')).toBeVisible()
 })
 
 test.describe('mobile palette', () => {

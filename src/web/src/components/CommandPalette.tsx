@@ -27,7 +27,7 @@ import {
   recentEntries,
   rememberCommand,
   requestEntry,
-  scoreCommand,
+  scoreEntry,
   type PaletteEntry,
   type PaletteRecent
 } from './commandPalette/catalog'
@@ -117,15 +117,36 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
 
   const query = search.trim()
   const emptyQuery = query.length === 0
+  const searching = !emptyQuery
   const requestId = parseRequestId(query)
   const requestEntries = useMemo(
     () => (requestId ? [requestEntry(requestId, t)] : []),
     [requestId, t]
   )
+
+  // cmdk can only filter rows that are mounted, so capping the catalog before
+  // handing it over made every entry past the cap unreachable: with 100+
+  // models, the 51st could not be found by any query, and the "keep typing to
+  // search everything" hint was false. Rank the *whole* catalog here and cap
+  // only the rendered rows, reporting the matches that stayed hidden.
+  const rank = (entries: PaletteEntry[], cap: number) => {
+    if (emptyQuery) return { entries: entries.slice(0, cap), matched: entries.length, best: 1 }
+    const scored = entries
+      .map((entry, index) => ({ entry, index, score: scoreEntry(entry, query) }))
+      .filter((item) => item.score > 0)
+      .sort((left, right) => right.score - left.score || left.index - right.index)
+    return {
+      entries: scored.slice(0, cap).map((item) => item.entry),
+      matched: scored.length,
+      best: scored[0]?.score ?? 0
+    }
+  }
+
   const limits = emptyQuery ? EMPTY_QUERY_LIMITS : SEARCH_QUERY_LIMITS
-  const models = catalog.models.slice(0, limits.models)
-  const providers = catalog.providers.slice(0, limits.providers)
-  const endpoints = catalog.endpoints.slice(0, limits.endpoints)
+  const models = rank(catalog.models, limits.models)
+  const providers = rank(catalog.providers, limits.providers)
+  const endpoints = rank(catalog.endpoints, limits.endpoints)
+  const diagnostics = rank(catalog.diagnostics, Number.POSITIVE_INFINITY)
 
   const close = () => onOpenChange(false)
 
@@ -178,7 +199,9 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
         data-testid={`command-more-${kind}`}
         className="text-[11px] text-muted-foreground"
       >
-        {t('app.commandPalette.limitHint', { count: remaining })}
+        {searching
+          ? t('app.commandPalette.searchLimitHint', { count: remaining })
+          : t('app.commandPalette.limitHint', { count: remaining })}
       </CommandItem>
     ) : null
 
@@ -206,19 +229,147 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
       </CommandItem>
     ) : null
 
-  const toggleTheme = () => setMode(resolved === 'dark' ? 'light' : 'dark')
-  const nextSkin = () => setSkin(SKINS[(SKINS.indexOf(skin) + 1) % SKINS.length])
-  const switchLanguage = () => {
-    const next = i18n.language.startsWith('zh') ? 'en' : 'zh'
-    void i18n.changeLanguage(next)
+  type Section = {
+    id: string
+    heading: string
+    testId?: string
+    head?: ReactNode
+    entries: PaletteEntry[]
+    foot?: ReactNode
+    /** Canonical position: identity first, then catalog breadth, then pages. */
+    order: number
+    /** Best match inside the section; orders groups while searching. */
+    score: number
+    /** Separator above the group in the empty-query layout. */
+    separatorBefore: boolean
   }
+
+  const workspaceSections: Section[] = groups
+    .map((group, index) => {
+      const ranked = rank(
+        group.items.map((item) => ({
+          key: `route:${item.path}`,
+          kind: 'action' as const,
+          label: item.label,
+          detail: item.description,
+          path: item.path,
+          icon: item.Icon,
+          hint: t('app.commandPalette.hints.open')
+        })),
+        Number.POSITIVE_INFINITY
+      )
+      return {
+        id: `workspace-${index}`,
+        heading: group.label,
+        testId: 'command-group-workspace',
+        entries: ranked.entries,
+        order: 50 + index,
+        score: ranked.best,
+        separatorBefore: index === 0
+      }
+    })
+    .filter((section) => section.entries.length > 0)
+
+  const sections: Section[] = (
+    [
+      {
+        id: 'diagnostics',
+        heading: t('app.commandPalette.groups.diagnostics'),
+        entries: diagnostics.entries,
+        order: 10,
+        score: diagnostics.best,
+        separatorBefore: false
+      },
+      {
+        id: 'models',
+        heading: t('app.commandPalette.groups.models'),
+        testId: 'command-group-models',
+        head: catalogHint,
+        entries: models.entries,
+        foot: renderLimitHint('models', models.matched - models.entries.length),
+        order: 20,
+        score: models.best,
+        separatorBefore: true
+      },
+      {
+        id: 'providers',
+        heading: t('app.commandPalette.groups.providers'),
+        testId: 'command-group-providers',
+        entries: providers.entries,
+        foot: renderLimitHint('providers', providers.matched - providers.entries.length),
+        order: 30,
+        score: providers.best,
+        separatorBefore: false
+      },
+      {
+        id: 'endpoints',
+        heading: t('app.commandPalette.groups.endpoints'),
+        testId: 'command-group-endpoints',
+        entries: endpoints.entries,
+        foot: renderLimitHint('endpoints', endpoints.matched - endpoints.entries.length),
+        order: 40,
+        score: endpoints.best,
+        separatorBefore: false
+      },
+      ...workspaceSections
+    ] as Section[]
+  )
+    // While searching, an exact entity beats a group that only has fuzzy
+    // matches, no matter which group it lives in. Empty-query order stays the
+    // canonical one (recents → diagnostics → catalog → pages).
+    .filter((section) => section.entries.length > 0 || Boolean(section.head))
+    .sort((left, right) =>
+      searching ? right.score - left.score || left.order - right.order : left.order - right.order
+    )
+
+  const actionCandidates: Array<{ entry: PaletteEntry; select: () => void }> = [
+    {
+      entry: {
+        key: 'action:toggle-theme',
+        kind: 'action',
+        label: t('app.commandPalette.toggleTheme'),
+        path: '',
+        icon: resolved === 'dark' ? Sun : Moon,
+        hint: ''
+      },
+      select: () => setMode(resolved === 'dark' ? 'light' : 'dark')
+    },
+    {
+      entry: {
+        key: 'action:next-skin',
+        kind: 'action',
+        label: t('app.commandPalette.nextSkin'),
+        path: '',
+        icon: Palette,
+        hint: ''
+      },
+      select: () => setSkin(SKINS[(SKINS.indexOf(skin) + 1) % SKINS.length])
+    },
+    {
+      entry: {
+        key: 'action:switch-language',
+        kind: 'action',
+        label: t('app.commandPalette.switchLanguage'),
+        path: '',
+        icon: Languages,
+        hint: ''
+      },
+      select: () => {
+        const next = i18n.language.startsWith('zh') ? 'en' : 'zh'
+        void i18n.changeLanguage(next)
+      }
+    }
+  ]
+  const actionEntries = actionCandidates.filter(
+    ({ entry }) => !searching || scoreEntry(entry, query) > 0
+  )
 
   return (
     <CommandDialog
       open={open}
       onOpenChange={onOpenChange}
       title={t('app.commandPalette.title')}
-      filter={(value, searchValue) => scoreCommand(value, searchValue)}
+      shouldFilter={false}
     >
       <CommandInput
         placeholder={t('app.commandPalette.placeholder')}
@@ -257,78 +408,42 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
           </>
         ) : null}
 
-        <CommandGroup heading={t('app.commandPalette.groups.diagnostics')}>
-          {catalog.diagnostics.map(renderRow)}
-        </CommandGroup>
-        <CommandSeparator />
+        {sections.map((section, index) => (
+          <Fragment key={section.id}>
+            {(searching ? index > 0 : section.separatorBefore) ? <CommandSeparator /> : null}
+            <CommandGroup heading={section.heading} data-testid={section.testId}>
+              {section.head}
+              {section.entries.map(renderRow)}
+              {section.foot}
+            </CommandGroup>
+          </Fragment>
+        ))}
 
-        <CommandGroup heading={t('app.commandPalette.groups.models')} data-testid="command-group-models">
-          {catalogHint}
-          {models.map(renderRow)}
-          {renderLimitHint('models', catalog.models.length - models.length)}
-        </CommandGroup>
-        <CommandGroup
-          heading={t('app.commandPalette.groups.providers')}
-          data-testid="command-group-providers"
-        >
-          {providers.map(renderRow)}
-          {renderLimitHint('providers', catalog.providers.length - providers.length)}
-        </CommandGroup>
-        <CommandGroup
-          heading={t('app.commandPalette.groups.endpoints')}
-          data-testid="command-group-endpoints"
-        >
-          {endpoints.map(renderRow)}
-          {renderLimitHint('endpoints', catalog.endpoints.length - endpoints.length)}
-        </CommandGroup>
-
-        {groups.map((group, index) =>
-          group.items.length === 0 ? null : (
-            <Fragment key={group.label}>
-              {index === 0 ? <CommandSeparator /> : null}
-              <CommandGroup heading={group.label} data-testid="command-group-workspace">
-                {group.items.map(({ path, label, description, Icon }) => (
+        {actionEntries.length > 0 ? (
+          <>
+            <CommandSeparator />
+            <CommandGroup heading={t('app.commandPalette.actions')}>
+              {actionEntries.map(({ entry, select }) => {
+                const Icon = entry.icon
+                return (
                   <CommandItem
-                    key={path}
-                    value={`${label} ${path} ${description}`}
-                    onSelect={() => run(() => navigate(path))}
+                    key={entry.key}
+                    value={entry.label}
+                    onSelect={() => run(select)}
+                    data-testid={`command-item-${entry.kind}`}
+                    data-command-key={entry.key}
                   >
-                    <Icon className="mr-2 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-                    <span className="flex min-w-0 flex-1 flex-col">
-                      <span className="truncate">{highlight(label, query)}</span>
-                      <span className="truncate text-[11px] text-muted-foreground">
-                        {highlight(description, query)}
-                      </span>
-                    </span>
-                    <span className="ml-3 shrink-0 text-[10px] text-muted-foreground">
-                      {t('app.commandPalette.hints.open')}
-                    </span>
+                    <Icon
+                      className="mr-2 h-4 w-4 shrink-0 text-muted-foreground"
+                      aria-hidden="true"
+                    />
+                    <span className="flex-1">{entry.label}</span>
                   </CommandItem>
-                ))}
-              </CommandGroup>
-            </Fragment>
-          )
-        )}
-
-        <CommandSeparator />
-        <CommandGroup heading={t('app.commandPalette.actions')}>
-          <CommandItem value={t('app.commandPalette.toggleTheme')} onSelect={() => run(toggleTheme)}>
-            {resolved === 'dark' ? (
-              <Sun className="mr-2 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-            ) : (
-              <Moon className="mr-2 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-            )}
-            <span className="flex-1">{t('app.commandPalette.toggleTheme')}</span>
-          </CommandItem>
-          <CommandItem value={t('app.commandPalette.nextSkin')} onSelect={() => run(nextSkin)}>
-            <Palette className="mr-2 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span className="flex-1">{t('app.commandPalette.nextSkin')}</span>
-          </CommandItem>
-          <CommandItem value={t('app.commandPalette.switchLanguage')} onSelect={() => run(switchLanguage)}>
-            <Languages className="mr-2 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span className="flex-1">{t('app.commandPalette.switchLanguage')}</span>
-          </CommandItem>
-        </CommandGroup>
+                )
+              })}
+            </CommandGroup>
+          </>
+        ) : null}
       </CommandList>
       {/* Pinned under the scroll area: the key hints must stay visible even
           when a long catalog scrolls. */}
@@ -363,7 +478,9 @@ function highlight(text: string, search: string): ReactNode {
     .trim()
     .split(/\s+/)
     .filter(Boolean)
-    .map(escapeRegExp)
+    // Full-width IME input is normalized before matching, so the highlight
+    // must use the same normalization or it underlines nothing.
+    .map((token) => escapeRegExp(token.normalize('NFKC')))
   if (tokens.length === 0) return text
   const parts = text.split(new RegExp(`(${tokens.join('|')})`, 'gi'))
   return parts.map((part, index) =>

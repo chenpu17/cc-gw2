@@ -32,6 +32,12 @@ interface CommandDialogProps extends React.PropsWithChildren<{
   title: string
   /** Custom ranking; defaults to cmdk's fuzzy score. */
   filter?: (value: string, search: string, keywords?: string[]) => number
+  /**
+   * When the caller ranks and filters the full data set itself, cmdk must not
+   * re-filter the rendered subset — it can only see mounted rows, so its own
+   * filtering would silently drop matches the caller intentionally kept.
+   */
+  shouldFilter?: boolean
 }> {}
 
 const CommandDialog = ({
@@ -39,6 +45,7 @@ const CommandDialog = ({
   onOpenChange,
   title,
   filter,
+  shouldFilter,
   children
 }: CommandDialogProps) => (
   <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
@@ -57,6 +64,7 @@ const CommandDialog = ({
         <DialogPrimitive.Title className="sr-only">{title}</DialogPrimitive.Title>
         <Command
           filter={filter}
+          shouldFilter={shouldFilter}
           className={cn(
             '[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-[10px] [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-wider [&_[cmdk-group-heading]]:text-muted-foreground',
             '[&_[cmdk-group]]:px-1.5 [&_[cmdk-group]:not([hidden])_~[cmdk-group]]:pt-0',
